@@ -155,6 +155,11 @@ const (
 	// messageDiffSnapshotChanged is the fixed client-facing text for a
 	// stale diff presentation cursor (P4-002; wire code revision_conflict).
 	messageDiffSnapshotChanged = "the diff snapshot changed since this page was issued; restart the review from the first page"
+	// messageCopyPredecessorChanged is the fixed client-facing text for the
+	// copy-planning predecessor re-verification rejection (P4-004 fix round
+	// ruling m6; wire code revision_conflict — the registered code, with a
+	// copy-specific fixed message naming the recovery).
+	messageCopyPredecessorChanged = "the environment order changed since this review began; restart the copy review with a fresh preview"
 )
 
 // databaseUnavailableRetryAfterSeconds is the conservative Retry-After hint
@@ -505,6 +510,14 @@ func mapServiceCode(code string) contractError {
 		// (ADR-0052). The fixed message names the diff-specific recovery:
 		// restart the review from the first page.
 		return contractError{Status: http.StatusConflict, Code: CodeRevisionConflict, Message: messageDiffSnapshotChanged}
+	case translations.CodeCopyPredecessorChanged:
+		// P4-004 fix round ruling m6: the copy plan's in-snapshot predecessor
+		// re-verification failed — the environment order changed since the
+		// caller's view (a concurrent reorder) — maps onto the
+		// ALREADY-REGISTERED revision_conflict code (409); no new contract
+		// code is added (ADR-0054). The fixed message names the copy-specific
+		// recovery: restart the copy review with a fresh preview.
+		return contractError{Status: http.StatusConflict, Code: CodeRevisionConflict, Message: messageCopyPredecessorChanged}
 	case translations.CodeInternalError:
 		return contractError{Status: http.StatusInternalServerError, Code: CodeInternalError, Message: messageInternalError}
 	case CodeInvalidReceipt:

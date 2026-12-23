@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/storage/contract"
@@ -279,10 +280,14 @@ func TestPreviewReviewCursorReceiptBinding(t *testing.T) {
 
 // TestPreviewDiffCopyPreviewCursorContinuation proves the m5
 // operation-parameterized cursor-continuation receipt check on both
-// backends: a copy-preview session (binding the applyPreviousCopy
-// operation) continues under its own receipt — with the former hardcoded
-// previewDiff binding this always failed 409 receipt_stale on the operation
-// mismatch.
+// backends after the P4-004 fix round ruling F-2(c) guard: PreviewDiff no
+// longer mints copy-operation receipts on first-page issuance, so the
+// copy-review receipt is constructed the way P4-006 will — issued directly
+// through the receipts service from the PlanPreviousCopy artifact's binding
+// (which enforces the DFF-003 immediate-predecessor rule in-snapshot) —
+// and the continuation presents it under its own operation. With the former
+// hardcoded previewDiff binding this always failed 409 receipt_stale on the
+// operation mismatch.
 func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {
@@ -292,29 +297,67 @@ func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
 			application, _, actor := fixture.setup(t)
 			seedReceiptDiff(t, fixture, application.ID)
 
-			first, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+			// Issue the copy-review receipt the way P4-006 will: from the
+			// PlanPreviousCopy artifact's binding (DFF-003 enforced
+			// in-snapshot), directly through the receipts service — never
+			// through PreviewDiff first-page issuance (ruling F-2(c)).
+			plan, err := fixture.service.PlanPreviousCopy(bg, actor, CopyPlanCommand{
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
-				Operation:             receipts.OperationApplyPreviousCopy,
-				IdempotencyKey:        nextPreviewKey(t, fixture),
-				Limit:                 1,
-				LimitSet:              true,
-				LimitRaw:              "1",
 			})
 			if err != nil {
-				t.Fatalf("PreviewDiff(copy): %v", err)
+				t.Fatalf("PlanPreviousCopy: %v", err)
 			}
-			if first.Receipt.Record.Binding.Operation != receipts.OperationApplyPreviousCopy {
-				t.Fatalf("binding operation = %q, want %q", first.Receipt.Record.Binding.Operation, receipts.OperationApplyPreviousCopy)
+			receiptService, err := receipts.NewService(handle.DB, handle.Backend,
+				receipts.WithServiceClock(fixture.clock.Now))
+			if err != nil {
+				t.Fatalf("NewService(receipts): %v", err)
 			}
-			if first.NextCursor == "" {
-				t.Fatal("copy preview produced no next cursor")
+			issued, err := receiptService.Issue(bg, plan.ReceiptBinding())
+			if err != nil {
+				t.Fatalf("Issue(copy binding): %v", err)
+			}
+			if issued.Record.Binding.Operation != receipts.OperationApplyPreviousCopy {
+				t.Fatalf("binding operation = %q, want %q", issued.Record.Binding.Operation, receipts.OperationApplyPreviousCopy)
+			}
+
+			// The continuation cursor is constructed bound to that receipt
+			// and to the current snapshot fingerprint, positioned after the
+			// first value detail — the same cursor a first page would have
+			// produced.
+			diff, err := fixture.service.DiffEnvironments(bg, actor, DiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+			})
+			if err != nil {
+				t.Fatalf("DiffEnvironments: %v", err)
+			}
+			if len(diff.Result.Values) < 2 {
+				t.Fatalf("seeded diff has %d value details, want at least 2 for a continuation", len(diff.Result.Values))
+			}
+			first := diff.Result.Values[0]
+			cursor, err := encodeDiffCursor(diffCursor{
+				Kind:             DiffKindValues,
+				Application:      application.Slug,
+				Source:           "dev",
+				Target:           "prod",
+				Snapshot:         diffSnapshotFingerprint(diff),
+				Namespace:        first.NamespaceSlug,
+				Key:              first.Key,
+				Locale:           first.Locale,
+				ReceiptHash:      receipts.HashToken(issued.Token),
+				ReceiptExpiresAt: issued.Record.ExpiresAt.UTC().Format(time.RFC3339Nano),
+			})
+			if err != nil {
+				t.Fatalf("encodeDiffCursor: %v", err)
 			}
 
 			// The cursor continuation presents the copy-preview receipt:
 			// the receipt check runs against the applyPreviousCopy binding
-			// (m5), so the continuation succeeds.
+			// (m5), so the continuation succeeds and re-issues under the
+			// same operation.
 			cont, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
@@ -324,8 +367,8 @@ func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
 				Limit:                 1,
 				LimitSet:              true,
 				LimitRaw:              "1",
-				Cursor:                first.NextCursor,
-				ReceiptToken:          first.Receipt.Token,
+				Cursor:                cursor,
+				ReceiptToken:          issued.Token,
 			})
 			if err != nil {
 				t.Fatalf("PreviewDiff(continuation): %v", err)
@@ -336,6 +379,11 @@ func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
 			if cont.Receipt.Record.Binding.Operation != receipts.OperationApplyPreviousCopy {
 				t.Errorf("continued receipt binding operation = %q, want %q",
 					cont.Receipt.Record.Binding.Operation, receipts.OperationApplyPreviousCopy)
+			}
+			// The page really continued past the cursor position.
+			if len(cont.Details) != 1 || cont.Details[0] != diff.Result.Values[1] {
+				t.Errorf("continuation details = %+v, want the single detail after the cursor position %+v",
+					cont.Details, diff.Result.Values[1])
 			}
 		})
 	}

@@ -363,6 +363,14 @@ func validationFromBinding(binding receipts.Binding) receipts.Validation {
 // row and reads as revision 0 — rows are created lazily on the first actual
 // change, never as shell rows. The result map covers exactly the requested
 // namespace set (empty when the scope is empty).
+//
+// Driver/connection failures (query, scan, rows iteration) are marked with
+// the domain.ErrStorageUnavailable sentinel — the same marking the domain
+// stores apply via domain storageError/markStorage — so classifyDomainError
+// surfaces 503 and the HTTP layer's sentinel-first mapping answers 503
+// database_unavailable (docs/contract/error-codes-v1.json) instead of a
+// misclassified 500 internal_error. Input-validation failures (invalid
+// slugs) are NOT storage failures and stay unmarked.
 func (s *Service) namespaceContentRevisionsOn(ctx context.Context, tx domain.DBTX, applicationID, environmentSlug string, namespaceSlugs []string) (map[string]string, error) {
 	revisions := make(map[string]string, len(namespaceSlugs))
 	for _, namespace := range namespaceSlugs {
@@ -385,23 +393,34 @@ func (s *Service) namespaceContentRevisionsOn(ctx context.Context, tx domain.DBT
 		"SELECT namespace_slug, content_revision FROM translation_namespace_revisions WHERE application_id = ? AND environment_slug = ?"),
 		applicationID, environmentSlug)
 	if err != nil {
-		return nil, fmt.Errorf("namespace content revisions %s: %w", environmentSlug, err)
+		return nil, markStorageFailure("namespace content revisions "+environmentSlug, err)
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var namespace string
 		var revision int64
 		if err := rows.Scan(&namespace, &revision); err != nil {
-			return nil, fmt.Errorf("namespace content revisions %s: %w", environmentSlug, err)
+			return nil, markStorageFailure("namespace content revisions "+environmentSlug, err)
 		}
 		if _, ok := revisions[namespace]; ok {
 			revisions[namespace] = strconv.FormatInt(revision, 10)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("namespace content revisions %s: %w", environmentSlug, err)
+		return nil, markStorageFailure("namespace content revisions "+environmentSlug, err)
 	}
 	return revisions, nil
+}
+
+// markStorageFailure wraps a driver/connection failure from this package's
+// one raw query with the domain.ErrStorageUnavailable sentinel (P4-004 fix
+// round ruling F-3): the domain stores mark their driver errors the same way
+// (domain storageError/markStorage), so every storage failure in the service
+// classifies 503 and maps to the registered 503 database_unavailable on the
+// wire. The inner error is wrapped with %w so errors.Is/As root-cause
+// mapping still works.
+func markStorageFailure(op string, err error) error {
+	return fmt.Errorf("%w: %s: %w", domain.ErrStorageUnavailable, op, err)
 }
 
 // validatePreviewDiffCommand runs the grant-independent input validation of
@@ -447,8 +466,28 @@ func validatePreviewDiffCommand(actor Actor, cmd PreviewDiffCommand) (string, er
 	switch operation {
 	case "":
 		operation = receipts.OperationPreviewDiff
-	case receipts.OperationPreviewDiff, receipts.OperationApplyPreviousCopy:
-		// Bindable operations for this source→target diff preview.
+	case receipts.OperationPreviewDiff:
+		// The only operation this flow may bind into a NEW receipt.
+	case receipts.OperationApplyPreviousCopy:
+		// P4-004 fix round ruling F-2(c), recorded in ADR-0054: this flow
+		// must not mint a NEW receipt bound to any operation other than
+		// previewDiff. Copy-preview issuance composes PlanPreviousCopy —
+		// which enforces the DFF-003 immediate-predecessor rule in-snapshot
+		// over the unfiltered full mirror — and issues from the plan's
+		// binding (P4-006); mounting copy-preview on this flow would mint
+		// applyPreviousCopy receipts for arbitrary source pairs with no
+		// predecessor enforcement. Cursor CONTINUATIONS of an already-issued
+		// copy-review session keep working (the round-D m5
+		// parameterization): the presented receipt is revalidated read-only
+		// against the applyPreviousCopy binding, and a token that was never
+		// issued fails that check fail-closed.
+		if cmd.Cursor == "" {
+			// Registry-valid issuance-rejection code (the same convention as
+			// the desired-payload-hash rejection below): 400 validation_failed.
+			return "", newError(400, "validation_failed", fmt.Errorf(
+				"operation %q: new receipts issued through this flow bind only %q; copy previews compose PlanPreviousCopy and issue from the plan binding (P4-006)",
+				cmd.Operation, receipts.OperationPreviewDiff))
+		}
 	case receipts.OperationApplyExactReplace:
 		return "", newError(400, CodeInvalidArgument, fmt.Errorf(
 			"operation %q: an exact-replace preview diffs the canonical desired payload against the target (no source environment); that flow is P4-007 scope, not this source→target diff preview",

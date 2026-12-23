@@ -2,16 +2,25 @@ package translations
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"reflect"
 	"sort"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/domain"
+	"github.com/sempeters/i18n/internal/migrations"
 	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/storage/contract"
+	"github.com/sempeters/i18n/internal/storage/sqlite"
+	moderncsqlite "modernc.org/sqlite"
 )
 
 // This file adds the `make test` regression net for the P4-004
@@ -224,14 +233,16 @@ func TestPlanPreviousCopyPredecessorEnforcement(t *testing.T) {
 			if _, err := fixture.environments.Insert(bg, application.ID, "staging", "Name staging", 1); err != nil {
 				t.Fatalf("Insert staging: %v", err)
 			}
-			// dev is no longer prod's predecessor: rejected.
-			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "dev", "prod"), 400, CodeInvalidArgument)
+			// dev is no longer prod's predecessor: rejected 409
+			// copy_predecessor_changed (m6 — the in-snapshot re-verification
+			// failure is a state conflict mapped to wire revision_conflict).
+			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "dev", "prod"), 409, CodeCopyPredecessorChanged)
 			// staging IS prod's new predecessor: accepted.
 			runCopyPlan(t, fixture, actor, "acme", "staging", "prod")
 			// staging's predecessor is dev: accepted; prod is not staging's
-			// predecessor: rejected.
+			// predecessor: rejected 409.
 			runCopyPlan(t, fixture, actor, "acme", "dev", "staging")
-			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "prod", "staging"), 400, CodeInvalidArgument)
+			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "prod", "staging"), 409, CodeCopyPredecessorChanged)
 
 			// Reorder to [prod, dev, staging]: the predecessor changes at
 			// execution time (DOM-006). prod is now first (no predecessor);
@@ -239,11 +250,14 @@ func TestPlanPreviousCopyPredecessorEnforcement(t *testing.T) {
 			if err := fixture.environments.Reorder(bg, application.ID, []string{"prod", "dev", "staging"}); err != nil {
 				t.Fatalf("Reorder: %v", err)
 			}
+			// prod is now the FIRST environment: no predecessor exists, so
+			// no source can ever be permitted — 400 (request-shape failure,
+			// not a changed-state conflict).
 			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "dev", "prod"), 400, CodeInvalidArgument)
 			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "staging", "prod"), 400, CodeInvalidArgument)
 			runCopyPlan(t, fixture, actor, "acme", "prod", "dev")
 			runCopyPlan(t, fixture, actor, "acme", "dev", "staging")
-			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "prod", "staging"), 400, CodeInvalidArgument)
+			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "prod", "staging"), 409, CodeCopyPredecessorChanged)
 
 			// Cross-application source: a slug that exists only in another
 			// application classifies 404 exactly like the diff's unknown
@@ -521,6 +535,38 @@ func TestPlanPreviousCopyBindingInputs(t *testing.T) {
 			if plan.ChangeSetHash != diff.ChangeSetHash {
 				t.Errorf("plan change-set hash = %q, diff hash = %q", plan.ChangeSetHash, diff.ChangeSetHash)
 			}
+			// P4-004 fix round ruling m5: the artifact carries the per-value
+			// revision maps from the SAME snapshot, so P4-006 renders the
+			// registered DiffValueChange revision wire fields honestly.
+			// Every present cell of both sides appears with its independent
+			// per-value revision; missing cells are absent from the maps.
+			if len(plan.SourceValueRevisions) == 0 || len(plan.TargetValueRevisions) == 0 {
+				t.Fatalf("plan carries no per-value revision maps: source=%d target=%d",
+					len(plan.SourceValueRevisions), len(plan.TargetValueRevisions))
+			}
+			for _, cell := range []struct{ env, ns, key, locale string }{
+				{"dev", "app", "k", "en"},
+				{"prod", "admin", "k", "de"},
+			} {
+				value, present, err := fixture.store.GetValue(bg, application.ID, cell.env, cell.ns, cell.key, cell.locale)
+				if err != nil || !present {
+					t.Fatalf("GetValue(%s/%s/%s/%s): present=%v err=%v", cell.env, cell.ns, cell.key, cell.locale, present, err)
+				}
+				cellKey := ValueRevisionCellKey(cell.ns, cell.key, cell.locale)
+				want := strconv.FormatInt(value.Version, 10)
+				maps := map[string]map[string]string{"dev": plan.SourceValueRevisions, "prod": plan.TargetValueRevisions}
+				if got := maps[cell.env][cellKey]; got != want {
+					t.Errorf("per-value revision %s/%s = %q, want %q (independent GetValue read)", cell.env, cellKey, got, want)
+				}
+			}
+			// A cell missing on one side is absent from that side's map (it
+			// renders null on the wire), never a zero revision.
+			if _, ok := plan.SourceValueRevisions[ValueRevisionCellKey("admin", "k", "de")]; ok {
+				t.Errorf("source map carries the prod-only cell admin/k/de")
+			}
+			if _, ok := plan.TargetValueRevisions[ValueRevisionCellKey("app", "k", "en")]; ok {
+				t.Errorf("target map carries the dev-only cell app/k/en")
+			}
 		})
 	}
 }
@@ -622,6 +668,402 @@ func TestPlanPreviousCopyDeterministic(t *testing.T) {
 				return left.Locale < right.Locale
 			}) {
 				t.Errorf("value details not sorted: %+v", first.Result.Values)
+			}
+		})
+	}
+}
+
+// newCopyPlanHookService builds a second service over the same handle with
+// the CopyPlanAfterOrderReadHook wired (P4-004 fix round ruling m4a), reusing
+// the fixture's stores, engine, and idempotency service.
+func newCopyPlanHookService(t *testing.T, fixture *testFixture, handle *contract.Handle, hook func(ctx context.Context)) *Service {
+	t.Helper()
+	storeOptions := []domain.StoreOption{
+		domain.WithClock(fixture.clock.Now),
+		domain.WithIDGenerator(func() (string, error) { return fixture.ulids.NewULIDString() }),
+	}
+	service, err := NewService(Config{
+		DB:           handle.DB,
+		Rebind:       handle.Backend,
+		StoreOptions: storeOptions,
+		Applications: fixture.applications,
+		Languages:    fixture.languages,
+		Namespaces:   fixture.namespaces,
+		Environments: fixture.environments,
+		Engine:       fixture.engine,
+		Idempotency:  fixture.idem,
+		Audit:        fixture.audit,
+
+		CopyPlanAfterOrderReadHook: hook,
+	})
+	if err != nil {
+		t.Fatalf("NewService(hook): %v", err)
+	}
+	return service
+}
+
+// TestPlanPreviousCopyConcurrentReorderNeverTears proves the one-snapshot
+// predecessor claim (P4-004 fix round ruling m4a) on both backends with a
+// barrier-synchronized concurrent reorder — channels + sync.Once, no
+// wall-clock pacing: a reorder that commits inside the planning snapshot
+// transaction (after the order read, before the content reads) must leave
+// the plan byte-identical to a baseline plan over the undisturbed state,
+// because the repeatable-read snapshot makes the reorder invisible to every
+// read. A refactor that read the order outside the snapshot would bind a
+// stale predecessor identity together with a newer structure revision and
+// content snapshot — the DeepEqual against the baseline catches exactly
+// that tear. Positive controls prove the reorder really committed and that
+// fresh snapshots see it (the old pair now fails closed 409).
+func TestPlanPreviousCopyConcurrentReorderNeverTears(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newTestFixture(t, handle)
+			bg := context.Background()
+			application, actor := copyPlanSetup(t, fixture, "acme", []string{"en", "de"}, []string{"app", "admin"}, []string{"dev", "staging", "prod"})
+			for _, seed := range []struct{ env, ns, key, locale, value string }{
+				{"dev", "app", "k", "en", "dev-v"},
+				{"staging", "app", "k", "en", "staging-v"},
+				{"prod", "app", "k", "en", "prod-v"},
+				{"prod", "admin", "panel", "de", "alt"},
+			} {
+				if _, err := fixture.store.PutValue(bg, application.ID, seed.env, seed.ns, seed.key, seed.locale, seed.value); err != nil {
+					t.Fatalf("seed %+v: %v", seed, err)
+				}
+			}
+
+			cmd := CopyPlanCommand{
+				ApplicationSlug:       "acme",
+				SourceEnvironmentSlug: "staging",
+				TargetEnvironmentSlug: "prod",
+			}
+			// Baseline plan over the undisturbed state (order
+			// [dev, staging, prod]; staging is prod's predecessor).
+			baseline, err := fixture.service.PlanPreviousCopy(bg, actor, cmd)
+			if err != nil {
+				t.Fatalf("baseline PlanPreviousCopy: %v", err)
+			}
+
+			// The hook fires INSIDE the planning snapshot transaction, after
+			// the order read and before the content reads.
+			entered := make(chan struct{})
+			resume := make(chan struct{})
+			var once sync.Once
+			hook := func(context.Context) {
+				once.Do(func() { close(entered) })
+				<-resume
+			}
+			hookService := newCopyPlanHookService(t, fixture, handle, hook)
+
+			type outcome struct {
+				plan CopyPlan
+				err  error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				plan, err := hookService.PlanPreviousCopy(bg, actor, cmd)
+				done <- outcome{plan: plan, err: err}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(30 * time.Second):
+				t.Fatal("plan did not reach the post-order-read window within the bound")
+			}
+
+			// Commit a reorder while the planning snapshot is open:
+			// [dev, staging, prod] → [dev, prod, staging], so prod's
+			// predecessor becomes dev. On an implementation that held a write
+			// lock or read the order outside the snapshot this would block
+			// or tear the plan; here it must commit immediately.
+			reorderDone := make(chan error, 1)
+			go func() {
+				reorderDone <- fixture.environments.Reorder(bg, application.ID, []string{"dev", "prod", "staging"})
+			}()
+			select {
+			case err := <-reorderDone:
+				if err != nil {
+					t.Fatalf("concurrent reorder: %v", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("concurrent reorder did not commit within the bound (the read snapshot must not block writers)")
+			}
+			close(resume)
+
+			var got outcome
+			select {
+			case got = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("plan did not finish within the bound")
+			}
+			if got.err != nil {
+				t.Fatalf("plan with mid-flight reorder: %v", got.err)
+			}
+			// The snapshot began before the reorder committed, so every read —
+			// order, revisions, content — describes the pre-reorder state and
+			// the plan must be byte-identical to the baseline.
+			if !reflect.DeepEqual(baseline, got.plan) {
+				t.Errorf("plan tore under a concurrent reorder:\nbaseline: %+v\ngot:      %+v", baseline, got.plan)
+			}
+
+			// Positive controls: the reorder really committed and NEW
+			// snapshots see it — the old pair now fails closed 409, and the
+			// new predecessor pair plans under the advanced structure revision.
+			requireCopyPlanError(t, runCopyPlanErr(fixture, actor, "acme", "staging", "prod"), 409, CodeCopyPredecessorChanged)
+			fresh, err := fixture.service.PlanPreviousCopy(bg, actor, CopyPlanCommand{
+				ApplicationSlug:       "acme",
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+			})
+			if err != nil {
+				t.Fatalf("fresh plan after reorder: %v", err)
+			}
+			if fresh.StructureRevision == baseline.StructureRevision {
+				t.Errorf("structure revision did not advance after the reorder: %q", fresh.StructureRevision)
+			}
+		})
+	}
+}
+
+// ---- m4b: statement-count pin (SQLite driver-level counting) ----
+
+// copyPlanStatementCounter accumulates driver-level statement counts for the
+// plan-flow statement-count pin. The count is taken at the driver's Prepare
+// entry point: the wrapper deliberately implements no Exec/Query fast path
+// and no ConnPrepareContext, so database/sql reaches every logical statement
+// — inside or outside a transaction — through exactly one Prepare call (the
+// same seam internal/api/translationapi/export_statement_count_test.go and
+// internal/receipts/roundc_test.go use). inTx counts only statements prepared
+// while the connection is inside a transaction.
+type copyPlanStatementCounter struct {
+	total atomic.Int64
+	inTx  atomic.Int64
+}
+
+func (c *copyPlanStatementCounter) reset() {
+	c.total.Store(0)
+	c.inTx.Store(0)
+}
+
+type copyPlanCountingDriver struct {
+	inner   driver.Driver
+	counter *copyPlanStatementCounter
+}
+
+func (d *copyPlanCountingDriver) Open(name string) (driver.Conn, error) {
+	conn, err := d.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &copyPlanCountingConn{inner: conn, counter: d.counter}, nil
+}
+
+type copyPlanCountingConn struct {
+	inner   driver.Conn
+	counter *copyPlanStatementCounter
+	inTx    atomic.Bool
+}
+
+func (c *copyPlanCountingConn) Prepare(query string) (driver.Stmt, error) {
+	c.counter.total.Add(1)
+	if c.inTx.Load() {
+		c.counter.inTx.Add(1)
+	}
+	return c.inner.Prepare(query)
+}
+
+func (c *copyPlanCountingConn) Close() error { return c.inner.Close() }
+
+func (c *copyPlanCountingConn) Begin() (driver.Tx, error) {
+	tx, err := c.inner.Begin()
+	if err != nil {
+		return nil, err
+	}
+	c.inTx.Store(true)
+	return &copyPlanCountingTx{inner: tx, conn: c}, nil
+}
+
+func (c *copyPlanCountingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	beginner, ok := c.inner.(driver.ConnBeginTx)
+	if !ok {
+		return c.Begin()
+	}
+	tx, err := beginner.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	c.inTx.Store(true)
+	return &copyPlanCountingTx{inner: tx, conn: c}, nil
+}
+
+func (c *copyPlanCountingConn) ResetSession(ctx context.Context) error {
+	if resetter, ok := c.inner.(driver.SessionResetter); ok {
+		return resetter.ResetSession(ctx)
+	}
+	return nil
+}
+
+func (c *copyPlanCountingConn) Ping(ctx context.Context) error {
+	if pinger, ok := c.inner.(driver.Pinger); ok {
+		return pinger.Ping(ctx)
+	}
+	return nil
+}
+
+type copyPlanCountingTx struct {
+	inner driver.Tx
+	conn  *copyPlanCountingConn
+}
+
+func (t *copyPlanCountingTx) Commit() error {
+	t.conn.inTx.Store(false)
+	return t.inner.Commit()
+}
+
+func (t *copyPlanCountingTx) Rollback() error {
+	t.conn.inTx.Store(false)
+	return t.inner.Rollback()
+}
+
+var (
+	registerCopyPlanCountingDriverMu sync.Mutex
+	registerCopyPlanCountingDriverN  int
+)
+
+func registerCopyPlanCountingDriver(t testing.TB, counter *copyPlanStatementCounter) string {
+	t.Helper()
+	registerCopyPlanCountingDriverMu.Lock()
+	defer registerCopyPlanCountingDriverMu.Unlock()
+	registerCopyPlanCountingDriverN++
+	name := fmt.Sprintf("translations-copy-plan-statement-count-%d", registerCopyPlanCountingDriverN)
+	sql.Register(name, &copyPlanCountingDriver{inner: &moderncsqlite.Driver{}, counter: counter})
+	return name
+}
+
+// TestPlanPreviousCopyStatementCountNamespaceIndependent pins the plan flow's
+// statement count (P4-004 fix round ruling m4b) at the SQLite driver seam —
+// the PostgreSQL driver is not injectable through contract.Config, the same
+// accepted seam internal/receipts/roundc_test.go and the diff_receipts suite
+// use. The planning snapshot must perform exactly ELEVEN in-transaction
+// statements — 1 environment-order read + 9 shared diff read phase
+// (application revisions, both content revisions, ordered locales, namespace
+// slugs, four set-based content reads) + 1 set-based target per-namespace
+// revision read — CONSTANT in the namespace count: at 2 namespaces and at
+// 50 namespaces the in-transaction count and the total count must be
+// identical, where a per-namespace loop would pay 2N extra round trips.
+func TestPlanPreviousCopyStatementCountNamespaceIndependent(t *testing.T) {
+	counter := &copyPlanStatementCounter{}
+	ctx := context.Background()
+	handle, err := sqlite.OpenIsolated(ctx, contract.Config{
+		Backend:    contract.BackendSQLite,
+		Directory:  t.TempDir(),
+		DriverName: registerCopyPlanCountingDriver(t, counter),
+	})
+	if err != nil {
+		t.Fatalf("open isolated sqlite: %v", err)
+	}
+	defer func() { _ = handle.Close() }()
+	if err := migrations.Migrate(ctx, handle.DB, handle.Backend); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	fixture := newTestFixture(t, handle)
+	bg := context.Background()
+	application, actor := copyPlanSetup(t, fixture, "acme", []string{"en", "de"}, []string{"app", "admin"}, []string{"dev", "prod"})
+	if _, err := fixture.store.PutValue(bg, application.ID, "dev", "app", "k", "en", "dev-v"); err != nil {
+		t.Fatalf("seed dev: %v", err)
+	}
+	if _, err := fixture.store.PutValue(bg, application.ID, "prod", "admin", "k", "de", "prod-v"); err != nil {
+		t.Fatalf("seed prod: %v", err)
+	}
+
+	plan := func() {
+		t.Helper()
+		if _, err := fixture.service.PlanPreviousCopy(bg, actor, CopyPlanCommand{
+			ApplicationSlug:       "acme",
+			SourceEnvironmentSlug: "dev",
+			TargetEnvironmentSlug: "prod",
+		}); err != nil {
+			t.Fatalf("PlanPreviousCopy: %v", err)
+		}
+	}
+
+	counter.reset()
+	plan()
+	smallInTx, smallTotal := counter.inTx.Load(), counter.total.Load()
+
+	// Grow the application to 50 namespaces — the plan scope triples in row
+	// count but must not grow in statement count.
+	for i := 0; i < 48; i++ {
+		if _, err := fixture.namespaces.Add(bg, application.ID, fmt.Sprintf("ns%02d", i), "Name"); err != nil {
+			t.Fatalf("Add namespace ns%02d: %v", i, err)
+		}
+	}
+	counter.reset()
+	plan()
+	largeInTx, largeTotal := counter.inTx.Load(), counter.total.Load()
+
+	if smallInTx != 11 {
+		t.Errorf("in-transaction statements at 2 namespaces = %d, want exactly 11 (1 order read + 9 diff read phase + 1 namespace-revision read)", smallInTx)
+	}
+	if largeInTx != smallInTx {
+		t.Errorf("in-transaction statements grew with the namespace count: %d at 2 namespaces vs %d at 50 (a per-namespace loop reintroduced the N+1 the set-based reads eliminate)", smallInTx, largeInTx)
+	}
+	if largeTotal != smallTotal {
+		t.Errorf("total statements grew with the namespace count: %d at 2 namespaces vs %d at 50", smallTotal, largeTotal)
+	}
+}
+
+// TestPlanPreviousCopyStorageFailureClassified proves the P4-004 fix round
+// ruling F-3 root fix on both backends: a driver failure on the target
+// per-namespace revision read (injected here as DDL drift — the revision
+// table dropped after setup) is marked with the domain.ErrStorageUnavailable
+// sentinel by namespaceContentRevisionsOn, so the service surfaces 503 (the
+// HTTP layer's sentinel-first mapping answers the registered 503
+// database_unavailable) instead of a misclassified 500 internal_error. The
+// direct helper call pins the marking itself; the end-to-end plan call pins
+// the classification.
+func TestPlanPreviousCopyStorageFailureClassified(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newTestFixture(t, handle)
+			bg := context.Background()
+			application, actor := copyPlanSetup(t, fixture, "acme", []string{"en", "de"}, []string{"app", "admin"}, []string{"dev", "prod"})
+			if _, err := fixture.store.PutValue(bg, application.ID, "dev", "app", "k", "en", "dev-v"); err != nil {
+				t.Fatalf("seed dev: %v", err)
+			}
+
+			// Inject the storage failure on the target per-namespace revision
+			// read: drop the revision table (DDL drift / privilege
+			// revocation — the review's concrete scenario).
+			if _, err := handle.DB.ExecContext(bg, "DROP TABLE translation_namespace_revisions"); err != nil {
+				t.Fatalf("drop revision table: %v", err)
+			}
+
+			// (a) The helper itself marks the driver error.
+			tx, err := handle.DB.BeginTx(bg, nil)
+			if err != nil {
+				t.Fatalf("begin tx: %v", err)
+			}
+			_, helperErr := fixture.service.namespaceContentRevisionsOn(bg, tx, application.ID, "prod", []string{"app", "admin"})
+			_ = tx.Rollback()
+			if !errors.Is(helperErr, domain.ErrStorageUnavailable) {
+				t.Errorf("helper error chain lacks domain.ErrStorageUnavailable: %v", helperErr)
+			}
+
+			// (b) The end-to-end plan call classifies 503 with the sentinel
+			// in the chain (the wire mapping to 503 database_unavailable is
+			// pinned by the copy_planning suite's HTTP case).
+			_, err = fixture.service.PlanPreviousCopy(bg, actor, CopyPlanCommand{
+				ApplicationSlug:       "acme",
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+			})
+			if !errors.Is(err, domain.ErrStorageUnavailable) {
+				t.Errorf("plan error chain lacks domain.ErrStorageUnavailable: %v", err)
+			}
+			var serviceErr *Error
+			if !errors.As(err, &serviceErr) || serviceErr.Status != 503 {
+				t.Errorf("plan error = %v, want service status 503 with the storage sentinel", err)
 			}
 		})
 	}

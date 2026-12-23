@@ -101,7 +101,16 @@ const (
 	// content, or structure revision no longer matches",
 	// docs/contract/error-codes-v1.json); no new contract code is added.
 	CodeDiffSnapshotChanged = "diff_snapshot_changed"
-	CodeInternalError       = "internal_error"
+	// CodeCopyPredecessorChanged is the P4-004 copy-planning staleness
+	// rejection (fix round ruling m6, recorded in ADR-0054): the proposed
+	// source no longer matches the target's immediate predecessor in the
+	// CURRENT linear order — the environment order changed since the
+	// caller's view (a concurrent reorder), so this is a 409 state conflict,
+	// not a 400 malformed request. The HTTP layer maps it onto the
+	// ALREADY-REGISTERED contract code revision_conflict (409); no new
+	// contract code is added.
+	CodeCopyPredecessorChanged = "copy_predecessor_changed"
+	CodeInternalError          = "internal_error"
 )
 
 // Error is one service-level failure: an HTTP status mapping, a stable
@@ -170,6 +179,14 @@ type Service struct {
 	// deterministically (barrier-synchronized, no wall-clock pacing). Nil in
 	// production.
 	previewAfterSnapshotReadHook func(ctx context.Context)
+	// copyPlanAfterOrderReadHook is test instrumentation (P4-004 fix round
+	// ruling m4a, recorded in ADR-0054): it fires INSIDE the copy-planning
+	// snapshot transaction, immediately after the environment order read and
+	// predecessor resolution and before the content reads, so a test can
+	// commit a concurrent reorder in that window deterministically
+	// (barrier-synchronized, no wall-clock pacing) and prove the plan never
+	// tears. Nil in production.
+	copyPlanAfterOrderReadHook func(ctx context.Context)
 }
 
 // Config carries the service's injected dependencies as a named struct
@@ -228,6 +245,10 @@ type Config struct {
 	// ruling R-K(2), recorded in ADR-0053) — see the Service field. Nil in
 	// production.
 	PreviewAfterSnapshotReadHook func(ctx context.Context)
+	// CopyPlanAfterOrderReadHook is test instrumentation (P4-004 fix round
+	// ruling m4a, recorded in ADR-0054) — see the Service field. Nil in
+	// production.
+	CopyPlanAfterOrderReadHook func(ctx context.Context)
 }
 
 // NewService builds the translation service over the injected Config. It
@@ -298,6 +319,7 @@ func NewService(cfg Config) (*Service, error) {
 		bulkUpsertMaxValues:          bulkUpsertMaxValues,
 		bulkUpsertMaxDecodedBytes:    bulkUpsertMaxDecodedBytes,
 		previewAfterSnapshotReadHook: cfg.PreviewAfterSnapshotReadHook,
+		copyPlanAfterOrderReadHook:   cfg.CopyPlanAfterOrderReadHook,
 	}, nil
 }
 

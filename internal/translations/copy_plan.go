@@ -113,6 +113,18 @@ type CopyPlan struct {
 	// are bound through the source content revision, which
 	// advanceContentRevisionsTx advances on every source content write.
 	NamespaceContentRevisions map[string]string
+	// SourceValueRevisions and TargetValueRevisions map one present value
+	// cell (namespace, key, locale — NUL-separated, see ValueRevisionCellKey)
+	// to its per-value revision (TranslationValue.Version as a decimal
+	// string) on the respective side, read in the SAME snapshot as the diff
+	// rows. Missing cells are absent from the maps and render as null on the
+	// wire. P4-006 renders the registered DiffValueChange
+	// sourceValueRevision/targetValueRevision fields from these maps (P4-004
+	// fix round ruling m5): carrying them in the artifact keeps the
+	// presented preview honest and single-snapshot instead of re-reading
+	// per-value revisions in a second snapshot.
+	SourceValueRevisions map[string]string
+	TargetValueRevisions map[string]string
 }
 
 // ReceiptBinding returns the receipts.Binding a P4-003 copy-preview issuance
@@ -121,44 +133,49 @@ type CopyPlan struct {
 // the ordered pair identity, the complete namespace/locale scope, both sides'
 // content revisions, the target per-namespace revisions, the application
 // structure revision, the change-set hash, and the bounded change counts.
-// Copy receipts never contain a desired-payload hash (ADR-0016). The returned
-// binding satisfies receipts.Binding.Validate for every plan this capability
-// produces, including empty-namespace scopes; the copy_planning conformance
-// suite pins that proof.
+// Copy receipts never contain a desired-payload hash (ADR-0016).
+//
+// Single source of truth (P4-004 fix round ruling m1): the binding assembly
+// lives in receiptBindingFromDiff — the P4-003 constructor every preview
+// issuance uses — and this method delegates to it over the EnvironmentDiff
+// view of the plan, so a future binding-convention change cannot diverge
+// between the two paths. The delegate derives ChangeCounts from Result and
+// StructureRevision from TargetVector (truthful by construction); the
+// namespace-revision map is copied so the binding never aliases the plan.
+// The returned binding satisfies receipts.Binding.Validate for every plan
+// this capability produces, including empty-namespace scopes; the
+// copy_planning conformance suite pins that proof.
 func (p CopyPlan) ReceiptBinding() receipts.Binding {
 	namespaceRevisions := make(map[string]string, len(p.NamespaceContentRevisions))
 	for namespace, revision := range p.NamespaceContentRevisions {
 		namespaceRevisions[namespace] = revision
 	}
-	return receipts.Binding{
-		Operation:                 receipts.OperationApplyPreviousCopy,
-		ApplicationSlug:           p.Application,
-		TargetEnvironment:         p.TargetEnvironment,
-		SourceEnvironment:         p.SourceEnvironment,
-		ScopeNamespaces:           append([]string(nil), p.Namespaces...),
-		ScopeLocales:              append([]string(nil), p.Locales...),
-		TargetContentRevision:     p.TargetVector.ContentRevision,
-		SourceContentRevision:     p.SourceVector.ContentRevision,
-		NamespaceContentRevisions: namespaceRevisions,
-		StructureRevision:         p.StructureRevision,
-		ChangeSetHash:             p.ChangeSetHash,
-		ChangeCounts:              p.ChangeCounts,
-	}
+	return receiptBindingFromDiff(EnvironmentDiff{
+		Application:       p.Application,
+		SourceEnvironment: p.SourceEnvironment,
+		TargetEnvironment: p.TargetEnvironment,
+		SourceVector:      p.SourceVector,
+		TargetVector:      p.TargetVector,
+		Locales:           p.Locales,
+		Namespaces:        p.Namespaces,
+		Result:            p.Result,
+		ChangeSetHash:     p.ChangeSetHash,
+	}, receipts.OperationApplyPreviousCopy, "", namespaceRevisions)
 }
 
 // validateCopyPlanCommand runs the grant-independent input validation every
 // copy-planning entry point shares (the same validate-before-authorize order
-// DiffEnvironments applies, ADR-0030 round-1 F1): actor shape, all three
-// slugs, and the distinctness rule — an identical source and target is a
-// malformed request (400), never a silently empty plan. The proposed source
-// is REQUIRED: an empty source slug fails slug validation, so a caller
-// cannot plan a mirror from an unnamed environment.
+// DiffEnvironments applies, ADR-0030 round-1 F1): actor shape, both
+// environment slugs, and the distinctness rule — an identical source and
+// target is a malformed request (400), never a silently empty plan. The
+// proposed source is REQUIRED: an empty source slug fails slug validation, so
+// a caller cannot plan a mirror from an unnamed environment. The application
+// slug is deliberately NOT validated here — resolveApplication performs the
+// identical check with the identical 400, exactly like validateDiffCommand
+// leaves it to resolveApplication (P4-004 fix round ruling m2).
 func validateCopyPlanCommand(actor Actor, cmd CopyPlanCommand) error {
 	if err := actor.Validate(); err != nil {
 		return err
-	}
-	if err := domain.ValidateSlug(cmd.ApplicationSlug); err != nil {
-		return newError(400, CodeInvalidArgument, fmt.Errorf("application slug: %w", err))
 	}
 	if err := domain.ValidateSlug(cmd.TargetEnvironmentSlug); err != nil {
 		return newError(400, CodeInvalidArgument, fmt.Errorf("target environment: %w", err))
@@ -192,10 +209,13 @@ func validateCopyPlanCommand(actor Actor, cmd CopyPlanCommand) error {
 //     or cross-application slug classifies exactly like the diff's unknown
 //     environment classification, ADR-0051)
 //   - target is the first environment  → 400 invalid_argument (no predecessor
-//     exists, so no source can ever be permitted)
-//   - proposed source ≠ predecessor    → 400 invalid_argument (DFF-003 permits
-//     only the immediate predecessor; the request itself is impermissible,
-//     so this is a validation failure, not a retryable state conflict)
+//     exists, so no source can ever be permitted — a request-shape failure,
+//     not a changed state)
+//   - proposed source ≠ predecessor    → 409 copy_predecessor_changed (P4-004
+//     fix round ruling m6): the in-snapshot re-verification failed because
+//     the structure changed since the caller's view (a concurrent reorder) —
+//     a state conflict, not a malformed request. The HTTP layer maps it onto
+//     the ALREADY-REGISTERED 409 revision_conflict (error-codes-v1.json).
 func (s *Service) resolveCopyPredecessorOn(ctx context.Context, tx domain.DBTX, application domain.Application, cmd CopyPlanCommand) (string, error) {
 	order, err := domain.NewEnvironmentStore(tx, s.rebind, s.storeOpts...).EnvironmentOrder(ctx, application.ID)
 	if err != nil {
@@ -216,7 +236,11 @@ func (s *Service) resolveCopyPredecessorOn(ctx context.Context, tx domain.DBTX, 
 			fmt.Errorf("target environment %q is the first environment of application %q and has no immediate predecessor", cmd.TargetEnvironmentSlug, cmd.ApplicationSlug))
 	}
 	if predecessor.Slug != cmd.SourceEnvironmentSlug {
-		return "", newError(400, CodeInvalidArgument,
+		// P4-004 fix round ruling m6: the in-snapshot re-verification failed
+		// because the order changed since the caller's view (a concurrent
+		// reorder) — a 409 state conflict mapped to the registered
+		// revision_conflict on the wire, not a 400 malformed request.
+		return "", newError(409, CodeCopyPredecessorChanged,
 			fmt.Errorf("source environment %q is not the immediate predecessor of target environment %q in application %q", cmd.SourceEnvironmentSlug, cmd.TargetEnvironmentSlug, cmd.ApplicationSlug))
 	}
 	return predecessor.Slug, nil
@@ -275,6 +299,14 @@ func (s *Service) PlanPreviousCopy(ctx context.Context, actor Actor, cmd CopyPla
 	if err != nil {
 		return CopyPlan{}, err
 	}
+	// P4-004 fix round ruling m4a: test instrumentation fires INSIDE the
+	// snapshot transaction, after the order read and predecessor resolution
+	// and before the content reads, so a test can commit a concurrent
+	// reorder in that window deterministically and prove the plan never
+	// tears (barrier-synchronized; nil in production).
+	if s.copyPlanAfterOrderReadHook != nil {
+		s.copyPlanAfterOrderReadHook(ctx)
+	}
 	diffCmd := DiffCommand{
 		ApplicationSlug:       cmd.ApplicationSlug,
 		SourceEnvironmentSlug: source,
@@ -325,5 +357,11 @@ func (s *Service) PlanPreviousCopy(ctx context.Context, actor Actor, cmd CopyPla
 		TargetVector:              diff.TargetVector,
 		StructureRevision:         strconv.FormatInt(read.structureRevision, 10),
 		NamespaceContentRevisions: namespaceRevisions,
+		// P4-004 fix round ruling m5: the per-value revision maps join the
+		// artifact from the SAME snapshot the diff rows came from, so P4-006
+		// renders the registered per-value revision wire fields honestly
+		// without a second snapshot read.
+		SourceValueRevisions: diff.SourceValueRevisions,
+		TargetValueRevisions: diff.TargetValueRevisions,
 	}, nil
 }

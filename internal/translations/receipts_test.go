@@ -251,11 +251,18 @@ func TestPreviewDiffIssuesBoundReceipt(t *testing.T) {
 	}
 }
 
-// TestPreviewDiffCopyPreviewBindsApplyCopy proves a copy preview binds the
-// APPLY operation it authorizes (exact operation binding, P4-003 ruling /
-// ADR-0053; ADR-0016 wording), with the source environment and revision
-// bound and no desired-payload hash.
-func TestPreviewDiffCopyPreviewBindsApplyCopy(t *testing.T) {
+// TestPreviewDiffCopyOperationIssuanceRejected proves the P4-004 fix round
+// ruling F-2(c) guard on both backends: PreviewDiff must not mint a NEW
+// receipt bound to any operation other than previewDiff — a first-page
+// request carrying the copy operation is rejected fail-closed with the
+// registered 400 validation_failed and writes ZERO receipt rows. Copy-preview
+// issuance composes PlanPreviousCopy (which enforces the DFF-003
+// immediate-predecessor rule in-snapshot) and issues from the plan's binding
+// (P4-006); the binding shape that test asserts is pinned by the
+// copy_planning suite's plan_binding_inputs_valid case. A positive control
+// proves the guard is operation-specific: the default diff-review issuance
+// still succeeds.
+func TestPreviewDiffCopyOperationIssuanceRejected(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {
 			handle := openTestDB(t, backend)
@@ -264,25 +271,43 @@ func TestPreviewDiffCopyPreviewBindsApplyCopy(t *testing.T) {
 			application, _, actor := fixture.setup(t)
 			seedReceiptDiff(t, fixture, application.ID)
 
-			result, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+			countReceiptRows := func() int {
+				var n int
+				if err := handle.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&n); err != nil {
+					t.Fatalf("count receipt rows: %v", err)
+				}
+				return n
+			}
+			before := countReceiptRows()
+
+			// First-page issuance carrying the copy operation: rejected.
+			_, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
 				Operation:             receipts.OperationApplyPreviousCopy,
 				IdempotencyKey:        nextPreviewKey(t, fixture),
 			})
+			requireServiceError(t, err, 400, "validation_failed")
+			if after := countReceiptRows(); after != before {
+				t.Fatalf("receipt rows = %d after the rejected issuance, want %d (zero rows written)", after, before)
+			}
+
+			// Positive control: the default diff-review issuance still works.
+			result, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
+			})
 			if err != nil {
-				t.Fatalf("PreviewDiff: %v", err)
+				t.Fatalf("PreviewDiff(default): %v", err)
 			}
-			binding := result.Receipt.Record.Binding
-			if binding.Operation != receipts.OperationApplyPreviousCopy {
-				t.Errorf("operation = %q, want %q", binding.Operation, receipts.OperationApplyPreviousCopy)
+			if result.Receipt.Record.Binding.Operation != receipts.OperationPreviewDiff {
+				t.Errorf("default binding operation = %q, want %q", result.Receipt.Record.Binding.Operation, receipts.OperationPreviewDiff)
 			}
-			if binding.SourceEnvironment != "dev" || binding.SourceContentRevision == "" {
-				t.Errorf("copy receipt must bind the source: %+v", binding)
-			}
-			if binding.DesiredPayloadHash != "" {
-				t.Errorf("copy receipt carries a desired-payload hash %q", binding.DesiredPayloadHash)
+			if after := countReceiptRows(); after != before+1 {
+				t.Errorf("receipt rows = %d after the control issuance, want %d", after, before+1)
 			}
 		})
 	}
@@ -312,6 +337,7 @@ func TestPreviewDiffRejectsInvalidOperations(t *testing.T) {
 				wantCode  string
 			}{
 				{"exact-replace preview is P4-007 scope", receipts.OperationApplyExactReplace, "sha256:" + strings.Repeat("b", 64), CodeInvalidArgument},
+				{"copy operation first-page issuance is P4-006 scope", receipts.OperationApplyPreviousCopy, "", "validation_failed"},
 				{"preview request operationId previewCopy", receipts.OperationPreviewPreviousCopy, "", CodeInvalidArgument},
 				{"preview request operationId previewExactReplace", receipts.OperationPreviewExactReplace, "", CodeInvalidArgument},
 				{"unknown operation", "applyExactReplce", "", CodeInvalidArgument},
