@@ -11,14 +11,15 @@ set -euo pipefail
 # tampering attempts rejected (400 invalid_receipt) with only sha256(token)
 # stored, exact cross-flow operation binding (a receipt never authorizes a
 # different flow — 409 receipt_stale), replay attacks on consumed receipts
-# under fresh keys and subjects, scope-bound capabilities (foreign
-# application/target/source/scope presentations are 409 receipt_stale), the
-# fail-closed authorization boundary of preview issuance (no grants → denied,
-# no receipt row written), stale-versus-completed-replay ordering, concurrent
-# retry single-flight, and controllable-clock retention/expiry (fixed
-# 900-second validity never extended by 400-day record retention; 410
-# without re-execution at idempotency expiry) — and writes the common
-# verification envelope with kind "security".
+# under fresh keys and subjects, scope-bound capabilities (foreign application
+# and changed namespace/locale scope presentations are 409 receipt_stale at
+# suite level; the target/source environment binding halves are proven at unit
+# level in internal/receipts), the fail-closed authorization boundary of
+# preview issuance (no grants → denied, no receipt row written),
+# stale-versus-completed-replay ordering, concurrent retry single-flight, and
+# controllable-clock retention/expiry (fixed 900-second validity never
+# extended by 400-day record retention; 410 without re-execution at idempotency
+# expiry) — and writes the common verification envelope with kind "security".
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root_dir"

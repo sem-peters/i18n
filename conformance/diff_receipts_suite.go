@@ -3,6 +3,7 @@ package conformance
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,13 +19,20 @@ import (
 	"time"
 
 	"github.com/sempeters/i18n/internal/api/translationapi"
+	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/canonical"
+	"github.com/sempeters/i18n/internal/config"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/identity"
+	"github.com/sempeters/i18n/internal/migrations"
+	"github.com/sempeters/i18n/internal/overload"
 	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/reqscope"
+	"github.com/sempeters/i18n/internal/storage"
+	"github.com/sempeters/i18n/internal/storage/sqlite"
 	"github.com/sempeters/i18n/internal/translations"
+	moderncsqlite "modernc.org/sqlite"
 )
 
 // DiffReceiptsSuite is the executable mapping for `make conformance
@@ -75,8 +83,9 @@ import (
 //   - concurrent same-key retries are gated by the DURABLE record (P4-003 fix
 //     round, finding 7): with INDEPENDENT service instances per caller, exactly
 //     one execution consumes the receipt, callers observing the running record
-//     get the documented 503 idempotency_recovery_required, and post-completion
-//     callers replay the original status and byte-identical summary;
+//     WAIT on it with bounded durable-poll timers on the manual clock (R-B
+//     wait-then-replay — never a 503) and replay the original status and
+//     byte-identical summary once the leader commits;
 //   - controllable-clock retention/expiry: the fixed 900-second validity is
 //     never extended by the 400-day default record retention, cleanup is
 //     exercised immediately-before / at / after the boundary (row survival
@@ -85,12 +94,41 @@ import (
 //   - authorization boundaries: preview issuance is fail-closed without
 //     content.read on both sides (no receipt row and no idempotency record is
 //     written), and a receipt's capability is scope-bound — presenting it
-//     against another application, target, source, or scope is 409
-//     receipt_stale.
+//     against another application or a changed namespace/locale scope is 409
+//     receipt_stale (the target/source environment binding halves are proven
+//     at unit level in internal/receipts, not by this suite);
+//   - the R-O (SEC-004) admission controls on the preview and review routes
+//     (fix round D3, ruling D-4): a saturated concurrency semaphore answers
+//     503 overloaded with Retry-After, an exhausted per-subject rate bucket
+//     answers 429 rate_limited with Retry-After, and a context canceled
+//     mid-computation aborts the preview WITHOUT issuing a receipt;
+//   - cursor route-family binding (fix round D3, ruling D-3): a receipt-bound
+//     cursor presented to a receipt-less P4-002 route is 400, a receipt-less
+//     P4-002 cursor presented to a review route is 400, and a receipt-bound
+//     cursor with its matching X-I18N-Receipt on a review route is 200;
+//   - exact-string limit hashing (fix round D3, ruling m3): ?limit=007 and
+//     ?limit=7 produce different payload hashes, a same-key retry across
+//     spellings is 409 idempotency_payload_mismatch, and a same-key same-
+//     spelling retry replays;
+//   - strict-decode schema fidelity (fix round D3, ruling D-2): an explicit
+//     "namespaceSlug":"" is 400 validation_failed with zero idempotency and
+//     receipt records written, while the absent-field control is 200; an
+//     oversized preview body is 413 payload_too_large (ruling m2);
+//   - the R-Q cost half (fix round D3, ruling m22): a stale declared revision
+//     basis is a recorded 409 that never enters the phase-B content read —
+//     proven behaviorally on both backends (the after-snapshot-read hook never
+//     fires) and by driver-level statement counting on the SQLite leg (zero
+//     translation_keys/translation_values statements).
 //
-// It claims NO HTTP transport, no copy/exact-replace apply execution
-// (P4-006/P4-007 own those), and no permission revalidation inside an apply
-// transaction beyond the receipt binding checks (the apply flows own those).
+// Five registered preview_http_* cases drive the full authenticated HTTP
+// stack — the reqscope Authenticator, the Enforcer gates, and the mounted
+// translationapi handler with the R-O admission controls wired exactly as the
+// production composition root wires them (cmd/server/api.go) — so wire-hash
+// reproduction, strict-decode rejections, error mappings, replay envelopes,
+// cursor family binding, and the admission controls are proven at route level.
+// The suite still claims no copy/exact-replace apply execution (P4-006/P4-007
+// own those) and no permission revalidation inside an apply transaction beyond
+// the receipt binding checks (the apply flows own those).
 func DiffReceiptsSuite() Suite {
 	return Suite{
 		Name: "diff_receipts",
@@ -116,6 +154,10 @@ func DiffReceiptsSuite() Suite {
 			{Name: "preview_http_replay_and_error_mappings", Requirements: []string{"API-008", "DFF-004"}, Run: diffReceiptsPreviewHTTPReplayAndErrorMappings},
 			{Name: "preview_http_review_session_receipt_enforced", Requirements: []string{"API-008", "DFF-004"}, Run: diffReceiptsPreviewHTTPReviewSessionReceiptEnforced},
 			{Name: "preview_http_namespace_filter_and_order_desc", Requirements: []string{"DFF-004"}, Run: diffReceiptsPreviewHTTPNamespaceFilterAndOrderDesc},
+			{Name: "preview_http_admission_controls_enforced", Requirements: []string{"SEC-004", "API-008"}, Run: diffReceiptsPreviewHTTPAdmissionControlsEnforced},
+			{Name: "preview_http_cursor_route_family_binding", Requirements: []string{"DFF-004", "API-008"}, Run: diffReceiptsPreviewHTTPCursorRouteFamilyBinding},
+			{Name: "preview_http_limit_spelling_payload_hash", Requirements: []string{"API-008"}, Run: diffReceiptsPreviewHTTPLimitSpellingPayloadHash},
+			{Name: "declared_revision_basis_skips_content_reads", Requirements: []string{"API-008", "DFF-004"}, Run: diffReceiptsDeclaredRevisionBasisSkipsContentReads},
 		},
 	}
 }
@@ -1190,11 +1232,17 @@ func diffReceiptsConcurrentRetriesSingleFlight(t *testing.T, ctx *Context) {
 	waiterDone := make([]chan outcome, callers)
 	for i := 0; i < callers; i++ {
 		waiterDone[i] = make(chan outcome, 1)
-		go func(index int) {
-			idemService, receiptService := newDiffReceiptsIndependentServices(t, ctx)
+		// Fix round D3 (m21): construct the independent services on the TEST
+		// goroutine BEFORE spawning the waiter. newDiffReceiptsIndependentServices
+		// fails via t.Fatalf, and testing.FailNow must never run on a waiter
+		// goroutine — an infrastructure failure there would silently kill only
+		// that goroutine and surface as a confusing bound timeout instead of
+		// the actual construction error.
+		idemService, receiptService := newDiffReceiptsIndependentServices(t, ctx)
+		go func(index int, idemService *idempotency.Service, receiptService *receipts.Service) {
 			result, err := idemService.DoTx(waitCtx, request, diffReceiptsMakeApplyHandler(receiptService, token, &executions))
 			waiterDone[index] <- outcome{result: result, err: err}
-		}(i)
+		}(i, idemService, receiptService)
 	}
 	// Every waiter must arm its durable-poll timer (proving it is WAITING on
 	// the durable record, not erroring and not re-executing).
@@ -1918,9 +1966,24 @@ type diffReceiptsHTTPFixture struct {
 	service *translations.Service
 	store   *domain.TranslationStore
 	handler http.Handler
+	// R-O (SEC-004) admission controls (fix round D3, ruling D-4): the exact
+	// semaphore and rate-bucket instances the handler was constructed with,
+	// exposed so cases can saturate and exhaust them deterministically.
+	exportSemaphore *overload.Semaphore
+	exportRateLimit *overload.BucketManager
 }
 
 func newDiffReceiptsHTTPFixture(t *testing.T, ctx *Context) *diffReceiptsHTTPFixture {
+	t.Helper()
+	return newDiffReceiptsHTTPFixtureWithHook(t, ctx, nil)
+}
+
+// newDiffReceiptsHTTPFixtureWithHook builds the HTTP fixture with the
+// translations.PreviewAfterSnapshotReadHook wired (nil disables it). The hook
+// fires after the preview snapshot-read transaction commits and before the
+// diff computation, so a case can cancel the request context inside the
+// compute window deterministically (fix round D3, ruling D-4 leg (c)).
+func newDiffReceiptsHTTPFixtureWithHook(t *testing.T, ctx *Context, hook func(context.Context)) *diffReceiptsHTTPFixture {
 	t.Helper()
 	base := newP2_009Fixture(t, ctx)
 	receiptService, err := receipts.NewService(ctx.DB, ctx.Backend,
@@ -1944,6 +2007,8 @@ func newDiffReceiptsHTTPFixture(t *testing.T, ctx *Context) *diffReceiptsHTTPFix
 		Idempotency:  base.idem,
 		Receipts:     receiptService,
 		Audit:        base.audit,
+
+		PreviewAfterSnapshotReadHook: hook,
 	})
 	if err != nil {
 		t.Fatalf("NewService(translations): %v", err)
@@ -1967,18 +2032,40 @@ func newDiffReceiptsHTTPFixture(t *testing.T, ctx *Context) *diffReceiptsHTTPFix
 	if err != nil {
 		t.Fatalf("NewEnforcer: %v", err)
 	}
+	// R-O (SEC-004) admission controls (fix round D3, ruling D-4): the handler
+	// is constructed WITH the overload options EXACTLY as the production
+	// composition root wires them in cmd/server/api.go:269-289 — the same
+	// options with the same production default values from internal/config —
+	// so a wiring regression cannot pass silently: the admission-controls case
+	// saturates the semaphore and exhausts the rate bucket through these very
+	// instances and requires the registered 503 overloaded / 429 rate_limited
+	// answers. The bucket manager runs on the leg's manual clock (production
+	// passes nil → time.Now) so token accrual is deterministic under test.
+	exportSemaphore := overload.NewSemaphore(config.DefaultOverloadExportMaxConcurrent)
+	exportRateLimit := overload.NewBucketManager(
+		config.DefaultOverloadExportPerSubjectPerSecond,
+		config.DefaultOverloadExportPerSubjectBurst,
+		10*time.Minute,
+		ctx.Clock.Now,
+	)
 	handler, err := translationapi.NewHandler(service, enforcer,
 		translationapi.WithClock(ctx.Clock.Now),
 		translationapi.WithRequestIDGenerator(func() (string, error) { return ctx.ULIDs.NewULIDString() }),
+		translationapi.WithExportConcurrencyLimit(exportSemaphore),
+		translationapi.WithExportRateLimit(exportRateLimit),
+		translationapi.WithExportTimeout(config.DefaultOverloadExportTimeout),
+		translationapi.WithRetryAfterSeconds(config.DefaultOverloadRetryAfterSeconds),
 	)
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
 	return &diffReceiptsHTTPFixture{
-		base:    base,
-		service: service,
-		store:   store,
-		handler: authenticator.Middleware(handler.Routes()),
+		base:            base,
+		service:         service,
+		store:           store,
+		handler:         authenticator.Middleware(handler.Routes()),
+		exportSemaphore: exportSemaphore,
+		exportRateLimit: exportRateLimit,
 	}
 }
 
@@ -2045,11 +2132,22 @@ func (f *diffReceiptsHTTPFixture) postPreview(t *testing.T, ctx *Context, secret
 
 // expectedPreviewHash recomputes the API-008 payload hash INDEPENDENTLY from
 // the public wire request plus the registered algorithm (coordinator ruling
-// R-D, recorded in ADR-0053): the test builds the canonical body from the
-// registered field names and the envelope from the registered operationId,
-// route template, and contentSchema — exactly what an independent client
-// would compute — and the implementation's hash must match it byte-for-byte.
-func diffReceiptsExpectedPreviewHash(t *testing.T, appSlug, source, target, structure, namespaceSlug string, query map[string][]string, receipt string) string {
+// R-D, recorded in ADR-0053; fix round D3, ruling D-2): the test builds the
+// canonical body from the registered field names and the envelope from the
+// registered operationId, route template, and contentSchema — exactly what an
+// independent client would compute — and the implementation's hash must match
+// it byte-for-byte.
+//
+// The recomputation implements the REGISTERED algorithm — strict-parse,
+// schema-validate, then CJSONv1 of the parsed validated value — hashing ALL
+// present validated fields with their exact wire values: namespaceSlug is
+// hashed whenever the field is PRESENT (non-nil) with the exact string sent,
+// and the query map carries the exact wire spellings (a ?limit=007 hashes
+// "007", never the normalized "7"). An explicit empty namespaceSlug is
+// schema-invalid (registered minLength:1) and rejected before any hash
+// exists, so no accepted request ever drops a present field — and this
+// independent recomputation shares no drop/normalize logic with the server.
+func diffReceiptsExpectedPreviewHash(t *testing.T, appSlug, source, target, structure string, namespaceSlug *string, query map[string][]string, receipt string) string {
 	t.Helper()
 	body := canonical.Object{
 		"sourceEnvironmentSlug": "dev",
@@ -2058,8 +2156,8 @@ func diffReceiptsExpectedPreviewHash(t *testing.T, appSlug, source, target, stru
 		"targetContentRevision": target,
 		"structureRevision":     structure,
 	}
-	if namespaceSlug != "" {
-		body["namespaceSlug"] = namespaceSlug
+	if namespaceSlug != nil {
+		body["namespaceSlug"] = *namespaceSlug
 	}
 	raw, err := canonical.Marshal(body)
 	if err != nil {
@@ -2245,7 +2343,7 @@ func diffReceiptsPreviewHTTPWireContract(t *testing.T, ctx *Context) {
 
 	// R-D: the payload hash an independent client recomputes from the public
 	// request plus the registered algorithm must match the recorded hash.
-	expected := diffReceiptsExpectedPreviewHash(t, "acme", source, target, structure, "", map[string][]string{}, "")
+	expected := diffReceiptsExpectedPreviewHash(t, "acme", source, target, structure, nil, map[string][]string{}, "")
 	if got := recorder.Header().Get("Idempotency-Payload-Hash"); got != expected {
 		t.Errorf("Idempotency-Payload-Hash = %s, want the independently recomputed %s", got, expected)
 	}
@@ -2277,11 +2375,16 @@ func diffReceiptsPreviewHTTPWireContract(t *testing.T, ctx *Context) {
 
 // diffReceiptsPreviewHTTPStrictDecodeRejections proves the strict-decode
 // contract of the preview route (coordinator rulings R-D and R-I, recorded in
-// ADR-0053): duplicate object names, invalid UTF-8, lone surrogates, unknown
-// fields, missing/empty/malformed registered-required revision fields,
-// non-string fields, trailing data, repeated singleton query parameters, and
-// invalid order values are all rejected 400 validation_failed BEFORE the
-// idempotency lookup — no idempotency record is written for any rejection.
+// ADR-0053; fix round D3 rulings D-2 and m2): duplicate object names, invalid
+// UTF-8, lone surrogates, unknown fields, missing/empty/malformed
+// registered-required revision fields, non-string fields, trailing data,
+// repeated singleton query parameters, invalid order values, and an explicitly
+// present empty namespaceSlug (registered minLength:1, ruling D-2) are all
+// rejected 400 validation_failed BEFORE the idempotency lookup — no
+// idempotency record and no receipt row is written for any rejection. An
+// oversized body is the registered 413 payload_too_large (ruling m2), and the
+// absent-namespaceSlug control proves the rejections are field-specific (200
+// with exactly one record of each kind written).
 func diffReceiptsPreviewHTTPStrictDecodeRejections(t *testing.T, ctx *Context) {
 	fixture := newDiffReceiptsHTTPFixture(t, ctx)
 	application, secret := fixture.base.setupAPIKey(t, "acme", domain.ScopeContentRead)
@@ -2306,6 +2409,10 @@ func diffReceiptsPreviewHTTPStrictDecodeRejections(t *testing.T, ctx *Context) {
 		{"trailing data", valid + ` {}`, ""},
 		{"repeated singleton query parameter", valid, "limit=1&limit=2"},
 		{"invalid order value", valid, "order=sideways"},
+		// D-2 (fix round D3): an explicitly present empty namespaceSlug is
+		// schema-invalid (registered minLength:1) and rejected like every
+		// required-field rejection — before the idempotency lookup.
+		{"explicit empty namespaceSlug (registered minLength:1)", `{"sourceEnvironmentSlug":"dev","targetEnvironmentSlug":"prod","sourceContentRevision":"` + source + `","targetContentRevision":"` + target + `","structureRevision":"` + structure + `","namespaceSlug":""}`, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2324,14 +2431,50 @@ func diffReceiptsPreviewHTTPStrictDecodeRejections(t *testing.T, ctx *Context) {
 	fixture.handler.ServeHTTP(recorder, request)
 	requireAPIError(t, recorder, http.StatusUnsupportedMediaType, "unsupported_media_type")
 
+	// m2 (fix round D3): an oversized preview body is the registered 413
+	// payload_too_large — not 400 validation_failed — and writes no
+	// idempotency record (the size check runs before the strict decode and
+	// before the idempotency lookup).
+	oversized := fixture.postPreview(t, ctx, secret, "acme", valid+strings.Repeat(" ", 5000), "", ctx.NextULID().String())
+	requireAPIError(t, oversized, http.StatusRequestEntityTooLarge, "payload_too_large")
+
 	// R-D: every rejection happened BEFORE the idempotency lookup — no
-	// idempotency record was written for any rejected request.
+	// idempotency record was written for any rejected request, and no receipt
+	// row exists either.
 	var count int
 	if err := ctx.DB.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM idempotency_records").Scan(&count); err != nil {
 		t.Fatalf("count idempotency records: %v", err)
 	}
 	if count != 0 {
 		t.Errorf("idempotency records = %d, want 0 (strict decode and validation run before the idempotency lookup)", count)
+	}
+	var receiptCount int
+	if err := ctx.DB.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM receipt_records").Scan(&receiptCount); err != nil {
+		t.Fatalf("count receipt records: %v", err)
+	}
+	if receiptCount != 0 {
+		t.Errorf("receipt records = %d, want 0 (no rejection may issue a receipt)", receiptCount)
+	}
+
+	// D-2 control (fix round D3): the ABSENT-field request is valid — the
+	// explicit-empty rejection above is specific to the present empty string,
+	// not a broken fixture. The control executes the full flow: 200 with
+	// exactly one idempotency record and one receipt row written.
+	control := fixture.postPreview(t, ctx, secret, "acme", valid, "", ctx.NextULID().String())
+	if control.Code != http.StatusOK {
+		t.Fatalf("absent-namespaceSlug control status = %d, want 200 (body %s)", control.Code, control.Body.String())
+	}
+	if err := ctx.DB.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM idempotency_records").Scan(&count); err != nil {
+		t.Fatalf("count idempotency records after control: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("idempotency records after control = %d, want 1 (the absent-field control executes the full flow)", count)
+	}
+	if err := ctx.DB.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM receipt_records").Scan(&receiptCount); err != nil {
+		t.Fatalf("count receipt records after control: %v", err)
+	}
+	if receiptCount != 1 {
+		t.Errorf("receipt records after control = %d, want 1", receiptCount)
 	}
 }
 
@@ -2607,7 +2750,8 @@ func diffReceiptsPreviewHTTPNamespaceFilterAndOrderDesc(t *testing.T, ctx *Conte
 		}
 	}
 	// The filtered hash binds the namespaceSlug field verbatim (R-D).
-	expected := diffReceiptsExpectedPreviewHash(t, "acme", source, target, structure, "app", map[string][]string{}, "")
+	namespaceSlug := "app"
+	expected := diffReceiptsExpectedPreviewHash(t, "acme", source, target, structure, &namespaceSlug, map[string][]string{}, "")
 	if got := filtered.Header().Get("Idempotency-Payload-Hash"); got != expected {
 		t.Errorf("filtered Idempotency-Payload-Hash = %s, want the independently recomputed %s (namespaceSlug hashed verbatim)", got, expected)
 	}
@@ -2662,4 +2806,753 @@ func diffReceiptsDetailKeys(t *testing.T, document map[string]any) []string {
 		keys = append(keys, detail["namespaceSlug"].(string)+"/"+detail["translationKey"].(string))
 	}
 	return keys
+}
+
+// diffReceiptsPreviewHTTPAdmissionControlsEnforced proves the R-O (SEC-004)
+// admission controls at route level (fix round D3, ruling D-4), through the
+// fixture whose handler wires the overload options exactly as the production
+// composition root wires them (cmd/server/api.go:269-289):
+//   - (a) a saturated concurrency semaphore answers 503 overloaded with
+//     Retry-After BEFORE any validation or idempotency lookup — zero
+//     idempotency records and zero receipt rows are written;
+//   - (b) an exhausted per-subject rate bucket answers 429 rate_limited with
+//     Retry-After after authorization and before any storage access — zero
+//     NEW records are written — and the bucket recovers when the manual
+//     clock advances (control);
+//   - (c) a context canceled inside the compute window (via the
+//     after-snapshot-read hook) aborts the preview WITHOUT issuing a receipt:
+//     no idempotency record and no receipt row is written, and the
+//     service-level companion proves the RAW context cancellation propagates
+//     out of the compute phase (not a mapped service error) — which is what
+//     pins the compute-phase cancellation check itself.
+//
+// All codes/statuses match docs/contract/error-codes-v1.json exactly:
+// overloaded = 503 retryable with Retry-After; rate_limited = 429 retryable
+// with Retry-After.
+func diffReceiptsPreviewHTTPAdmissionControlsEnforced(t *testing.T, ctx *Context) {
+	bg := context.Background()
+	countRows := func(table string) int {
+		t.Helper()
+		var count int
+		if err := ctx.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return count
+	}
+
+	// The hook fires inside the compute window (after the snapshot-read
+	// transaction commits, before the diff computation) on every phase-B
+	// preview through this fixture; hookCancel is armed only for leg (c).
+	// Everything runs synchronously on the test goroutine.
+	var hookCancel context.CancelFunc
+	hookFired := false
+	fixture := newDiffReceiptsHTTPFixtureWithHook(t, ctx, func(context.Context) {
+		hookFired = true
+		if hookCancel != nil {
+			hookCancel()
+		}
+	})
+	application := fixture.base.setupApp(t, "acme")
+	keyID, secret := fixture.base.createAPIKey(t, application.ID, "admission")
+	fixture.base.grantAPIKeyAll(t, application.ID, keyID, domain.ScopeContentRead)
+	fixture.seedPair(t, application.ID)
+	source, target, structure := diffReceiptsHTTPBasis(t, ctx, application.ID)
+	body := diffReceiptsPreviewBody(source, target, structure)
+	subject := authz.Subject{Kind: authz.SubjectAPIKey, ID: keyID}.String()
+
+	// --- (a) saturated semaphore → 503 overloaded + Retry-After ---
+	// Drain every slot through the fixture's own semaphore instance — the same
+	// instance the handler acquired — so the next request finds the gate
+	// saturated. Deterministic: no concurrency, no wall clock.
+	for i := 0; i < fixture.exportSemaphore.Capacity(); i++ {
+		if !fixture.exportSemaphore.Acquire() {
+			t.Fatalf("semaphore slot %d of %d: Acquire failed before saturation", i, fixture.exportSemaphore.Capacity())
+		}
+	}
+	saturated := fixture.postPreview(t, ctx, secret, "acme", body, "", ctx.NextULID().String())
+	envelope := requireAPIError(t, saturated, http.StatusServiceUnavailable, "overloaded")
+	if !envelope.Error.Retryable {
+		t.Errorf("overloaded retryable = false, want true (registered retryable)")
+	}
+	wantRetryAfter := strconv.Itoa(config.DefaultOverloadRetryAfterSeconds)
+	if got := saturated.Header().Get("Retry-After"); got != wantRetryAfter {
+		t.Errorf("Retry-After header = %q, want %s", got, wantRetryAfter)
+	}
+	if envelope.Error.RetryAfterSeconds != config.DefaultOverloadRetryAfterSeconds {
+		t.Errorf("retryAfterSeconds = %d, want %d", envelope.Error.RetryAfterSeconds, config.DefaultOverloadRetryAfterSeconds)
+	}
+	if got := countRows("idempotency_records"); got != 0 {
+		t.Errorf("idempotency records = %d, want 0 (the semaphore gate sheds before any lookup)", got)
+	}
+	if got := countRows("receipt_records"); got != 0 {
+		t.Errorf("receipt records = %d, want 0 (the semaphore gate sheds before issuance)", got)
+	}
+	// Release every slot: the same request must now succeed — the control
+	// proving the 503 came from saturation, not a broken fixture.
+	for i := 0; i < fixture.exportSemaphore.Capacity(); i++ {
+		fixture.exportSemaphore.Release()
+	}
+	control := fixture.postPreview(t, ctx, secret, "acme", body, "", ctx.NextULID().String())
+	if control.Code != http.StatusOK {
+		t.Fatalf("post-release control status = %d, want 200 (body %s)", control.Code, control.Body.String())
+	}
+	if got := countRows("idempotency_records"); got != 1 {
+		t.Fatalf("idempotency records after control = %d, want 1", got)
+	}
+	if got := countRows("receipt_records"); got != 1 {
+		t.Fatalf("receipt records after control = %d, want 1", got)
+	}
+
+	// --- (b) exhausted rate bucket → 429 rate_limited + Retry-After ---
+	// Drain the subject's bucket through the fixture's own manager instance
+	// until it refuses (the bucket started full at the production burst and
+	// earlier legs consumed some tokens); the manual clock is frozen, so no
+	// token refills unless the case advances it.
+	drained := 0
+	for fixture.exportRateLimit.Allow(subject) {
+		drained++
+		if drained > config.DefaultOverloadExportPerSubjectBurst {
+			t.Fatalf("rate bucket never exhausted after %d drains", drained)
+		}
+	}
+	exhausted := fixture.postPreview(t, ctx, secret, "acme", body, "", ctx.NextULID().String())
+	envelope = requireAPIError(t, exhausted, http.StatusTooManyRequests, "rate_limited")
+	if !envelope.Error.Retryable {
+		t.Errorf("rate_limited retryable = false, want true (registered retryable)")
+	}
+	if got := exhausted.Header().Get("Retry-After"); got != wantRetryAfter {
+		t.Errorf("Retry-After header = %q, want %s", got, wantRetryAfter)
+	}
+	if envelope.Error.RetryAfterSeconds != config.DefaultOverloadRetryAfterSeconds {
+		t.Errorf("retryAfterSeconds = %d, want %d", envelope.Error.RetryAfterSeconds, config.DefaultOverloadRetryAfterSeconds)
+	}
+	if got := countRows("idempotency_records"); got != 1 {
+		t.Errorf("idempotency records = %d, want 1 (the rate gate sheds after authorization, before any storage access — zero NEW records)", got)
+	}
+	if got := countRows("receipt_records"); got != 1 {
+		t.Errorf("receipt records = %d, want 1 (zero NEW rows)", got)
+	}
+	// Control: advancing the manual clock by one second refills the bucket
+	// (perSecond tokens), and the same request succeeds again — proving the
+	// 429 came from exhaustion, not a broken fixture.
+	ctx.Clock.Advance(time.Second)
+	recovered := fixture.postPreview(t, ctx, secret, "acme", body, "", ctx.NextULID().String())
+	if recovered.Code != http.StatusOK {
+		t.Fatalf("post-refill control status = %d, want 200 (body %s)", recovered.Code, recovered.Body.String())
+	}
+	if got := countRows("idempotency_records"); got != 2 {
+		t.Fatalf("idempotency records after refill control = %d, want 2", got)
+	}
+	if got := countRows("receipt_records"); got != 2 {
+		t.Fatalf("receipt records after refill control = %d, want 2", got)
+	}
+
+	// --- (c) canceled context mid-computation aborts WITHOUT a receipt ---
+	// Arm the hook to cancel the request context inside the compute window,
+	// then drive the route with a cancelable request context.
+	hookFired = false
+	reqCtx, cancel := context.WithCancel(bg)
+	hookCancel = cancel
+	defer cancel()
+	request := httptest.NewRequestWithContext(reqCtx, http.MethodPost,
+		"https://example.test/v1/applications/acme/diffs:preview", strings.NewReader(body))
+	request.RemoteAddr = "203.0.113.10:12345"
+	request.Header.Set("Content-Type", "application/json")
+	for name, value := range mergeHeaders(bearerAuth(secret), withIdempotencyKey(ctx.NextULID().String())) {
+		request.Header.Set(name, value)
+	}
+	recorder := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(recorder, request)
+	if !hookFired {
+		t.Fatalf("the after-snapshot-read hook never fired — the request never reached the compute window")
+	}
+	// The abort surfaces as the registered 500 internal_error mapping of the
+	// raw unclassified cancellation (a real client has canceled and gone away;
+	// pinning the mapping documents the server-side behavior).
+	requireAPIError(t, recorder, http.StatusInternalServerError, "internal_error")
+	// No idempotency record and no receipt row: the compute-phase cancellation
+	// check fired BEFORE the idempotency primitive was entered.
+	if got := countRows("idempotency_records"); got != 2 {
+		t.Errorf("idempotency records = %d, want 2 (the aborted preview wrote none)", got)
+	}
+	if got := countRows("receipt_records"); got != 2 {
+		t.Errorf("receipt records = %d, want 2 (the aborted preview issued none)", got)
+	}
+
+	// Service-level companion proving the compute-phase cancellation check
+	// itself fired: the abort must propagate the RAW context cancellation out
+	// of the compute phase — not a mapped *translations.Error, which is what
+	// the idempotency primitive's error mapping would produce if the compute
+	// check were absent and the abort surfaced downstream inside DoTx.
+	hookFired = false
+	svcCtx, svcCancel := context.WithCancel(bg)
+	hookCancel = svcCancel
+	defer svcCancel()
+	actor := translations.Actor{Subject: authz.Subject{Kind: authz.SubjectAPIKey, ID: keyID}}
+	_, err := fixture.service.PreviewDiff(svcCtx, actor, translations.PreviewDiffCommand{
+		ApplicationSlug:               "acme",
+		SourceEnvironmentSlug:         "dev",
+		TargetEnvironmentSlug:         "prod",
+		IdempotencyKey:                ctx.NextULID().String(),
+		ExpectedSourceContentRevision: source,
+		ExpectedTargetContentRevision: target,
+		ExpectedStructureRevision:     structure,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("service-level abort error = %v, want the raw context.Canceled from the compute-phase check", err)
+	}
+	var svcErr *translations.Error
+	if errors.As(err, &svcErr) {
+		t.Errorf("service-level abort returned a mapped service error (status %d code %s); want the raw context cancellation — the compute-phase check must fire before the idempotency primitive", svcErr.Status, svcErr.Code)
+	}
+	if !hookFired {
+		t.Errorf("service-level companion: the after-snapshot-read hook never fired")
+	}
+	if got := countRows("idempotency_records"); got != 2 {
+		t.Errorf("idempotency records after service-level companion = %d, want 2", got)
+	}
+	if got := countRows("receipt_records"); got != 2 {
+		t.Errorf("receipt records after service-level companion = %d, want 2", got)
+	}
+}
+
+// diffReceiptsPreviewHTTPCursorRouteFamilyBinding proves the D-3 cursor
+// route-family rule at route level (fix round D3): the two route families
+// share one cursor format, so the family rule keeps the receipt contract
+// enforceable —
+//   - a receipt-bound cursor (issued by POST diffs:preview) presented to a
+//     receipt-less P4-002 route (GET diffs/values) is 400 validation_failed —
+//     with OR without the X-I18N-Receipt header (the rule keys on the ROUTE
+//     family, not the header);
+//   - a receipt-less P4-002 cursor (issued by GET diffs/values) presented to
+//     a receipt-bound review route (GET diffs:preview/values) WITH the
+//     matching receipt is 400 validation_failed;
+//   - the receipt-bound cursor with its matching X-I18N-Receipt on a review
+//     route is 200 (the positive control).
+//
+// All rejections are the registered 400 validation_failed, grant-independent
+// (cursor validation runs before authorization, R-N).
+func diffReceiptsPreviewHTTPCursorRouteFamilyBinding(t *testing.T, ctx *Context) {
+	fixture := newDiffReceiptsHTTPFixture(t, ctx)
+	application, secret := fixture.base.setupAPIKey(t, "acme", domain.ScopeContentRead)
+	fixture.seedPair(t, application.ID)
+	source, target, structure := diffReceiptsHTTPBasis(t, ctx, application.ID)
+	body := diffReceiptsPreviewBody(source, target, structure)
+	pairQuery := "source=dev&target=prod"
+
+	// Issue a review session whose first page carries a receipt-bound cursor
+	// (limit=2 over the four seeded value deltas forces a continuation).
+	preview := fixture.postPreview(t, ctx, secret, "acme", body, "limit=2", ctx.NextULID().String())
+	if preview.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, want 200 (body %s)", preview.Code, preview.Body.String())
+	}
+	document := decodeCanonical(t, preview)
+	token, ok := document["receipt"].(string)
+	if !ok || token == "" {
+		t.Fatalf("preview receipt = %v, want the raw token on first execution", document["receipt"])
+	}
+	receiptBoundCursor, ok := document["nextCursor"].(string)
+	if !ok || receiptBoundCursor == "" {
+		t.Fatalf("preview nextCursor = %v, want a receipt-bound continuation cursor", document["nextCursor"])
+	}
+	receiptHeader := map[string]string{"X-I18N-Receipt": token}
+
+	// (1) The receipt-bound cursor presented to the receipt-less P4-002 route
+	// → 400. The cursor's query identity (kind values, acme, dev→prod, no
+	// order, no namespace filter) matches this request exactly, so the family
+	// rule — not an identity mismatch — is what rejects it.
+	p4002Path := "/v1/applications/acme/diffs/values?" + pairQuery + "&limit=2&cursor=" + url.QueryEscape(receiptBoundCursor)
+	toP4002 := doRequest(t, fixture.handler, http.MethodGet, p4002Path, "", bearerAuth(secret))
+	requireAPIError(t, toP4002, http.StatusBadRequest, "validation_failed")
+
+	// (1b) Even WITH the matching receipt header presented, the P4-002 route
+	// remains the receipt-less family — the rule keys on the route, not the
+	// header — so the receipt-bound cursor is still rejected.
+	toP4002WithHeader := doRequest(t, fixture.handler, http.MethodGet, p4002Path, "",
+		mergeHeaders(bearerAuth(secret), receiptHeader))
+	requireAPIError(t, toP4002WithHeader, http.StatusBadRequest, "validation_failed")
+
+	// (2) A receipt-less P4-002 cursor presented to the review route WITH the
+	// matching receipt → 400. First obtain the P4-002 cursor from the
+	// receipt-less route itself (its own family's cursor, unchanged).
+	p4002Page := doRequest(t, fixture.handler, http.MethodGet,
+		"/v1/applications/acme/diffs/values?"+pairQuery+"&limit=2", "", bearerAuth(secret))
+	if p4002Page.Code != http.StatusOK {
+		t.Fatalf("P4-002 values page status = %d, want 200 (body %s)", p4002Page.Code, p4002Page.Body.String())
+	}
+	p4002Cursor, ok := decodeCanonical(t, p4002Page)["nextCursor"].(string)
+	if !ok || p4002Cursor == "" {
+		t.Fatalf("P4-002 nextCursor = %v, want a receipt-less continuation cursor", decodeCanonical(t, p4002Page)["nextCursor"])
+	}
+	reviewPath := "/v1/applications/acme/diffs:preview/values?" + pairQuery + "&limit=2&cursor=" + url.QueryEscape(p4002Cursor)
+	toReview := doRequest(t, fixture.handler, http.MethodGet, reviewPath, "",
+		mergeHeaders(bearerAuth(secret), receiptHeader))
+	requireAPIError(t, toReview, http.StatusBadRequest, "validation_failed")
+
+	// (3) Positive control: the receipt-bound cursor with its matching
+	// X-I18N-Receipt on the review route → 200.
+	okPath := "/v1/applications/acme/diffs:preview/values?" + pairQuery + "&limit=2&cursor=" + url.QueryEscape(receiptBoundCursor)
+	okPage := doRequest(t, fixture.handler, http.MethodGet, okPath, "",
+		mergeHeaders(bearerAuth(secret), receiptHeader))
+	if okPage.Code != http.StatusOK {
+		t.Fatalf("matching cursor+receipt on review route status = %d, want 200 (body %s)", okPage.Code, okPage.Body.String())
+	}
+	if kind := decodeCanonical(t, okPage)["kind"]; kind != "diff-preview-value-page" {
+		t.Errorf("review page kind = %v, want diff-preview-value-page", kind)
+	}
+}
+
+// diffReceiptsPreviewHTTPLimitSpellingPayloadHash proves the m3 exact-string
+// limit hashing at route level (fix round D3): the registered envelope
+// algorithm hashes the query as EXACT string values, so wire-distinct
+// spellings of the same numeric limit produce different payload hashes —
+//   - ?limit=007 and ?limit=7 answer 200 with DIFFERENT Idempotency-Payload-Hash
+//     values, each matching the independent recomputation over the exact wire
+//     spelling;
+//   - a same-key retry across spellings is 409 idempotency_payload_mismatch;
+//   - a same-key same-spelling retry replays (Idempotency-Replayed: true).
+func diffReceiptsPreviewHTTPLimitSpellingPayloadHash(t *testing.T, ctx *Context) {
+	fixture := newDiffReceiptsHTTPFixture(t, ctx)
+	application, secret := fixture.base.setupAPIKey(t, "acme", domain.ScopeContentRead)
+	fixture.seedPair(t, application.ID)
+	source, target, structure := diffReceiptsHTTPBasis(t, ctx, application.ID)
+	body := diffReceiptsPreviewBody(source, target, structure)
+
+	// Two wire-distinct spellings of the same numeric limit (Atoi accepts
+	// both) must hash differently and match the independent recomputation
+	// over the EXACT wire spelling.
+	padded := fixture.postPreview(t, ctx, secret, "acme", body, "limit=007", ctx.NextULID().String())
+	if padded.Code != http.StatusOK {
+		t.Fatalf("limit=007 status = %d, want 200 (body %s)", padded.Code, padded.Body.String())
+	}
+	plain := fixture.postPreview(t, ctx, secret, "acme", body, "limit=7", ctx.NextULID().String())
+	if plain.Code != http.StatusOK {
+		t.Fatalf("limit=7 status = %d, want 200 (body %s)", plain.Code, plain.Body.String())
+	}
+	paddedHash := padded.Header().Get("Idempotency-Payload-Hash")
+	plainHash := plain.Header().Get("Idempotency-Payload-Hash")
+	if paddedHash == "" || plainHash == "" {
+		t.Fatalf("payload hashes = %q / %q, want both present", paddedHash, plainHash)
+	}
+	if paddedHash == plainHash {
+		t.Errorf("?limit=007 and ?limit=7 produced the identical payload hash %s — the exact wire spelling must be hashed", paddedHash)
+	}
+	expectedPadded := diffReceiptsExpectedPreviewHash(t, "acme", source, target, structure, nil,
+		map[string][]string{"limit": {"007"}}, "")
+	if paddedHash != expectedPadded {
+		t.Errorf("limit=007 payload hash = %s, want the independently recomputed %s (exact spelling \"007\")", paddedHash, expectedPadded)
+	}
+	expectedPlain := diffReceiptsExpectedPreviewHash(t, "acme", source, target, structure, nil,
+		map[string][]string{"limit": {"7"}}, "")
+	if plainHash != expectedPlain {
+		t.Errorf("limit=7 payload hash = %s, want the independently recomputed %s (exact spelling \"7\")", plainHash, expectedPlain)
+	}
+
+	// Same key + different spelling → 409 idempotency_payload_mismatch.
+	key := ctx.NextULID().String()
+	first := fixture.postPreview(t, ctx, secret, "acme", body, "limit=007", key)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first execution status = %d, want 200 (body %s)", first.Code, first.Body.String())
+	}
+	crossSpelling := fixture.postPreview(t, ctx, secret, "acme", body, "limit=7", key)
+	requireAPIError(t, crossSpelling, http.StatusConflict, "idempotency_payload_mismatch")
+
+	// Same key + same spelling → replay of the original result.
+	sameSpelling := fixture.postPreview(t, ctx, secret, "acme", body, "limit=007", key)
+	if sameSpelling.Code != http.StatusOK {
+		t.Fatalf("same-spelling retry status = %d, want the replayed 200 (body %s)", sameSpelling.Code, sameSpelling.Body.String())
+	}
+	if got := sameSpelling.Header().Get("Idempotency-Replayed"); got != "true" {
+		t.Errorf("same-spelling retry Idempotency-Replayed = %q, want true", got)
+	}
+	if got := sameSpelling.Header().Get("Idempotency-Payload-Hash"); got != first.Header().Get("Idempotency-Payload-Hash") {
+		t.Errorf("same-spelling retry payload hash = %s, want the original %s", got, first.Header().Get("Idempotency-Payload-Hash"))
+	}
+}
+
+// diffReceiptsDeclaredRevisionBasisSkipsContentReads proves the R-Q cost half
+// (fix round D3, ruling m22): a stale declared revision basis is a recorded
+// 409 that performs ZERO content reads — the preview never enters the phase-B
+// one-snapshot content read. Two complementary proofs:
+//   - Behavioral, on BOTH backends: the PreviewAfterSnapshotReadHook (which
+//     fires only after the phase-B content reads commit) never fires for a
+//     stale-basis preview while it fires for a matching-basis control; the
+//     stale preview is a recorded 409 diff_snapshot_changed with zero new
+//     receipt rows, and its own retry replays the recorded outcome.
+//   - Statement-count, on the SQLITE leg: driver-level instrumentation at the
+//     database/sql Prepare seam (the pattern of
+//     internal/api/translationapi/export_statement_count_test.go) over a full
+//     preview stack on an isolated database opened through a counting driver
+//     proves the stale-basis preview executes ZERO
+//     translation_keys/translation_values statements while the matching-basis
+//     control performs content reads — proving both the skip and the
+//     instrument. The PostgreSQL leg runs the behavioral half only: the pgx
+//     stdlib connector offers no driver-name seam for suite-level wrapping
+//     (the R-P SQLite-only-instrumentation precedent); the remainder is
+//     logged under NEEDS COORDINATOR in .tmp/FIX-D3-DECISIONS.md.
+func diffReceiptsDeclaredRevisionBasisSkipsContentReads(t *testing.T, ctx *Context) {
+	bg := context.Background()
+
+	// ---- behavioral half (both backends) ----
+	hookFired := false
+	fixture := newDiffReceiptsServiceFixtureWithHook(t, ctx, func(context.Context) { hookFired = true })
+	application := fixture.crud.createApplication(t, "acme")
+	fixture.crud.buildStructure(t, application.ID)
+	user := fixture.crud.createUser(t, "reviewer@example.com")
+	fixture.crud.grantReadWrite(t, application.ID, user.ID)
+	actor := actorFor(user)
+	diffReceiptsSeedPair(t, fixture, application.ID)
+
+	probe, err := fixture.service.DiffEnvironments(bg, actor, translations.DiffCommand{
+		ApplicationSlug: application.Slug, SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod",
+	})
+	if err != nil {
+		t.Fatalf("DiffEnvironments: %v", err)
+	}
+	basis := translations.PreviewDiffCommand{
+		ApplicationSlug:               application.Slug,
+		SourceEnvironmentSlug:         "dev",
+		TargetEnvironmentSlug:         "prod",
+		ExpectedSourceContentRevision: probe.SourceVector.ContentRevision,
+		ExpectedTargetContentRevision: probe.TargetVector.ContentRevision,
+		ExpectedStructureRevision:     probe.TargetVector.StructureRevision,
+	}
+	countReceiptRows := func() int {
+		t.Helper()
+		var count int
+		if err := ctx.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&count); err != nil {
+			t.Fatalf("count receipt records: %v", err)
+		}
+		return count
+	}
+
+	// Control: a matching declared basis enters phase B — the hook fires and
+	// a receipt is issued.
+	hookFired = false
+	matching := basis
+	matching.IdempotencyKey = ctx.NextULID().String()
+	first, err := fixture.service.PreviewDiff(bg, actor, matching)
+	if err != nil {
+		t.Fatalf("PreviewDiff(matching basis): %v", err)
+	}
+	if first.Status != 200 {
+		t.Fatalf("matching-basis status = %d, want 200", first.Status)
+	}
+	if !hookFired {
+		t.Fatalf("matching-basis control: the after-snapshot-read hook never fired — the control did not enter phase B")
+	}
+
+	// Move the state past the declared basis with a REAL edit.
+	if _, err := fixture.crud.translations.PutValue(bg, application.ID, "prod", "app", "shared", "en", "moved"); err != nil {
+		t.Fatalf("edit target: %v", err)
+	}
+
+	// Stale declared basis: recorded 409, the hook NEVER fires (the phase-B
+	// content read is never entered), zero new receipt rows, and the own
+	// retry replays the recorded outcome.
+	rowsBefore := countReceiptRows()
+	hookFired = false
+	stale := basis
+	stale.IdempotencyKey = ctx.NextULID().String()
+	staleResult, err := fixture.service.PreviewDiff(bg, actor, stale)
+	if err != nil {
+		t.Fatalf("PreviewDiff(stale basis): %v", err)
+	}
+	if staleResult.Status != 409 || staleResult.Code != translations.CodeDiffSnapshotChanged {
+		t.Fatalf("stale basis = %+v, want recorded 409 %s", staleResult, translations.CodeDiffSnapshotChanged)
+	}
+	if hookFired {
+		t.Errorf("stale declared basis entered the phase-B content read (the after-snapshot-read hook fired) — R-Q requires zero content reads")
+	}
+	if got := countReceiptRows(); got != rowsBefore {
+		t.Errorf("receipt rows = %d, want %d (a stale basis issues no receipt)", got, rowsBefore)
+	}
+	staleRetry, err := fixture.service.PreviewDiff(bg, actor, stale)
+	if err != nil {
+		t.Fatalf("PreviewDiff(stale retry): %v", err)
+	}
+	if !staleRetry.Replayed || staleRetry.Status != 409 {
+		t.Errorf("stale retry = %+v, want replayed 409", staleRetry)
+	}
+
+	// ---- statement-count half (SQLite leg only) ----
+	if ctx.Backend == storage.BackendSQLite {
+		diffReceiptsDeclaredBasisStatementCount(t, ctx)
+	}
+}
+
+// diffReceiptsStatementCounter accumulates driver-level statement counts at
+// the database/sql Prepare seam: the modernc.org/sqlite connection implements
+// neither driver.ExecerContext nor driver.QueryerContext, so database/sql
+// reaches every logical statement — inside or outside a transaction — through
+// exactly one Prepare call (the pattern of
+// internal/api/translationapi/export_statement_count_test.go). content counts
+// the statements that read the translation_keys or translation_values tables.
+type diffReceiptsStatementCounter struct {
+	total   atomic.Int64
+	content atomic.Int64
+}
+
+func (c *diffReceiptsStatementCounter) reset() {
+	c.total.Store(0)
+	c.content.Store(0)
+}
+
+// diffReceiptsCountingDriver delegates to a real modernc sqlite Driver and
+// wraps every connection it opens.
+type diffReceiptsCountingDriver struct {
+	inner   driver.Driver
+	counter *diffReceiptsStatementCounter
+}
+
+func (d *diffReceiptsCountingDriver) Open(name string) (driver.Conn, error) {
+	conn, err := d.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &diffReceiptsCountingConn{inner: conn, counter: d.counter}, nil
+}
+
+// diffReceiptsCountingConn wraps one driver connection. database/sql never
+// uses a connection concurrently, so the counting is exact.
+type diffReceiptsCountingConn struct {
+	inner   driver.Conn
+	counter *diffReceiptsStatementCounter
+}
+
+// Prepare is the single statement count point (see the counter comment).
+func (c *diffReceiptsCountingConn) Prepare(query string) (driver.Stmt, error) {
+	c.counter.total.Add(1)
+	if strings.Contains(query, "translation_keys") || strings.Contains(query, "translation_values") {
+		c.counter.content.Add(1)
+	}
+	return c.inner.Prepare(query)
+}
+
+func (c *diffReceiptsCountingConn) Close() error { return c.inner.Close() }
+
+func (c *diffReceiptsCountingConn) Begin() (driver.Tx, error) { return c.inner.Begin() }
+
+// BeginTx delegates to the inner connection's ConnBeginTx so isolation and
+// read-only options behave exactly as they do on the unwrapped driver.
+func (c *diffReceiptsCountingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	beginner, ok := c.inner.(driver.ConnBeginTx)
+	if !ok {
+		return c.Begin()
+	}
+	return beginner.BeginTx(ctx, opts)
+}
+
+// ResetSession preserves the inner connection's session-reset behavior on
+// pool reuse.
+func (c *diffReceiptsCountingConn) ResetSession(ctx context.Context) error {
+	if resetter, ok := c.inner.(driver.SessionResetter); ok {
+		return resetter.ResetSession(ctx)
+	}
+	return nil
+}
+
+// Ping preserves the inner connection's ping behavior (not counted: it is
+// not a statement).
+func (c *diffReceiptsCountingConn) Ping(ctx context.Context) error {
+	if pinger, ok := c.inner.(driver.Pinger); ok {
+		return pinger.Ping(ctx)
+	}
+	return nil
+}
+
+var (
+	diffReceiptsCountingDriverMu sync.Mutex
+	diffReceiptsCountingDriverN  int
+)
+
+// registerDiffReceiptsCountingDriver registers a fresh counting driver under
+// a unique name and returns the name for storage.Config.DriverName.
+func registerDiffReceiptsCountingDriver(t testing.TB, counter *diffReceiptsStatementCounter) string {
+	t.Helper()
+	diffReceiptsCountingDriverMu.Lock()
+	defer diffReceiptsCountingDriverMu.Unlock()
+	diffReceiptsCountingDriverN++
+	name := fmt.Sprintf("sqlite-diff-receipts-count-%d", diffReceiptsCountingDriverN)
+	sql.Register(name, &diffReceiptsCountingDriver{inner: &moderncsqlite.Driver{}, counter: counter})
+	return name
+}
+
+// diffReceiptsDeclaredBasisStatementCount proves the R-Q cost half by direct
+// statement counting on the SQLite leg (fix round D3, ruling m22): a full
+// preview stack over an isolated database opened through the counting driver
+// executes ZERO translation_keys/translation_values statements for a stale
+// declared basis, while the matching-basis control performs content reads.
+func diffReceiptsDeclaredBasisStatementCount(t *testing.T, ctx *Context) {
+	bg := context.Background()
+	counter := &diffReceiptsStatementCounter{}
+	driverName := registerDiffReceiptsCountingDriver(t, counter)
+	handle, err := storage.OpenIsolated(bg, storage.Config{
+		Backend:    storage.BackendSQLite,
+		Directory:  t.TempDir(),
+		DriverName: driverName,
+	}, sqlite.Opener{})
+	if err != nil {
+		t.Fatalf("open isolated counting database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := handle.CloseContext(context.Background()); err != nil {
+			t.Errorf("close counting database: %v", err)
+		}
+	})
+	db := handle.DB
+	if err := migrations.Migrate(bg, db, storage.BackendSQLite); err != nil {
+		t.Fatalf("apply production migrations to counting database: %v", err)
+	}
+
+	// The full preview stack over the counting database — the same
+	// composition newCRUDFixture builds over the leg database.
+	newID := func() (string, error) { return ctx.ULIDs.NewULIDString() }
+	storeOptions := []domain.StoreOption{
+		domain.WithClock(ctx.Clock.Now),
+		domain.WithIDGenerator(newID),
+	}
+	users := identity.NewUserStore(db, storage.BackendSQLite,
+		identity.WithUserClock(ctx.Clock.Now),
+		identity.WithUserIDGenerator(newID))
+	lookup := suiteUserDirectory{store: users}
+	applications := domain.NewApplicationStore(db, storage.BackendSQLite, storeOptions...)
+	grants := domain.NewGrantStore(db, storage.BackendSQLite, lookup, storeOptions...)
+	languages := domain.NewLanguageStore(db, storage.BackendSQLite, loadSuiteCatalog(t), storeOptions...)
+	namespaces := domain.NewNamespaceStore(db, storage.BackendSQLite, storeOptions...)
+	environments := domain.NewEnvironmentStore(db, storage.BackendSQLite, storeOptions...)
+	translationStore := domain.NewTranslationStore(db, storage.BackendSQLite, storeOptions...)
+	engine := authz.NewEngine(
+		authz.NewDomainGrantReader(grants),
+		authz.NewIdentityMarkerReader(users),
+		authz.WithClock(ctx.Clock.Now),
+	)
+	idem, err := idempotency.NewService(db, storage.BackendSQLite, idempotency.DefaultPolicy(),
+		idempotency.WithServiceClock(ctx.Clock.Now),
+		idempotency.WithServiceSleep(ctx.Clock.Sleep))
+	if err != nil {
+		t.Fatalf("NewService(idempotency): %v", err)
+	}
+	receiptService, err := receipts.NewService(db, storage.BackendSQLite,
+		receipts.WithServiceClock(ctx.Clock.Now))
+	if err != nil {
+		t.Fatalf("NewService(receipts): %v", err)
+	}
+	service, err := translations.NewService(translations.Config{
+		DB:           db,
+		Rebind:       storage.BackendSQLite,
+		StoreOptions: storeOptions,
+		Applications: applications,
+		Languages:    languages,
+		Namespaces:   namespaces,
+		Environments: environments,
+		Engine:       engine,
+		Idempotency:  idem,
+		Receipts:     receiptService,
+		Audit:        &recordingAudit{},
+	})
+	if err != nil {
+		t.Fatalf("NewService(translations): %v", err)
+	}
+
+	// Seed one application with structure, one user with read/write grants,
+	// and a dev→prod delta set — all through the real stores.
+	application, err := applications.Create(bg, "acme", "Suite Application")
+	if err != nil {
+		t.Fatalf("create application: %v", err)
+	}
+	for _, locale := range []string{"en", "de"} {
+		if _, err := languages.Add(bg, application.ID, locale, false); err != nil {
+			t.Fatalf("add language %q: %v", locale, err)
+		}
+	}
+	for _, slug := range []string{"app", "admin"} {
+		if _, err := namespaces.Add(bg, application.ID, slug, "Name "+slug); err != nil {
+			t.Fatalf("add namespace %q: %v", slug, err)
+		}
+	}
+	for _, slug := range []string{"dev", "prod"} {
+		if _, err := environments.Create(bg, application.ID, slug, "Name "+slug); err != nil {
+			t.Fatalf("create environment %q: %v", slug, err)
+		}
+	}
+	user, err := users.Create(bg, "reviewer@example.com", "Suite User", dummyPasswordHash)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	for _, scope := range []domain.Scope{domain.ScopeContentRead, domain.ScopeContentWrite} {
+		if _, err := grants.Grant(bg, application.ID, user.ID, scope); err != nil {
+			t.Fatalf("grant %q: %v", scope, err)
+		}
+	}
+	engine.InvalidateAll()
+	actor := actorFor(user)
+	seed := func(env, ns, key, locale, value string) {
+		t.Helper()
+		if _, err := translationStore.PutValue(bg, application.ID, env, ns, key, locale, value); err != nil {
+			t.Fatalf("seed %s/%s/%s/%s: %v", env, ns, key, locale, err)
+		}
+	}
+	seed("dev", "app", "created", "en", "new")
+	seed("dev", "app", "shared", "en", "source")
+	seed("prod", "app", "shared", "en", "target")
+	seed("prod", "app", "deleted", "en", "old")
+
+	probe := func() translations.EnvironmentDiff {
+		t.Helper()
+		diff, err := service.DiffEnvironments(bg, actor, translations.DiffCommand{
+			ApplicationSlug: application.Slug, SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod",
+		})
+		if err != nil {
+			t.Fatalf("DiffEnvironments: %v", err)
+		}
+		return diff
+	}
+	basisCommand := func(diff translations.EnvironmentDiff, key string) translations.PreviewDiffCommand {
+		return translations.PreviewDiffCommand{
+			ApplicationSlug:               application.Slug,
+			SourceEnvironmentSlug:         "dev",
+			TargetEnvironmentSlug:         "prod",
+			IdempotencyKey:                key,
+			ExpectedSourceContentRevision: diff.SourceVector.ContentRevision,
+			ExpectedTargetContentRevision: diff.TargetVector.ContentRevision,
+			ExpectedStructureRevision:     diff.TargetVector.StructureRevision,
+		}
+	}
+
+	// Move the state past the probed basis with a REAL edit, then measure the
+	// stale-basis preview: zero content statements.
+	basisDiff := probe()
+	if _, err := translationStore.PutValue(bg, application.ID, "prod", "app", "shared", "en", "moved"); err != nil {
+		t.Fatalf("edit target: %v", err)
+	}
+	counter.reset()
+	staleResult, err := service.PreviewDiff(bg, actor, basisCommand(basisDiff, ctx.NextULID().String()))
+	if err != nil {
+		t.Fatalf("PreviewDiff(stale basis): %v", err)
+	}
+	if staleResult.Status != 409 || staleResult.Code != translations.CodeDiffSnapshotChanged {
+		t.Fatalf("stale basis = %+v, want recorded 409 %s", staleResult, translations.CodeDiffSnapshotChanged)
+	}
+	if got := counter.total.Load(); got == 0 {
+		t.Fatalf("statement counter recorded zero statements for the stale-basis preview — the instrument is not live")
+	}
+	if got := counter.content.Load(); got != 0 {
+		t.Errorf("stale declared basis performed %d content statements (translation_keys/translation_values), want 0 — R-Q requires zero content reads", got)
+	}
+
+	// Control: a matching declared basis (re-probed after the edit) performs
+	// content reads — proving the instrument counts and the flow reads content
+	// whenever the basis is not stale.
+	counter.reset()
+	matchingResult, err := service.PreviewDiff(bg, actor, basisCommand(probe(), ctx.NextULID().String()))
+	if err != nil {
+		t.Fatalf("PreviewDiff(matching basis): %v", err)
+	}
+	if matchingResult.Status != 200 {
+		t.Fatalf("matching-basis status = %d, want 200", matchingResult.Status)
+	}
+	if got := counter.content.Load(); got == 0 {
+		t.Errorf("matching-basis control performed zero content statements — the instrument or the control is broken")
+	}
 }
