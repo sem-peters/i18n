@@ -100,6 +100,17 @@ func newRoutesFixture(t testing.TB) *routesFixture {
 // through cfg.DriverName; every other caller uses the default sqlite driver.
 func newRoutesFixtureWithConfig(t testing.TB, cfg contract.Config) *routesFixture {
 	t.Helper()
+	return newRoutesFixtureWithHookAndOptions(t, cfg, nil)
+}
+
+// newRoutesFixtureWithHookAndOptions builds the full stack over the given
+// storage config with the PreviewAfterSnapshotReadHook wired into the
+// translations service (nil disables it) and additional handler options
+// appended after the standard ones (P4-003 round-D close-out: the
+// export-timeout gate test injects WithExportTimeout +
+// WithExportTimeoutContext and fires the hook inside the compute window).
+func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook func(context.Context), handlerOptions ...Option) *routesFixture {
+	t.Helper()
 	bg := context.Background()
 	handle, err := sqlite.OpenIsolated(bg, cfg)
 	if err != nil {
@@ -187,11 +198,13 @@ func newRoutesFixtureWithConfig(t testing.TB, cfg contract.Config) *routesFixtur
 		Engine:       engine,
 		Idempotency:  idem,
 		Receipts:     receiptService,
+		// Round-D close-out: the after-snapshot-read barrier hook (R-K(2)),
+		// wired by the export-timeout gate test; nil for every other caller.
+		PreviewAfterSnapshotReadHook: hook,
 	})
 	if err != nil {
 		t.Fatalf("translations.NewService: %v", err)
 	}
-
 	policy, err := identity.NewTransportPolicy(identity.ModeLoopbackHTTP)
 	if err != nil {
 		t.Fatalf("NewTransportPolicy: %v", err)
@@ -211,8 +224,10 @@ func newRoutesFixtureWithConfig(t testing.TB, cfg contract.Config) *routesFixtur
 		t.Fatalf("reqscope.NewEnforcer: %v", err)
 	}
 	handler, err := NewHandler(service, enforcer,
-		WithClock(clock.Now),
-		WithRequestIDGenerator(newID),
+		append([]Option{
+			WithClock(clock.Now),
+			WithRequestIDGenerator(newID),
+		}, handlerOptions...)...,
 	)
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)

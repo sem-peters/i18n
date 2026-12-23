@@ -2,7 +2,6 @@ package translationapi
 
 import (
 	"compress/gzip"
-	"context"
 	"io"
 	"math"
 	"mime"
@@ -233,7 +232,7 @@ func (h *Handler) handleExport(w http.ResponseWriter, r *http.Request, namespace
 	}
 	// P3-008: export handler timeout bounds the whole invocation.
 	if h.exportTimeout > 0 {
-		ctx, cancel := context.WithTimeout(r.Context(), h.exportTimeout)
+		ctx, cancel := h.exportTimeoutCtx(r.Context())
 		defer cancel()
 		r = r.WithContext(ctx)
 	}
@@ -621,7 +620,7 @@ func (h *Handler) handleLocaleExport(w http.ResponseWriter, r *http.Request, nam
 	}
 	// P3-008: export handler timeout bounds the whole invocation.
 	if h.exportTimeout > 0 {
-		ctx, cancel := context.WithTimeout(r.Context(), h.exportTimeout)
+		ctx, cancel := h.exportTimeoutCtx(r.Context())
 		defer cancel()
 		r = r.WithContext(ctx)
 	}

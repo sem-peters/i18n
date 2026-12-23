@@ -73,6 +73,13 @@ type Handler struct {
 	// exportTimeout bounds one export handler invocation; zero disables the
 	// timeout.
 	exportTimeout time.Duration
+	// exportTimeoutContext builds the deadline-bound request context of the
+	// export timeout gate. Nil selects the production default
+	// (context.WithTimeout); tests inject a controllable deadline through
+	// WithExportTimeoutContext (P4-003 round-D close-out seam: real-time
+	// context deadlines cannot be proven deterministically under the
+	// no-wall-clock test rule). The write-timeout gate is unaffected.
+	exportTimeoutContext func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc)
 	// writeTimeout bounds one bulk upsert handler invocation; zero disables
 	// the timeout.
 	writeTimeout time.Duration
@@ -140,6 +147,33 @@ func WithExportTimeout(timeout time.Duration) Option {
 	return func(h *Handler) {
 		h.exportTimeout = timeout
 	}
+}
+
+// WithExportTimeoutContext overrides the deadline-context constructor of the
+// export timeout gate (SEC-004). The production default is
+// context.WithTimeout; tests inject a controllable deadline so the gate can
+// be proven deterministically under the no-wall-clock rule (P4-003 round-D
+// close-out: real-time context deadlines are not deterministically testable
+// at suite scope). Nil keeps the production default. The write-timeout gate
+// (bulk upsert) is unaffected.
+func WithExportTimeoutContext(build func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc)) Option {
+	return func(h *Handler) {
+		if build != nil {
+			h.exportTimeoutContext = build
+		}
+	}
+}
+
+// exportTimeoutCtx builds the deadline-bound request context of one
+// export/preview handler invocation under the export timeout gate, through
+// the injected constructor when present and the production default
+// (context.WithTimeout) otherwise.
+func (h *Handler) exportTimeoutCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	build := h.exportTimeoutContext
+	if build == nil {
+		build = context.WithTimeout
+	}
+	return build(parent, h.exportTimeout)
 }
 
 // WithWriteTimeout sets the P3-008 bulk upsert handler timeout (SEC-004).

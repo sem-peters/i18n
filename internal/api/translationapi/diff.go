@@ -653,7 +653,7 @@ func (h *Handler) acquirePreviewControls(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if h.exportTimeout > 0 {
-		ctx, cancel := context.WithTimeout(r.Context(), h.exportTimeout)
+		ctx, cancel := h.exportTimeoutCtx(r.Context())
 		return r.WithContext(ctx), func() { cancel(); release() }, true
 	}
 	return r, release, true
