@@ -1,0 +1,1538 @@
+{
+  "schemaVersion": "i18n.plan-traceability-negative-evidence.v1",
+  "status": "PASS",
+  "planSha256": "c527c2ce747169bfd76b2bfe7b72e7c575856fa53b180b47a419ef36baf6a5e0",
+  "specificationSha256": "22b5314e9fcb2492fbd4c6e5de5d3fda9192f7e421a62d10a77d03fb6a85db6d",
+  "addendumSha256": "cf478ff92a65a5a6fea42685d7be1e31b40d6def261c56c0131e76b4d8d644bf",
+  "validatorSha256": "5ba76f2e995c0d2d04af9dceaa7af8202dfe99ea44e164f2b967696e2c2b9ecd",
+  "verificationLibrarySha256": "1faedecc73fc7597e0cb68f189fd625ad6cd618a09fe4c319254164c7ff08f40",
+  "wrapperSha256": "fe46d756bb0cdf0e0891c3f3258a24d99774c0c26702e903cfa92c3e4addb92e",
+  "testHarnessSha256": "15cde07dc82bb34d6b47b6b73445ba5d0360596f6d5d43b47a2e6f9d9c25df01",
+  "rejectionCaseCount": 55,
+  "rejectionCasesPassed": 55,
+  "rejectionResults": [
+    {
+      "name": "incumbent-adr-0017",
+      "expected": "incumbent-adr-0017-approval",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "etag-v2",
+      "expected": "etag-v2-approval",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "etag-v2-combined",
+      "expected": "etag-v2-approval",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "p2-015",
+      "expected": "forbidden-task-reference",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "p2-016",
+      "expected": "forbidden-task-reference",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "fixture-only-completion",
+      "expected": "fixture-only-completion",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "result-expired-machine",
+      "expected": "result-expired-machine-spelling",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "retention-maximum",
+      "expected": "retention-maximum",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "retention-combined",
+      "expected": "retention-maximum",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "generic-deletion",
+      "expected": "generic-deletion-approval",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "generic-deletion-combined",
+      "expected": "generic-deletion-approval",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "p1-002-appender",
+      "expected": "p1-002-appender-ownership",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "p1-002-appender-combined",
+      "expected": "p1-002-appender-ownership",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "configurable-presence",
+      "expected": "configurable-presence",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "initial-manifest",
+      "expected": "fixture-provenance",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "resolved-logout-blocker",
+      "expected": "resolved-logout-blocker",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "semantic-rejection"
+      ],
+      "matchingErrorCodes": [
+        "semantic-rejection"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "req-all:main",
+      "expected": "req-all",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "req-all",
+        "invalid-requirement-catalog-entry",
+        "scope-task-has-direct-req-catalog"
+      ],
+      "matchingErrorCodes": [
+        "req-all"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "unknown-dependency:main",
+      "expected": "unknown-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "unknown-dependency",
+        "unexpected-dependency-catalog"
+      ],
+      "matchingErrorCodes": [
+        "unknown-dependency"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "duplicate-task:main",
+      "expected": "duplicate-task",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "duplicate-task"
+      ],
+      "matchingErrorCodes": [
+        "duplicate-task"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "self-dependency:main",
+      "expected": "self-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "self-dependency",
+        "dependency-cycle",
+        "unexpected-dependency-catalog"
+      ],
+      "matchingErrorCodes": [
+        "self-dependency"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "forward-phase:main",
+      "expected": "forward-phase-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "forward-phase-dependency",
+        "dependency-cycle"
+      ],
+      "matchingErrorCodes": [
+        "forward-phase-dependency"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "unknown-requirement:main",
+      "expected": "unknown-requirement",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "unknown-requirement",
+        "unexpected-requirement-catalog"
+      ],
+      "matchingErrorCodes": [
+        "unknown-requirement"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "duplicate-requirement:main",
+      "expected": "duplicate-requirement-link",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "duplicate-requirement-link",
+        "unexpected-requirement-catalog"
+      ],
+      "matchingErrorCodes": [
+        "duplicate-requirement-link"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "duplicate-dependency:main",
+      "expected": "duplicate-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "dependency-edge-count",
+        "duplicate-dependency",
+        "unexpected-dependency-catalog"
+      ],
+      "matchingErrorCodes": [
+        "duplicate-dependency"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "dependency-cycle:main",
+      "expected": "dependency-cycle",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "dependency-cycle"
+      ],
+      "matchingErrorCodes": [
+        "dependency-cycle"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "scope-does-not-mask-direct-coverage:main",
+      "expected": "uncovered-requirement",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "uncovered-requirement"
+      ],
+      "matchingErrorCodes": [
+        "uncovered-requirement"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "task-removal-count:main",
+      "expected": "task-catalog-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 5,
+      "errorCodes": [
+        "task-catalog-count",
+        "dependency-edge-count",
+        "unknown-dependency"
+      ],
+      "matchingErrorCodes": [
+        "task-catalog-count"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "dependency-edge-removal-count:main",
+      "expected": "dependency-edge-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "dependency-edge-count",
+        "unexpected-dependency-catalog"
+      ],
+      "matchingErrorCodes": [
+        "dependency-edge-count"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "dependency-edge-mutation:main",
+      "expected": "unexpected-dependency-catalog",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "unexpected-dependency-catalog"
+      ],
+      "matchingErrorCodes": [
+        "unexpected-dependency-catalog"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "requirement-removal-count:main",
+      "expected": "requirement-catalog-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "requirement-catalog-count",
+        "unknown-requirement"
+      ],
+      "matchingErrorCodes": [
+        "requirement-catalog-count"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "requirement-mutation:main",
+      "expected": "unknown-requirement",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "unknown-requirement",
+        "uncovered-requirement"
+      ],
+      "matchingErrorCodes": [
+        "unknown-requirement"
+      ],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "checked-no-manifest:main",
+      "expected": "unsafe-checked-task-missing-evidence",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "unsafe-checked-task-missing-evidence"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-missing-evidence"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "checked-no-run-id:main",
+      "expected": "task-evidence-run-id-required",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 7,
+      "errorCodes": [
+        "checked-task",
+        "task-evidence-run-id-required",
+        "task-evidence-run-id-mismatch",
+        "suite-run-id-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-run-id-required"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "forge-status-failed-acceptance-passed:main",
+      "expected": "contradictory-task-evidence-status",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "checked-task",
+        "unsafe-checked-task-status",
+        "contradictory-task-evidence-status"
+      ],
+      "matchingErrorCodes": [
+        "contradictory-task-evidence-status"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "forge-status-passed-acceptance-not-evaluated:main",
+      "expected": "contradictory-task-evidence-status",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "checked-task",
+        "unsafe-checked-task-acceptance-status",
+        "contradictory-task-evidence-status"
+      ],
+      "matchingErrorCodes": [
+        "contradictory-task-evidence-status"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "forge-missing-acceptance-eligibility:main",
+      "expected": "unsafe-checked-task-acceptance-eligibility",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "unsafe-checked-task-acceptance-eligibility"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-acceptance-eligibility"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "forge-empty-envelope-correct-hash:main",
+      "expected": "invalid-suite-envelope-schema",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 11,
+      "errorCodes": [
+        "checked-task",
+        "invalid-suite-envelope-schema",
+        "invalid-suite-envelope-kind",
+        "wrong-suite-kind",
+        "wrong-suite-identity",
+        "contradictory-suite-result",
+        "invalid-suite-timestamps",
+        "suite-task-requirements-mismatch",
+        "invalid-suite-outcome",
+        "invalid-suite-backends",
+        "missing-execution-suite-evidence"
+      ],
+      "matchingErrorCodes": [
+        "invalid-suite-envelope-schema"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "string-artifact-without-hash:main",
+      "expected": "missing-task-artifact-hash",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "missing-task-artifact-hash"
+      ],
+      "matchingErrorCodes": [
+        "missing-task-artifact-hash"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "stale-plan-hash:main",
+      "expected": "stale-task-evidence-plan",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "stale-task-evidence-plan"
+      ],
+      "matchingErrorCodes": [
+        "stale-task-evidence-plan"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "stale-specification-hash:main",
+      "expected": "stale-task-evidence-specification",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "stale-task-evidence-specification"
+      ],
+      "matchingErrorCodes": [
+        "stale-task-evidence-specification"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "stale-task-record:main",
+      "expected": "stale-task-evidence-task",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "stale-task-evidence-task"
+      ],
+      "matchingErrorCodes": [
+        "stale-task-evidence-task"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "wrong-task-identity:main",
+      "expected": "unsafe-checked-task-identity",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "unsafe-checked-task-identity"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-identity"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "wrong-kind-and-suite:main",
+      "expected": "wrong-suite-kind",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "checked-task",
+        "wrong-suite-kind",
+        "wrong-suite-identity"
+      ],
+      "matchingErrorCodes": [
+        "wrong-suite-kind"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "modified-envelope-stale-hash:main",
+      "expected": "suite-evidence-hash-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "checked-task",
+        "suite-evidence-hash-mismatch",
+        "missing-execution-suite-evidence"
+      ],
+      "matchingErrorCodes": [
+        "suite-evidence-hash-mismatch"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "missing-envelope:main",
+      "expected": "missing-suite-evidence",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "checked-task",
+        "missing-suite-evidence",
+        "missing-execution-suite-evidence"
+      ],
+      "matchingErrorCodes": [
+        "missing-suite-evidence"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "forged-run-identity:main",
+      "expected": "task-evidence-run-id-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "task-evidence-run-id-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-run-id-mismatch"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "forged-envelope-task-binding:main",
+      "expected": "suite-task-identity-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "suite-task-identity-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "suite-task-identity-mismatch"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "contradictory-envelope-outcome:main",
+      "expected": "contradictory-suite-result",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "contradictory-suite-result"
+      ],
+      "matchingErrorCodes": [
+        "contradictory-suite-result"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "forged-empty-backend-legs:main",
+      "expected": "invalid-suite-backends",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 4,
+      "errorCodes": [
+        "checked-task",
+        "invalid-suite-backends",
+        "real-dual-backend-required"
+      ],
+      "matchingErrorCodes": [
+        "invalid-suite-backends"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "requirements-mismatch:main",
+      "expected": "task-evidence-requirements-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "task-evidence-requirements-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-requirements-mismatch"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "dependencies-mismatch:main",
+      "expected": "task-evidence-dependencies-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "task-evidence-dependencies-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-dependencies-mismatch"
+      ],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    },
+    {
+      "name": "dependency-unchecked:main",
+      "expected": "unsafe-checked-task-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "checked-task",
+        "unsafe-checked-task-dependency"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-dependency"
+      ],
+      "checkedTaskIds": [
+        "P0-002"
+      ]
+    },
+    {
+      "name": "wrapper-task-removal:wrapper",
+      "expected": "plan-task-catalog-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": null,
+      "errorCodes": [],
+      "matchingErrorCodes": [
+        "plan-task-catalog-count"
+      ]
+    },
+    {
+      "name": "wrapper-dependency-removal:wrapper",
+      "expected": "plan-dependency-edge-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": null,
+      "errorCodes": [],
+      "matchingErrorCodes": [
+        "plan-dependency-edge-count"
+      ]
+    },
+    {
+      "name": "wrapper-requirement-removal:wrapper",
+      "expected": "specification-catalog-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": null,
+      "errorCodes": [],
+      "matchingErrorCodes": [
+        "specification-catalog-count"
+      ]
+    }
+  ],
+  "acceptanceCaseCount": 6,
+  "acceptanceCasesPassed": 6,
+  "acceptanceResults": [
+    {
+      "name": "unchecked-valid:main",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": [],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "legitimate-etag-withdrawal",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": [],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "legitimate-retention-no-maximum",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": [],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "legitimate-generic-hold",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": [],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "legitimate-appender-negative",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": [],
+      "checkedTaskIds": []
+    },
+    {
+      "name": "checked-valid-evidence:main",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": [],
+      "checkedTaskIds": [
+        "P0-001"
+      ]
+    }
+  ],
+  "supplementalCaseCount": 37,
+  "supplementalCasesPassed": 37,
+  "supplementalResults": [
+    {
+      "name": "unchecked-valid:supplemental",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": []
+    },
+    {
+      "name": "req-all:supplemental",
+      "expected": "invalid-requirement-catalog-entry",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "invalid-requirement-catalog-entry"
+      ],
+      "matchingErrorCodes": [
+        "invalid-requirement-catalog-entry"
+      ]
+    },
+    {
+      "name": "unknown-dependency:supplemental",
+      "expected": "unknown-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "unknown-dependency"
+      ],
+      "matchingErrorCodes": [
+        "unknown-dependency"
+      ]
+    },
+    {
+      "name": "duplicate-task:supplemental",
+      "expected": "duplicate-task",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "duplicate-task"
+      ],
+      "matchingErrorCodes": [
+        "duplicate-task"
+      ]
+    },
+    {
+      "name": "self-dependency:supplemental",
+      "expected": "self-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "self-dependency",
+        "dependency-cycle"
+      ],
+      "matchingErrorCodes": [
+        "self-dependency"
+      ]
+    },
+    {
+      "name": "forward-phase:supplemental",
+      "expected": "forward-phase-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "forward-phase-dependency",
+        "dependency-cycle"
+      ],
+      "matchingErrorCodes": [
+        "forward-phase-dependency"
+      ]
+    },
+    {
+      "name": "unknown-requirement:supplemental",
+      "expected": "unknown-requirement",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "unknown-requirement"
+      ],
+      "matchingErrorCodes": [
+        "unknown-requirement"
+      ]
+    },
+    {
+      "name": "duplicate-requirement:supplemental",
+      "expected": "duplicate-requirement-link",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "duplicate-requirement-link"
+      ],
+      "matchingErrorCodes": [
+        "duplicate-requirement-link"
+      ]
+    },
+    {
+      "name": "duplicate-dependency:supplemental",
+      "expected": "duplicate-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "duplicate-dependency",
+        "plan-dependency-edge-count"
+      ],
+      "matchingErrorCodes": [
+        "duplicate-dependency"
+      ]
+    },
+    {
+      "name": "dependency-cycle:supplemental",
+      "expected": "dependency-cycle",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "dependency-cycle"
+      ],
+      "matchingErrorCodes": [
+        "dependency-cycle"
+      ]
+    },
+    {
+      "name": "scope-does-not-mask-direct-coverage:supplemental",
+      "expected": "uncovered-requirement",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "uncovered-requirement"
+      ],
+      "matchingErrorCodes": [
+        "uncovered-requirement"
+      ]
+    },
+    {
+      "name": "task-removal-count:supplemental",
+      "expected": "plan-task-catalog-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 5,
+      "errorCodes": [
+        "unknown-dependency",
+        "plan-task-catalog-count",
+        "plan-dependency-edge-count"
+      ],
+      "matchingErrorCodes": [
+        "plan-task-catalog-count"
+      ]
+    },
+    {
+      "name": "dependency-edge-removal-count:supplemental",
+      "expected": "plan-dependency-edge-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "plan-dependency-edge-count"
+      ],
+      "matchingErrorCodes": [
+        "plan-dependency-edge-count"
+      ]
+    },
+    {
+      "name": "requirement-removal-count:supplemental",
+      "expected": "specification-catalog-count",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 4,
+      "errorCodes": [
+        "specification-catalog-count",
+        "unknown-requirement"
+      ],
+      "matchingErrorCodes": [
+        "specification-catalog-count"
+      ]
+    },
+    {
+      "name": "requirement-mutation:supplemental",
+      "expected": "unknown-requirement",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 5,
+      "errorCodes": [
+        "unknown-requirement",
+        "specification-catalog-mismatch",
+        "uncovered-requirement"
+      ],
+      "matchingErrorCodes": [
+        "unknown-requirement"
+      ]
+    },
+    {
+      "name": "checked-valid-evidence:supplemental",
+      "expected": null,
+      "passed": true,
+      "exitCode": 0,
+      "status": "PASS",
+      "errorCount": 0,
+      "errorCodes": [],
+      "matchingErrorCodes": []
+    },
+    {
+      "name": "checked-no-manifest:supplemental",
+      "expected": "unsafe-checked-task-missing-evidence",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "unsafe-checked-task-missing-evidence"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-missing-evidence"
+      ]
+    },
+    {
+      "name": "checked-no-run-id:supplemental",
+      "expected": "task-evidence-run-id-required",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 6,
+      "errorCodes": [
+        "task-evidence-run-id-required",
+        "task-evidence-run-id-mismatch",
+        "suite-run-id-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-run-id-required"
+      ]
+    },
+    {
+      "name": "forge-status-failed-acceptance-passed:supplemental",
+      "expected": "contradictory-task-evidence-status",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "unsafe-checked-task-status",
+        "contradictory-task-evidence-status"
+      ],
+      "matchingErrorCodes": [
+        "contradictory-task-evidence-status"
+      ]
+    },
+    {
+      "name": "forge-status-passed-acceptance-not-evaluated:supplemental",
+      "expected": "contradictory-task-evidence-status",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "unsafe-checked-task-acceptance-status",
+        "contradictory-task-evidence-status"
+      ],
+      "matchingErrorCodes": [
+        "contradictory-task-evidence-status"
+      ]
+    },
+    {
+      "name": "forge-missing-acceptance-eligibility:supplemental",
+      "expected": "unsafe-checked-task-acceptance-eligibility",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "unsafe-checked-task-acceptance-eligibility"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-acceptance-eligibility"
+      ]
+    },
+    {
+      "name": "forge-empty-envelope-correct-hash:supplemental",
+      "expected": "invalid-suite-envelope-schema",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 10,
+      "errorCodes": [
+        "invalid-suite-envelope-schema",
+        "invalid-suite-envelope-kind",
+        "wrong-suite-kind",
+        "wrong-suite-identity",
+        "contradictory-suite-result",
+        "invalid-suite-timestamps",
+        "suite-task-requirements-mismatch",
+        "invalid-suite-outcome",
+        "invalid-suite-backends",
+        "missing-execution-suite-evidence"
+      ],
+      "matchingErrorCodes": [
+        "invalid-suite-envelope-schema"
+      ]
+    },
+    {
+      "name": "string-artifact-without-hash:supplemental",
+      "expected": "missing-task-artifact-hash",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "missing-task-artifact-hash"
+      ],
+      "matchingErrorCodes": [
+        "missing-task-artifact-hash"
+      ]
+    },
+    {
+      "name": "stale-plan-hash:supplemental",
+      "expected": "stale-task-evidence-plan",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "stale-task-evidence-plan"
+      ],
+      "matchingErrorCodes": [
+        "stale-task-evidence-plan"
+      ]
+    },
+    {
+      "name": "stale-specification-hash:supplemental",
+      "expected": "stale-task-evidence-specification",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "stale-task-evidence-specification"
+      ],
+      "matchingErrorCodes": [
+        "stale-task-evidence-specification"
+      ]
+    },
+    {
+      "name": "stale-task-record:supplemental",
+      "expected": "stale-task-evidence-task",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "stale-task-evidence-task"
+      ],
+      "matchingErrorCodes": [
+        "stale-task-evidence-task"
+      ]
+    },
+    {
+      "name": "wrong-task-identity:supplemental",
+      "expected": "unsafe-checked-task-identity",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "unsafe-checked-task-identity"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-identity"
+      ]
+    },
+    {
+      "name": "wrong-kind-and-suite:supplemental",
+      "expected": "wrong-suite-kind",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "wrong-suite-kind",
+        "wrong-suite-identity"
+      ],
+      "matchingErrorCodes": [
+        "wrong-suite-kind"
+      ]
+    },
+    {
+      "name": "modified-envelope-stale-hash:supplemental",
+      "expected": "suite-evidence-hash-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "suite-evidence-hash-mismatch",
+        "missing-execution-suite-evidence"
+      ],
+      "matchingErrorCodes": [
+        "suite-evidence-hash-mismatch"
+      ]
+    },
+    {
+      "name": "missing-envelope:supplemental",
+      "expected": "missing-suite-evidence",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 2,
+      "errorCodes": [
+        "missing-suite-evidence",
+        "missing-execution-suite-evidence"
+      ],
+      "matchingErrorCodes": [
+        "missing-suite-evidence"
+      ]
+    },
+    {
+      "name": "forged-run-identity:supplemental",
+      "expected": "task-evidence-run-id-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "task-evidence-run-id-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-run-id-mismatch"
+      ]
+    },
+    {
+      "name": "forged-envelope-task-binding:supplemental",
+      "expected": "suite-task-identity-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "suite-task-identity-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "suite-task-identity-mismatch"
+      ]
+    },
+    {
+      "name": "contradictory-envelope-outcome:supplemental",
+      "expected": "contradictory-suite-result",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "contradictory-suite-result"
+      ],
+      "matchingErrorCodes": [
+        "contradictory-suite-result"
+      ]
+    },
+    {
+      "name": "forged-empty-backend-legs:supplemental",
+      "expected": "invalid-suite-backends",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 3,
+      "errorCodes": [
+        "invalid-suite-backends",
+        "real-dual-backend-required"
+      ],
+      "matchingErrorCodes": [
+        "invalid-suite-backends"
+      ]
+    },
+    {
+      "name": "requirements-mismatch:supplemental",
+      "expected": "task-evidence-requirements-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "task-evidence-requirements-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-requirements-mismatch"
+      ]
+    },
+    {
+      "name": "dependencies-mismatch:supplemental",
+      "expected": "task-evidence-dependencies-mismatch",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "task-evidence-dependencies-mismatch"
+      ],
+      "matchingErrorCodes": [
+        "task-evidence-dependencies-mismatch"
+      ]
+    },
+    {
+      "name": "dependency-unchecked:supplemental",
+      "expected": "unsafe-checked-task-dependency",
+      "passed": true,
+      "exitCode": 1,
+      "status": "FAIL",
+      "errorCount": 1,
+      "errorCodes": [
+        "unsafe-checked-task-dependency"
+      ],
+      "matchingErrorCodes": [
+        "unsafe-checked-task-dependency"
+      ]
+    }
+  ],
+  "evidenceLimit": "Synthetic isolated validator fixtures only; no implementation, real backend, task, or phase acceptance is claimed."
+}

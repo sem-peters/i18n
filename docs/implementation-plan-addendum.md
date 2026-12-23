@@ -8,7 +8,7 @@
 
 - **ADR-0019 is controlling. ADR-0017 is non-normative background until reissued** and supplies no implementation authority.
 - Generic deletion routes and incomplete revision-domain/incarnation/ABA rules are **HELD by coordinator decision**, despite their background phase placement. They are not implementation inputs or evidence until a complete approved design and explicit phase/DEP placement exist; no ABA-prevention claim is made.
-- The existing **P2-007 environment-local translation deletes** (`deleteTranslationKey`/`deleteTranslationValue`, ratified from the contract-only placeholder `deleteTranslation` by P2-009/ADR-0036 — **ratified by coordinator decision in the P2-009 round-1 review**) and their phase are preserved. Existing P7-006 deletion workflows remain assigned; no generic replacement route is added.
+- The existing **P2-007 environment-local `deleteTranslation`** flows (`deleteTranslationKey`/`deleteTranslationValue`, ratified from the contract-only placeholder `deleteTranslation` by P2-009/ADR-0036 — **ratified by coordinator decision in the P2-009 round-1 review**) and their phase are preserved. Existing P7-006 deletion workflows remain assigned; no generic replacement route is added.
 
 ## 2. Active API, retention, and presence rules
 
