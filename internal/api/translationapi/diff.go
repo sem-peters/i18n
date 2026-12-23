@@ -139,9 +139,12 @@ func (h *Handler) parseDiffQuery(w http.ResponseWriter, r *http.Request, paged b
 	}
 	// Grant-independent cursor validation BEFORE the gate (shape and
 	// query binding only — the snapshot-fingerprint check needs the
-	// authorized diff computation and stays inside the service).
+	// authorized diff computation and stays inside the service). The
+	// P4-002 routes are the receipt-less family (ruling D-3): they pass
+	// no receipt token, so a cursor carrying a receipt binding is
+	// rejected here, before authorization.
 	if paged {
-		if err := translations.ValidateDiffCursor(cursor, kind, cmd); err != nil {
+		if err := translations.ValidateDiffCursor(cursor, kind, cmd, ""); err != nil {
 			h.writeValidationError(w)
 			return translations.DiffCommand{}, "", 0, false
 		}
@@ -468,9 +471,10 @@ type diffPreviewBody struct {
 // numbers, and repeated singleton query parameters are rejected before
 // idempotency lookup"), and the schema validation below enforces the
 // registered DiffPreviewRequest contract — additionalProperties:false
-// (unknown fields rejected), every field a JSON string, and the
-// registered-REQUIRED fields present, non-empty, and revision-shaped
-// (coordinator ruling R-G). Every rejection is the registered 400
+// (unknown fields rejected), every field a string, the registered-REQUIRED
+// fields present, non-empty, and revision-shaped (coordinator ruling R-G),
+// and the optional namespaceSlug's registered minLength:1 (an explicitly
+// present empty string is schema-invalid and rejected — ruling D-2). Every rejection is the registered 400
 // validation_failed, grant-independent.
 func strictDecodeDiffPreviewRequest(raw []byte) (diffPreviewBody, bool) {
 	value, err := canonical.Parse(raw)
@@ -501,6 +505,18 @@ func strictDecodeDiffPreviewRequest(raw []byte) (diffPreviewBody, bool) {
 		case "structureRevision":
 			body.structureRevision = text
 		case "namespaceSlug":
+			// The registered DiffPreviewRequest declares namespaceSlug with
+			// minLength:1 — an EXPLICITLY present empty string is
+			// schema-invalid and rejected here (coordinator ruling D-2,
+			// recorded in ADR-0053), before the idempotency lookup, exactly
+			// like the required-field rejections. An ABSENT namespaceSlug
+			// remains valid (the optional filter). This also keeps the
+			// payload hash honest: no accepted field is dropped, because
+			// every accepted namespaceSlug value is non-empty and therefore
+			// hashed.
+			if text == "" {
+				return diffPreviewBody{}, false
+			}
 			body.namespaceSlug = text
 		default:
 			// additionalProperties: false — unknown fields are rejected.
@@ -693,8 +709,13 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := 0
 	limitSet := false
+	limitRaw := ""
 	if raw := query.Get("limit"); raw != "" {
 		limitSet = true
+		// m3: keep the EXACT wire spelling — the registered envelope
+		// algorithm hashes target.query as exact string values, so
+		// ?limit=007 and ?limit=7 must produce different payload hashes.
+		limitRaw = raw
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 0 || parsed > translations.MaxDiffPageSize {
 			h.writeValidationError(w)
@@ -715,8 +736,15 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPreviewBodyBytes+1))
-	if err != nil || len(raw) > maxPreviewBodyBytes {
+	if err != nil {
 		h.writeValidationError(w)
+		return
+	}
+	if len(raw) > maxPreviewBodyBytes {
+		// m2: a wire body over its size limit is the registered 413
+		// payload_too_large — the same mapping the single-value and
+		// bulk-upsert body limits use — not 400 validation_failed.
+		h.errors.write(w, http.StatusRequestEntityTooLarge, CodePayloadTooLarge, "the request body exceeds the size limit", false, 0)
 		return
 	}
 	// R-D: strict decode and schema validation BEFORE any gate and before
@@ -746,7 +774,11 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	// R-N: cursor validation BEFORE authorization — a malformed or foreign
 	// cursor answers 400 for every caller, never a grant-dependent 403/404.
-	if err := translations.ValidateDiffCursor(cursor, translations.DiffKindValues, cmd); err != nil {
+	// The preview route is receipt-bound family (ruling D-3): the presented
+	// X-I18N-Receipt selects the family rule — a cursor continuation must
+	// bind that exact receipt, and a receipt-bound cursor presented without
+	// the header is rejected here grant-independently.
+	if err := translations.ValidateDiffCursor(cursor, translations.DiffKindValues, cmd, r.Header.Get("X-I18N-Receipt")); err != nil {
 		h.writeValidationError(w)
 		return
 	}
@@ -770,6 +802,7 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 		ExpectedStructureRevision:     body.structureRevision,
 		Limit:                         limit,
 		LimitSet:                      limitSet,
+		LimitRaw:                      limitRaw,
 		Cursor:                        cursor,
 		ReceiptToken:                  r.Header.Get("X-I18N-Receipt"),
 	})
@@ -977,8 +1010,12 @@ func (h *Handler) handleReviewPage(w http.ResponseWriter, r *http.Request, kind 
 	if !ok {
 		return
 	}
-	// R-N: cursor validation BEFORE authorization.
-	if err := translations.ValidateDiffCursor(cursor, kind, cmd); err != nil {
+	// R-N: cursor validation BEFORE authorization. The review routes are
+	// receipt-bound family (ruling D-3): a presented cursor must bind the
+	// presented X-I18N-Receipt — a receipt-less P4-002 cursor or a cursor
+	// issued under a different receipt is rejected here, grant-
+	// independently.
+	if err := translations.ValidateDiffCursor(cursor, kind, cmd, r.Header.Get("X-I18N-Receipt")); err != nil {
 		h.writeValidationError(w)
 		return
 	}

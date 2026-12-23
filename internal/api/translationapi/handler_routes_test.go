@@ -19,6 +19,7 @@ import (
 	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/identity"
 	"github.com/sempeters/i18n/internal/migrations"
+	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/reqscope"
 	"github.com/sempeters/i18n/internal/secrets"
 	"github.com/sempeters/i18n/internal/storage/contract"
@@ -80,6 +81,7 @@ type routesFixture struct {
 	bareRoutes  http.Handler
 	service     *translations.Service
 	db          *countingDB
+	backend     contract.Backend
 	clock       *testutil.ManualClock
 	ulids       *testutil.DeterministicULIDGenerator
 	application domain.Application
@@ -165,6 +167,15 @@ func newRoutesFixtureWithConfig(t testing.TB, cfg contract.Config) *routesFixtur
 	if err != nil {
 		t.Fatalf("idempotency.NewService: %v", err)
 	}
+	// P4-003 fix round D2: the receipts primitive is wired exactly as
+	// production wires it (cmd/server/api.go), so the preview/review routes
+	// are exercisable end-to-end from this fixture and a wiring regression
+	// cannot pass silently.
+	receiptService, err := receipts.NewService(db, handle.Backend,
+		receipts.WithServiceClock(clock.Now))
+	if err != nil {
+		t.Fatalf("receipts.NewService: %v", err)
+	}
 	service, err := translations.NewService(translations.Config{
 		DB:           db,
 		Rebind:       handle.Backend,
@@ -175,6 +186,7 @@ func newRoutesFixtureWithConfig(t testing.TB, cfg contract.Config) *routesFixtur
 		Environments: environments,
 		Engine:       engine,
 		Idempotency:  idem,
+		Receipts:     receiptService,
 	})
 	if err != nil {
 		t.Fatalf("translations.NewService: %v", err)
@@ -239,6 +251,7 @@ func newRoutesFixtureWithConfig(t testing.TB, cfg contract.Config) *routesFixtur
 		bareRoutes:  handler.Routes(),
 		service:     service,
 		db:          db,
+		backend:     handle.Backend,
 		clock:       clock,
 		ulids:       ulids,
 		application: application,

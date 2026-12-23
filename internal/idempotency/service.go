@@ -166,8 +166,8 @@ func (s *Service) Do(ctx context.Context, request Request, handler Handler) (Res
 }
 
 // DoTxOptions controls the domain transaction begun for one DoTx call.
-// Isolation is PER-CALL (coordinator ruling C1b, recorded in ADR-0053): the
-// zero value restores the pre-C1 behavior — the backend default, read
+// Isolation is PER-CALL (ADR-0053 §Decision, C1b per-call DoTx isolation):
+// the zero value restores the pre-C1 behavior — the backend default, read
 // committed on PostgreSQL, where every statement sees the latest committed
 // state. Repeatable read is an opt-in for flows that genuinely need one
 // pinned snapshot across statements; it is NOT the default because under
@@ -189,8 +189,8 @@ func (s *Service) DoTx(ctx context.Context, request Request, handler TxHandler) 
 	return s.DoTxWithOptions(ctx, request, handler, DoTxOptions{})
 }
 
-// DoTxWithOptions is DoTx with per-call transaction options (coordinator
-// ruling C1b, recorded in ADR-0053). The zero DoTxOptions is identical to
+// DoTxWithOptions is DoTx with per-call transaction options (ADR-0053
+// §Decision, C1b per-call DoTx isolation). The zero DoTxOptions is identical to
 // DoTx. Flows that genuinely need one pinned snapshot across statements opt
 // in with DoTxOptions{Isolation: sql.LevelRepeatableRead}; flows that must
 // see the latest committed state inside the transaction (for example the
@@ -442,8 +442,8 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 	var outcome Outcome
 	completedAt := s.now()
 	if transactional {
-		// The domain transaction runs at the PER-CALL isolation (coordinator
-		// ruling C1b, recorded in ADR-0053): the default is the backend
+		// The domain transaction runs at the PER-CALL isolation (ADR-0053
+		// §Decision, C1b per-call DoTx isolation): the default is the backend
 		// default — read committed on PostgreSQL, where every statement sees
 		// the latest committed state (what the P4-003 preview flow's phase-C
 		// revalidation needs) — and repeatable read is an opt-in via

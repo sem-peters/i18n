@@ -192,11 +192,18 @@ func HashNoBodyEnvelope(operation, applicationScope, method, route string, path 
 
 // HashNoBodyEnvelopeWithReceipt is the receipt-aware constructor for TRULY
 // NO-BODY operations — request flows that present an X-I18N-Receipt
-// capability but carry no request body (for example the diff-review
-// presentation page/export requests). The opaque receipt token is hashed
+// capability but carry no request body. The opaque receipt token is hashed
 // into the canonical envelope whenever present, so same-key retries
 // presenting different receipts produce DIFFERENT payload hashes and a
 // mismatch is 409 idempotency_payload_mismatch instead of a silent replay.
+//
+// Note on intended consumers: the receipt-bound diff-review presentation
+// routes (GET diffs:preview/values|keys|export) do NOT use idempotency
+// envelopes — they are read-only receipt-Check flows, and validateTarget
+// below accepts only POST/PUT/PATCH/DELETE anyway. This constructor exists
+// as a guardrail for the P4-006/P4-007 POST apply flows: a no-body POST
+// that presents a receipt hashes it into the envelope so a same-key retry
+// presenting a different receipt is a 409 mismatch, never a silent replay.
 //
 // It REJECTS the body-carrying receipt operations (copy-apply,
 // exact-replace apply): those have canonical request bodies and must use

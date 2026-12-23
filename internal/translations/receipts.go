@@ -210,6 +210,15 @@ type PreviewDiffCommand struct {
 	// its snapshot fingerprint re-checked inside the handler).
 	Limit    int
 	LimitSet bool
+	// LimitRaw is the EXACT wire spelling of the limit query parameter
+	// (coordinator ruling m3, recorded in ADR-0053): the registered envelope
+	// algorithm hashes target.query as exact string values, so wire-distinct
+	// spellings (?limit=007 vs ?limit=7) must produce DIFFERENT payload
+	// hashes — a same-key retry across spellings is a 409 payload mismatch,
+	// never a silent replay (API-008). The HTTP layer populates it from the
+	// raw query value; direct service callers leave it empty, in which case
+	// the payload hash falls back to the canonical decimal spelling of Limit.
+	LimitRaw string
 	Cursor   string
 	// ReceiptToken is the X-I18N-Receipt capability presented when Cursor
 	// continues a review session (R-F): subsequent paginated page requests
@@ -469,7 +478,7 @@ func validatePreviewDiffCommand(actor Actor, cmd PreviewDiffCommand) (string, er
 		Order:                 cmd.Order,
 	}
 	if cmd.Cursor != "" {
-		if err := ValidateDiffCursor(cmd.Cursor, DiffKindValues, diffCmd); err != nil {
+		if err := ValidateDiffCursor(cmd.Cursor, DiffKindValues, diffCmd, cmd.ReceiptToken); err != nil {
 			return "", err
 		}
 		// R-F: a cursor continues the review session the preview receipt
@@ -537,7 +546,7 @@ func previewRequestIdentity(cmd PreviewDiffCommand, operation string) (previewOp
 // registered algorithm. The hash is a pure function of the command, so an
 // ordinary retry computes the identical hash and replays while a changed
 // request is a 409 payload mismatch.
-func previewPayloadHash(cmd PreviewDiffCommand, operation, previewOperation, route, contentSchema string, path map[string]string, applicationScope string) (string, error) {
+func previewPayloadHash(cmd PreviewDiffCommand, previewOperation, route, contentSchema string, path map[string]string, applicationScope string) (string, error) {
 	body := canonical.Object{
 		"sourceEnvironmentSlug": cmd.SourceEnvironmentSlug,
 		"targetEnvironmentSlug": cmd.TargetEnvironmentSlug,
@@ -567,10 +576,18 @@ func previewPayloadHash(cmd PreviewDiffCommand, operation, previewOperation, rou
 	}
 	// R-D: no dropped accepted fields — order and the limit are hashed
 	// exactly as sent: an explicitly present limit (including an explicit
-	// limit=0, LimitSet) and any non-zero service-level limit.
+	// limit=0, LimitSet) and any non-zero service-level limit. Ruling m3:
+	// the limit is hashed as the EXACT wire string (LimitRaw) whenever the
+	// HTTP layer captured it, so wire-distinct spellings (?limit=007 vs
+	// ?limit=7) produce different payload hashes; direct service callers
+	// (LimitRaw empty) fall back to the canonical decimal spelling.
 	query := map[string][]string{}
 	if cmd.LimitSet || cmd.Limit != 0 {
-		query["limit"] = []string{strconv.Itoa(cmd.Limit)}
+		limitValue := cmd.LimitRaw
+		if limitValue == "" {
+			limitValue = strconv.Itoa(cmd.Limit)
+		}
+		query["limit"] = []string{limitValue}
 	}
 	if cmd.Cursor != "" {
 		query["cursor"] = []string{cmd.Cursor}
@@ -782,13 +799,16 @@ func (s *Service) readPreviewSnapshot(ctx context.Context, application domain.Ap
 // previewRecordedFailure converts one known service rejection into a recorded
 // failure outcome (nil error), or returns the error unchanged when it is not
 // a classified *Error (infrastructure failures follow recovery instead of
-// being recorded).
-func previewRecordedFailure(err error) (idempotency.Outcome, error) {
+// being recorded). Ruling m12: it builds the summary on the SAME real
+// resourceID as recordedFailureOutcome, so both recorded-failure builders
+// produce byte-identical summaries for the same logical failure and replays
+// are consistent (API-008).
+func previewRecordedFailure(err error, resourceID string) (idempotency.Outcome, error) {
 	var svcErr *Error
 	if errors.As(err, &svcErr) && svcErr.Status >= 400 && svcErr.Status < 500 {
 		return idempotency.Outcome{
 			Status:  svcErr.Status,
-			Summary: buildSummary("diff", "", svcErr.Code, nil),
+			Summary: buildSummary("diff", resourceID, svcErr.Code, nil),
 			Failure: &idempotency.Failure{Code: svcErr.Code},
 		}, nil
 	}
@@ -895,7 +915,7 @@ func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffC
 
 	applicationScope := "application:" + application.Slug
 	previewOperation, route, contentSchema, path := previewRequestIdentity(cmd, operation)
-	payloadHash, err := previewPayloadHash(cmd, operation, previewOperation, route, contentSchema, path, applicationScope)
+	payloadHash, err := previewPayloadHash(cmd, previewOperation, route, contentSchema, path, applicationScope)
 	if err != nil {
 		// The envelope is built from server-defined operation / route
 		// constants and already-validated command values, so a failure here
@@ -936,7 +956,7 @@ func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffC
 		// recorded so a retry replays it; an infrastructure failure returns
 		// directly — no idempotency record exists yet, so there is nothing
 		// to recover.
-		outcome, rerr := previewRecordedFailure(metaErr)
+		outcome, rerr := previewRecordedFailure(metaErr, resourceID)
 		if rerr != nil {
 			return PreviewDiffResult{}, metaErr
 		}
@@ -954,7 +974,7 @@ func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffC
 		// change-set hash are computed OUTSIDE any write lock.
 		snapshot, serr := s.readPreviewSnapshot(ctx, application, diffCmd, s.previewAfterSnapshotReadHook)
 		if serr != nil {
-			outcome, rerr := previewRecordedFailure(serr)
+			outcome, rerr := previewRecordedFailure(serr, resourceID)
 			if rerr != nil {
 				return PreviewDiffResult{}, serr
 			}
@@ -970,7 +990,7 @@ func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffC
 		// fresh one-snapshot state, and the cursor must bind that exact
 		// receipt identity and expiry.
 		if cmd.Cursor != "" {
-			outcome, ok, rerr := s.checkReviewReceiptForCursor(ctx, cmd, snapshot, resourceID)
+			outcome, ok, rerr := s.checkReviewReceiptForCursor(ctx, cmd, operation, snapshot, resourceID)
 			if rerr != nil {
 				return PreviewDiffResult{}, rerr
 			}
@@ -1081,7 +1101,7 @@ func (s *Service) previewStaleBasisHandler(application domain.Application, cmd P
 	return func(handlerCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
 		meta, err := s.readPreviewMetadataOn(handlerCtx, tx, application, diffCmd)
 		if err != nil {
-			return previewRecordedFailure(err)
+			return previewRecordedFailure(err, resourceID)
 		}
 		if declaredBasisMismatchMeta(cmd, meta) != "" {
 			return recordedFailureOutcome(409, CodeDiffSnapshotChanged, resourceID), nil
@@ -1111,15 +1131,15 @@ func (s *Service) previewIssueHandler(application domain.Application, cmd Previe
 			// and build the binding.
 			read, err := s.readDiffSnapshotOn(handlerCtx, tx, application, diffCmd)
 			if err != nil {
-				return previewRecordedFailure(err)
+				return previewRecordedFailure(err, resourceID)
 			}
 			namespaceRevisions, err := s.namespaceContentRevisionsOn(handlerCtx, tx, application.ID, diffCmd.TargetEnvironmentSlug, read.namespaces)
 			if err != nil {
-				return previewRecordedFailure(err)
+				return previewRecordedFailure(err, resourceID)
 			}
 			diff, err := computeDiffFromSnapshot(handlerCtx, application, diffCmd, read)
 			if err != nil {
-				return previewRecordedFailure(err)
+				return previewRecordedFailure(err, resourceID)
 			}
 			captured.diff = diff
 			binding = receiptBindingFromDiff(diff, operation, cmd.DesiredPayloadHash, namespaceRevisions)
@@ -1130,7 +1150,7 @@ func (s *Service) previewIssueHandler(application domain.Application, cmd Previe
 		// and is detected here — a recorded 409 BEFORE the receipt insert.
 		mismatch, err := s.revalidateBoundRevisions(handlerCtx, tx, application, diffCmd, binding)
 		if err != nil {
-			return previewRecordedFailure(err)
+			return previewRecordedFailure(err, resourceID)
 		}
 		if mismatch != "" {
 			return recordedFailureOutcome(409, CodeDiffSnapshotChanged, resourceID), nil
@@ -1144,7 +1164,7 @@ func (s *Service) previewIssueHandler(application domain.Application, cmd Previe
 		if cmd.Cursor != "" {
 			decoded, derr := decodeDiffCursor(cmd.Cursor)
 			if derr != nil {
-				return previewRecordedFailure(derr)
+				return previewRecordedFailure(derr, resourceID)
 			}
 			if decoded.Snapshot != diffSnapshotFingerprint(captured.diff) {
 				return recordedFailureOutcome(409, CodeDiffSnapshotChanged, resourceID), nil
@@ -1189,6 +1209,21 @@ func declaredRevisionMismatch(cmd PreviewDiffCommand, diff EnvironmentDiff) stri
 	return ""
 }
 
+// recordedCursorFailure classifies one cursor-decode failure inside the
+// preview flow (coordinator ruling m11, recorded in ADR-0053): a classified
+// rejection becomes the recorded failure outcome routed into DoTx (ok=false,
+// nil error — a retry replays it); an UNCLASSIFIED error is propagated as
+// the error return, so a zero Outcome can never be routed into DoTx (which
+// would fail validateOutcome and poison the record with
+// recovery_required).
+func recordedCursorFailure(err error, resourceID string) (idempotency.Outcome, bool, error) {
+	outcome, rerr := previewRecordedFailure(err, resourceID)
+	if rerr != nil {
+		return idempotency.Outcome{}, false, rerr
+	}
+	return outcome, false, nil
+}
+
 // checkReviewReceiptForCursor validates the presented review-session receipt
 // for a cursor continuation (R-F) READ-ONLY against the fresh one-snapshot
 // state: receipts.Check never consumes, enforces the fixed 15-minute window
@@ -1198,8 +1233,14 @@ func declaredRevisionMismatch(cmd PreviewDiffCommand, diff EnvironmentDiff) stri
 // failure outcome to route into DoTx when the check fails (ok=false), ok=true
 // when the presentation may proceed, and a non-nil error for infrastructure
 // failures (which return directly rather than recording a wrong outcome).
-func (s *Service) checkReviewReceiptForCursor(ctx context.Context, cmd PreviewDiffCommand, snapshot previewSnapshot, resourceID string) (outcome idempotency.Outcome, ok bool, err error) {
-	binding := receiptBindingFromDiff(snapshot.diff, receipts.OperationPreviewDiff, "", snapshot.namespaceRevisions)
+//
+// operation is the command's normalized receipt-binding operation (m5): the
+// current-state binding is built with the SAME operation the issuance bound,
+// so a copy-preview continuation checks the applyPreviousCopy binding instead
+// of always mismatching against a hardcoded previewDiff binding (which would
+// 409 every P4-006 copy-preview continuation).
+func (s *Service) checkReviewReceiptForCursor(ctx context.Context, cmd PreviewDiffCommand, operation string, snapshot previewSnapshot, resourceID string) (outcome idempotency.Outcome, ok bool, err error) {
+	binding := receiptBindingFromDiff(snapshot.diff, operation, cmd.DesiredPayloadHash, snapshot.namespaceRevisions)
 	record, err := s.receipts.Check(ctx, cmd.ReceiptToken, validationFromBinding(binding))
 	if err != nil {
 		var receiptErr *receipts.Error
@@ -1210,8 +1251,9 @@ func (s *Service) checkReviewReceiptForCursor(ctx context.Context, cmd PreviewDi
 	}
 	decoded, err := decodeDiffCursor(cmd.Cursor)
 	if err != nil {
-		outcome, _ := previewRecordedFailure(err)
-		return outcome, false, nil
+		// m11: classify/propagate — an unclassified decode error returns
+		// as the error (never a zero Outcome routed into DoTx).
+		return recordedCursorFailure(err, resourceID)
 	}
 	if decoded.ReceiptHash != record.TokenHash ||
 		decoded.ReceiptExpiresAt != record.ExpiresAt.UTC().Format(time.RFC3339Nano) {
@@ -1290,7 +1332,7 @@ func validatePreviewReviewCommand(actor Actor, cmd PreviewReviewCommand, kind st
 	if _, err := validateDiffPageLimit(cmd.Limit); err != nil {
 		return DiffCommand{}, err
 	}
-	if err := ValidateDiffCursor(cmd.Cursor, kind, diffCmd); err != nil {
+	if err := ValidateDiffCursor(cmd.Cursor, kind, diffCmd, cmd.ReceiptToken); err != nil {
 		return DiffCommand{}, err
 	}
 	if cmd.ReceiptToken == "" {

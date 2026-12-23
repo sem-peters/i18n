@@ -12,6 +12,7 @@ import (
 
 	"github.com/sempeters/i18n/internal/canonical"
 	"github.com/sempeters/i18n/internal/domain"
+	"github.com/sempeters/i18n/internal/receipts"
 )
 
 // This file implements the diff presentation layer of implementation plan
@@ -240,14 +241,63 @@ func encodeDiffCursor(cursor diffCursor) (string, error) {
 
 // decodeDiffCursor parses the opaque pagination token. A malformed cursor
 // is a 400 invalid_argument, never a silent restart from the first page.
+// The payload is decoded with the strict canonical parser (canonical.Parse)
+// — the same strictness the preview body decode applies (R-D): duplicate
+// object names, invalid UTF-8, surrogates, and non-string field values are
+// rejected, and unknown fields are rejected (the cursor schema is closed —
+// server-issued cursors carry exactly the diffCursor field set, so the
+// strictness is safe). The parser does not require canonical property
+// order, so json.Marshal-issued cursors decode unchanged.
 func decodeDiffCursor(raw string) (diffCursor, error) {
 	decoded, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
 		return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: %w", err))
 	}
-	var cursor diffCursor
-	if err := json.Unmarshal(decoded, &cursor); err != nil {
+	value, err := canonical.Parse(decoded)
+	if err != nil {
 		return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: %w", err))
+	}
+	object, ok := value.(canonical.Object)
+	if !ok {
+		return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: not a JSON object"))
+	}
+	var cursor diffCursor
+	for name, field := range object {
+		text, ok := field.(string)
+		if !ok {
+			// Every cursor field is a string; numbers, booleans, nulls,
+			// arrays, and nested objects are schema-invalid.
+			return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: field %q is not a string", name))
+		}
+		switch name {
+		case "kind":
+			cursor.Kind = text
+		case "application":
+			cursor.Application = text
+		case "source":
+			cursor.Source = text
+		case "target":
+			cursor.Target = text
+		case "snapshot":
+			cursor.Snapshot = text
+		case "namespace":
+			cursor.Namespace = text
+		case "key":
+			cursor.Key = text
+		case "locale":
+			cursor.Locale = text
+		case "order":
+			cursor.Order = text
+		case "namespaceFilter":
+			cursor.NamespaceFilter = text
+		case "receipt":
+			cursor.ReceiptHash = text
+		case "receiptExpiresAt":
+			cursor.ReceiptExpiresAt = text
+		default:
+			// The cursor schema is closed — unknown fields are rejected.
+			return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: unknown field %q", name))
+		}
 	}
 	if cursor.Kind == "" || cursor.Application == "" || cursor.Source == "" ||
 		cursor.Target == "" || cursor.Snapshot == "" || cursor.Namespace == "" || cursor.Key == "" {
@@ -266,8 +316,24 @@ func decodeDiffCursor(raw string) (diffCursor, error) {
 // snapshot-fingerprint half of the binding is deliberately NOT checked here:
 // it requires recomputing the diff, which only happens inside the authorized
 // service call (a staleness answer must never be reachable before
-// authorization). The receipt binding (R-F) is likewise verified inside the
-// authorized service call against the presented receipt.
+// authorization). The receipt expiry half of the binding is likewise
+// verified inside the authorized service call against the stored receipt
+// record.
+//
+// receiptToken selects the route family's receipt rule (coordinator ruling
+// D-3, recorded in ADR-0053) — the two route families share one cursor
+// format, so the family rule is what keeps the receipt contract enforceable:
+//   - receiptToken == "" — the receipt-less P4-002 routes (GET
+//     diffs/summary|values|keys|export): a cursor carrying a receipt binding
+//     (ReceiptHash or ReceiptExpiresAt non-empty) is REJECTED 400. Those
+//     routes issue and accept only their own receipt-less cursors, unchanged.
+//   - receiptToken != "" — the receipt-bound routes (POST diffs:preview
+//     cursor continuations and GET diffs:preview/values|keys|export): a
+//     presented cursor MUST carry a receipt binding, and its ReceiptHash
+//     must equal the SHA-256 token hash of the presented X-I18N-Receipt —
+//     a receipt-less (P4-002) cursor or a cursor issued under a different
+//     receipt is REJECTED 400. The comparison is a pure function of the
+//     cursor and the presented header, so it stays grant-independent.
 //
 // P2-009 round-1 F2 pattern: exported so the HTTP layer validates the
 // cursor BEFORE the authorization gate — a malformed or query-mismatched
@@ -276,7 +342,7 @@ func decodeDiffCursor(raw string) (diffCursor, error) {
 // function of the presented cursor and the public query parameters, so
 // pre-gate validation discloses nothing. The service re-validates
 // identically as defense in depth.
-func ValidateDiffCursor(raw, kind string, cmd DiffCommand) error {
+func ValidateDiffCursor(raw, kind string, cmd DiffCommand, receiptToken string) error {
 	if raw == "" {
 		return nil
 	}
@@ -289,6 +355,27 @@ func ValidateDiffCursor(raw, kind string, cmd DiffCommand) error {
 		cursor.Order != cmd.Order || cursor.NamespaceFilter != cmd.NamespaceSlug {
 		return newError(400, CodeInvalidArgument,
 			fmt.Errorf("cursor does not match this diff query (kind/application/source/target/order/namespace mismatch)"))
+	}
+	carriesReceipt := cursor.ReceiptHash != "" || cursor.ReceiptExpiresAt != ""
+	if receiptToken == "" {
+		// Receipt-less route family: a receipt-bound cursor is only valid
+		// on the receipt-bound review routes, never here.
+		if carriesReceipt {
+			return newError(400, CodeInvalidArgument,
+				fmt.Errorf("cursor carries a receipt binding; receipt-bound cursors are only valid on the receipt-bound review routes"))
+		}
+		return nil
+	}
+	// Receipt-bound route family: the cursor must bind the presented
+	// receipt's identity (the expiry value is re-checked against the
+	// stored record inside the authorized service call).
+	if !carriesReceipt {
+		return newError(400, CodeInvalidArgument,
+			fmt.Errorf("cursor carries no receipt binding; the receipt-bound review routes require a receipt-bound cursor"))
+	}
+	if cursor.ReceiptHash != receipts.HashToken(receiptToken) {
+		return newError(400, CodeInvalidArgument,
+			fmt.Errorf("cursor was issued under a different receipt"))
 	}
 	return nil
 }
@@ -322,7 +409,11 @@ func (s *Service) presentDiff(ctx context.Context, actor Actor, cmd DiffCommand,
 	}
 	var position *diffCursor
 	if cursor != "" {
-		if err := ValidateDiffCursor(cursor, kind, cmd); err != nil {
+		// presentDiff serves only the receipt-less P4-002 presentations,
+		// so the cursor is validated in the receipt-less route family: a
+		// receipt-bound cursor is rejected here as defense in depth (the
+		// HTTP layer already rejected it grant-independently).
+		if err := ValidateDiffCursor(cursor, kind, cmd, ""); err != nil {
 			return EnvironmentDiff{}, nil, 0, err
 		}
 		decoded, err := decodeDiffCursor(cursor)

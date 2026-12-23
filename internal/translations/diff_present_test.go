@@ -2,13 +2,16 @@ package translations
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/canonical"
 	"github.com/sempeters/i18n/internal/domain"
+	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/storage/contract"
 )
 
@@ -482,17 +485,17 @@ func TestDiffCursorCodecUnits(t *testing.T) {
 	if decoded != original {
 		t.Errorf("round trip = %+v, want %+v", decoded, original)
 	}
-	if err := ValidateDiffCursor(encoded, DiffKindValues, cmd); err != nil {
+	if err := ValidateDiffCursor(encoded, DiffKindValues, cmd, ""); err != nil {
 		t.Errorf("ValidateDiffCursor(matching): %v", err)
 	}
-	if err := ValidateDiffCursor("", DiffKindValues, cmd); err != nil {
+	if err := ValidateDiffCursor("", DiffKindValues, cmd, ""); err != nil {
 		t.Errorf("ValidateDiffCursor(empty): %v", err)
 	}
-	if err := ValidateDiffCursor(encoded, DiffKindKeys, cmd); err == nil {
+	if err := ValidateDiffCursor(encoded, DiffKindKeys, cmd, ""); err == nil {
 		t.Error("ValidateDiffCursor(kind mismatch) succeeded, want 400")
 	}
 	otherCmd := DiffCommand{ApplicationSlug: "acme", SourceEnvironmentSlug: "prod", TargetEnvironmentSlug: "dev"}
-	if err := ValidateDiffCursor(encoded, DiffKindValues, otherCmd); err == nil {
+	if err := ValidateDiffCursor(encoded, DiffKindValues, otherCmd, ""); err == nil {
 		t.Error("ValidateDiffCursor(pair mismatch) succeeded, want 400")
 	}
 	if _, err := decodeDiffCursor("!!!"); err == nil {
@@ -540,5 +543,146 @@ func TestDiffSnapshotFingerprintBinding(t *testing.T) {
 		if got := diffSnapshotFingerprint(mutated); got == fingerprint {
 			t.Errorf("fingerprint insensitive to %s change: %q", name, got)
 		}
+	}
+}
+
+// TestValidateDiffCursorReceiptFamily proves the D-3 route-family receipt
+// rule of the shared cursor format (coordinator ruling D-3, recorded in
+// ADR-0053): a cursor carrying a receipt binding is valid ONLY on the
+// receipt-bound review routes. The receipt-less P4-002 routes reject it,
+// and the receipt-bound routes reject a receipt-less (P4-002) cursor or a
+// cursor issued under a different receipt — all grant-independently, as a
+// pure function of the cursor and the presented X-I18N-Receipt.
+func TestValidateDiffCursorReceiptFamily(t *testing.T) {
+	cmd := DiffCommand{ApplicationSlug: "acme", SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod"}
+	token := "r1_" + strings.Repeat("A", 43)
+	otherToken := "r1_" + strings.Repeat("B", 43)
+
+	receiptLess := diffCursor{
+		Kind: DiffKindValues, Application: "acme", Source: "dev", Target: "prod",
+		Snapshot: "0123456789abcdef", Namespace: "app", Key: "k", Locale: "en",
+	}
+	receiptBound := receiptLess
+	receiptBound.ReceiptHash = receipts.HashToken(token)
+	receiptBound.ReceiptExpiresAt = "2026-01-02T03:19:05Z"
+
+	encode := func(c diffCursor) string {
+		encoded, err := encodeDiffCursor(c)
+		if err != nil {
+			t.Fatalf("encodeDiffCursor: %v", err)
+		}
+		return encoded
+	}
+	lessRaw, boundRaw := encode(receiptLess), encode(receiptBound)
+
+	// Receipt-less family (P4-002 routes, no receipt token): the family's
+	// own receipt-less cursors keep working unchanged…
+	if err := ValidateDiffCursor(lessRaw, DiffKindValues, cmd, ""); err != nil {
+		t.Errorf("receipt-less cursor on receipt-less family: %v", err)
+	}
+	// …and a receipt-bound cursor is rejected 400.
+	if err := ValidateDiffCursor(boundRaw, DiffKindValues, cmd, ""); err == nil {
+		t.Error("receipt-bound cursor on receipt-less family succeeded, want 400")
+	} else {
+		requireServiceError(t, err, 400, CodeInvalidArgument)
+	}
+
+	// Receipt-bound family (review routes, receipt token presented): a
+	// receipt-less P4-002 cursor is rejected 400…
+	if err := ValidateDiffCursor(lessRaw, DiffKindValues, cmd, token); err == nil {
+		t.Error("receipt-less cursor on receipt-bound family succeeded, want 400")
+	} else {
+		requireServiceError(t, err, 400, CodeInvalidArgument)
+	}
+	// …a cursor bound to a DIFFERENT receipt is rejected 400…
+	if err := ValidateDiffCursor(boundRaw, DiffKindValues, cmd, otherToken); err == nil {
+		t.Error("foreign-receipt cursor on receipt-bound family succeeded, want 400")
+	} else {
+		requireServiceError(t, err, 400, CodeInvalidArgument)
+	}
+	// …and the matching receipt-bound cursor is accepted.
+	if err := ValidateDiffCursor(boundRaw, DiffKindValues, cmd, token); err != nil {
+		t.Errorf("matching receipt-bound cursor on receipt-bound family: %v", err)
+	}
+
+	// A cursor carrying only ONE of the two receipt fields still counts as
+	// receipt-bound (the ruling defines the binding as either non-empty).
+	hashOnly := receiptLess
+	hashOnly.ReceiptHash = receipts.HashToken(token)
+	if err := ValidateDiffCursor(encode(hashOnly), DiffKindValues, cmd, ""); err == nil {
+		t.Error("hash-only receipt cursor on receipt-less family succeeded, want 400")
+	}
+	expiryOnly := receiptLess
+	expiryOnly.ReceiptExpiresAt = "2026-01-02T03:19:05Z"
+	if err := ValidateDiffCursor(encode(expiryOnly), DiffKindValues, cmd, ""); err == nil {
+		t.Error("expiry-only receipt cursor on receipt-less family succeeded, want 400")
+	}
+}
+
+// TestDecodeDiffCursorStrict proves the m18 strict cursor decode: the
+// cursor payload is parsed with the strict canonical parser, so duplicate
+// object names (which lenient json.Unmarshal silently resolved last-wins),
+// unknown fields, non-string field values, invalid UTF-8, and non-object
+// payloads are all rejected 400 — while server-issued cursors round-trip
+// unchanged.
+func TestDecodeDiffCursorStrict(t *testing.T) {
+	encode := func(raw string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(raw))
+	}
+	valid := `{"kind":"values","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"k","locale":"en"}`
+
+	// Sanity: the well-formed cursor decodes.
+	if _, err := decodeDiffCursor(encode(valid)); err != nil {
+		t.Fatalf("valid cursor rejected: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"duplicate object name", `{"kind":"values","kind":"keys","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"k","locale":"en"}`},
+		{"duplicate receipt name", `{"kind":"values","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"k","locale":"en","receipt":"aaa","receipt":"bbb"}`},
+		{"unknown field", `{"kind":"values","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"k","locale":"en","bogus":"x"}`},
+		{"non-string field", `{"kind":"values","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"k","locale":42}`},
+		{"null field", `{"kind":"values","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"k","locale":null}`},
+		{"nested object field", `{"kind":"values","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"k","locale":{"x":1}}`},
+		{"non-object payload", `["values"]`},
+		{"trailing garbage", valid + `x`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := decodeDiffCursor(encode(tc.raw)); err == nil {
+				t.Errorf("decodeDiffCursor accepted %s, want 400", tc.name)
+			} else {
+				requireServiceError(t, err, 400, CodeInvalidArgument)
+			}
+		})
+	}
+
+	// Invalid UTF-8 inside the payload is rejected by the strict parser.
+	raw := append([]byte(`{"kind":"values","application":"acme","source":"dev","target":"prod","snapshot":"0123456789abcdef","namespace":"app","key":"`), 0xff)
+	raw = append(raw, []byte(`","locale":"en"}`)...)
+	if _, err := decodeDiffCursor(base64.RawURLEncoding.EncodeToString(raw)); err == nil {
+		t.Error("decodeDiffCursor accepted invalid UTF-8, want 400")
+	}
+
+	// Server-issued cursors (json.Marshal field order, omitempty) still
+	// round-trip through the strict decoder.
+	original := diffCursor{
+		Kind: DiffKindKeys, Application: "acme", Source: "dev", Target: "prod",
+		Snapshot: "0123456789abcdef", Namespace: "app", Key: "k",
+		Order: "desc", NamespaceFilter: "app",
+		ReceiptHash: "abc123", ReceiptExpiresAt: "2026-01-02T03:19:05Z",
+	}
+	encoded, err := encodeDiffCursor(original)
+	if err != nil {
+		t.Fatalf("encodeDiffCursor: %v", err)
+	}
+	decoded, err := decodeDiffCursor(encoded)
+	if err != nil {
+		t.Fatalf("decodeDiffCursor(server-issued): %v", err)
+	}
+	if decoded != original {
+		t.Errorf("round trip = %+v, want %+v", decoded, original)
 	}
 }
