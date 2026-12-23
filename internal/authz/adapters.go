@@ -5,6 +5,7 @@ import (
 
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/identity"
+	"github.com/sempeters/i18n/internal/storage/contract"
 )
 
 // DomainGrantReader adapts the P1-006 domain grant store to the GrantReader
@@ -66,4 +67,24 @@ func NewIdentityMarkerReader(users *identity.UserStore) *IdentityMarkerReader {
 // full user row (P2-001 review round 1, perf m5).
 func (r *IdentityMarkerReader) IsInstanceAdministrator(ctx context.Context, userID string) (bool, error) {
 	return r.Users.IsInstanceAdministrator(ctx, userID)
+}
+
+// IdentityMarkerReaderOn adapts the P1-003 user directory to the
+// InstanceMarkerReader port reading through a CALLER-SUPPLIED handle — the
+// ambient apply transaction (P4-006 coordinator pin 5, recorded in ADR-0055):
+// the in-transaction authorization revalidation of the atomic copy apply must
+// read the marker through the same transaction as every other input, never
+// through the pool (a pool-backed read inside a write transaction deadlocks
+// when the pool is exhausted — the P2-013 round-1 PERF MAJOR-1 rule that
+// produced identity.UserStore.ByIDTx). Construct one per transaction with the
+// tx as DB; the reader holds no state of its own.
+type IdentityMarkerReaderOn struct {
+	Users *identity.UserStore
+	DB    contract.DBTX
+}
+
+// IsInstanceAdministrator implements InstanceMarkerReader through the
+// configured handle.
+func (r *IdentityMarkerReaderOn) IsInstanceAdministrator(ctx context.Context, userID string) (bool, error) {
+	return r.Users.IsInstanceAdministratorTx(ctx, r.DB, userID)
 }

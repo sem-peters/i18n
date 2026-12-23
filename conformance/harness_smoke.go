@@ -103,6 +103,8 @@ var SuiteManifest = map[string]func() Suite{
 	"diff_presentations":         DiffPresentationsSuite,
 	"diff_receipts":              DiffReceiptsSuite,
 	"copy_planning":              CopyPlanningSuite,
+	"atomic_copy":                AtomicCopySuite,
+	"copy_outbox_integration":    CopyOutboxIntegrationSuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {

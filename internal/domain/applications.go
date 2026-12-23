@@ -462,3 +462,20 @@ func lockApplicationRevisionRowTx(ctx context.Context, tx DBTX, rebind Rebinder,
 	}
 	return nil
 }
+
+// LockApplicationRevisionRowTx is the exported form of
+// lockApplicationRevisionRowTx for service-layer orchestrations that must
+// read validated state UNDER the application revision-row lock before
+// delegating writes to the store (P4-006 atomic copy apply: the apply
+// transaction takes the lock as its first statement, then re-resolves the
+// predecessor, revalidates authorization, re-reads the content snapshot, and
+// consumes the receipt — all under the lock, so every read describes one
+// coherent state on both backends). It is the same no-op UPDATE every domain
+// mutator applies as its first statement (review round-1 F1): on PostgreSQL
+// it takes the application_revisions row lock until the transaction ends, on
+// SQLite the adapter's immediate transaction already holds the write lock.
+// A missing application returns ErrApplicationNotFound (the
+// application-existence backstop).
+func LockApplicationRevisionRowTx(ctx context.Context, tx DBTX, rebind Rebinder, applicationID string) error {
+	return lockApplicationRevisionRowTx(ctx, tx, rebind, applicationID)
+}

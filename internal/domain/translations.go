@@ -2210,6 +2210,280 @@ func (s *TranslationStore) deleteValuesTx(ctx context.Context, tx DBTX, values [
 	return nil
 }
 
+// ---- P4-006 staged set-based full-mirror apply (DFF-003, DFF-006) ----
+
+// MirrorChangeSet is the staged write plan of one reviewed previous-
+// environment full mirror (P4-006, DFF-003/DFF-006): the complete set of
+// set-based writes that make the TARGET environment exactly match the SOURCE
+// — key deletions, key creations, value creations, value modifications, and
+// value deletions across ALL namespaces and ALL application locales —
+// classified in Go from the recomputed in-transaction diff. It carries no
+// SQL and no timestamps of its own beyond what the classifier stamped.
+type MirrorChangeSet struct {
+	// KeysToDelete are (namespace, key) presences present in the target but
+	// absent from the source. Their value rows are removed with the presence
+	// row (the same storage effect DeleteKey has), so the value deltas the
+	// diff lists under a deleted key are redundant and never staged.
+	KeysToDelete [][2]string
+	// KeysToCreate are (namespace, key) presences present in the source but
+	// absent from the target.
+	KeysToCreate [][2]string
+	// ValuesToCreate are new target value rows at version 1 carrying the
+	// source text (created cells: present in source, missing in target).
+	ValuesToCreate []TranslationValue
+	// ValuesToModify are target value rows rewritten to the source text with
+	// the per-value version incremented by exactly one and the stored
+	// created_at preserved (modified cells: present on both sides, unequal).
+	ValuesToModify []TranslationValue
+	// ValuesToDelete are target value rows returned to missing (deleted
+	// cells: missing in source, present in target). Only the primary-key
+	// identity is read.
+	ValuesToDelete []TranslationValue
+}
+
+// MirrorApplyResult summarizes one committed staged mirror apply.
+type MirrorApplyResult struct {
+	KeysCreated   int
+	KeysDeleted   int
+	ValuesCreated int
+	ValuesModified int
+	ValuesDeleted int
+	// ChangedNamespaces is the ASCII-sorted set of namespaces whose content
+	// changed; the caller advances their per-namespace content revisions once
+	// on the actual-change path.
+	ChangedNamespaces []string
+	// Changed reports whether any content row changed. A no-op mirror (the
+	// source already equals the target) changes nothing and advances no
+	// revision (the addendum §3 no-op rule); the caller still emits its one
+	// noop outbox event.
+	Changed bool
+}
+
+// MirrorChangeSetFromDiff classifies one recomputed directional diff
+// (source → target, the direction that makes the target match the source)
+// into the staged MirrorChangeSet (P4-006, DFF-006). It is PURE: no SQL, no
+// store state — the diff and the target's stored value rows were read through
+// the caller's transaction under the application revision-row lock, so the
+// classification describes one coherent database state.
+//
+// targetValues are the target environment's stored value rows from the SAME
+// in-transaction read the diff was computed from; they supply the per-value
+// versions (modified cells increment the stored version by exactly one,
+// DOM-011) and the preserved created_at timestamps. now stamps the new and
+// rewritten rows.
+//
+// The classification fails closed on any violated diff invariant (a created
+// or modified cell without a present source state, a deleted cell without a
+// present target state, a staged cell whose stored target row is missing) —
+// such a state indicates a computation bug, never a client error.
+func MirrorChangeSetFromDiff(result DiffResult, targetValues []TranslationValue, applicationID, targetEnvironment string, now time.Time) (MirrorChangeSet, error) {
+	stored := make(map[[3]string]TranslationValue, len(targetValues))
+	for _, value := range targetValues {
+		stored[[3]string{value.NamespaceSlug, value.Key, value.Locale}] = value
+	}
+	deletedKeys := make(map[[2]string]struct{})
+	var mirror MirrorChangeSet
+	for _, key := range result.Keys {
+		identity := [2]string{key.NamespaceSlug, key.Key}
+		switch key.Change {
+		case DiffDeleted:
+			deletedKeys[identity] = struct{}{}
+			mirror.KeysToDelete = append(mirror.KeysToDelete, identity)
+		case DiffCreated:
+			mirror.KeysToCreate = append(mirror.KeysToCreate, identity)
+		}
+	}
+	for _, detail := range result.Values {
+		keyIdentity := [2]string{detail.NamespaceSlug, detail.Key}
+		if _, deleted := deletedKeys[keyIdentity]; deleted {
+			// The key deletion removes this cell with the presence row; a
+			// deleted key's value deltas are redundant operations.
+			continue
+		}
+		cellIdentity := [3]string{detail.NamespaceSlug, detail.Key, detail.Locale}
+		switch detail.Change {
+		case DiffCreated:
+			if !detail.Source.Present {
+				return MirrorChangeSet{}, fmt.Errorf("domain: mirror classify: created cell %v has no present source state", cellIdentity)
+			}
+			mirror.ValuesToCreate = append(mirror.ValuesToCreate, TranslationValue{
+				ApplicationID:   applicationID,
+				EnvironmentSlug: targetEnvironment,
+				NamespaceSlug:   detail.NamespaceSlug,
+				Key:             detail.Key,
+				Locale:          detail.Locale,
+				Value:           detail.Source.Text,
+				Version:         1,
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			})
+		case DiffModified:
+			if !detail.Source.Present || !detail.Target.Present {
+				return MirrorChangeSet{}, fmt.Errorf("domain: mirror classify: modified cell %v lacks a present side state", cellIdentity)
+			}
+			storedValue, ok := stored[cellIdentity]
+			if !ok {
+				return MirrorChangeSet{}, fmt.Errorf("domain: mirror classify: modified cell %v has no stored target row", cellIdentity)
+			}
+			updated := storedValue
+			updated.Value = detail.Source.Text
+			updated.Version = storedValue.Version + 1
+			updated.UpdatedAt = now
+			mirror.ValuesToModify = append(mirror.ValuesToModify, updated)
+		case DiffDeleted:
+			if detail.Source.Present || !detail.Target.Present {
+				return MirrorChangeSet{}, fmt.Errorf("domain: mirror classify: deleted cell %v has an unexpected side state", cellIdentity)
+			}
+			storedValue, ok := stored[cellIdentity]
+			if !ok {
+				return MirrorChangeSet{}, fmt.Errorf("domain: mirror classify: deleted cell %v has no stored target row", cellIdentity)
+			}
+			mirror.ValuesToDelete = append(mirror.ValuesToDelete, storedValue)
+		}
+	}
+	return mirror, nil
+}
+
+// ChangedNamespaces derives the ASCII-sorted namespace set whose content the
+// change set touches (created/deleted keys and created/modified/deleted
+// values).
+func (m MirrorChangeSet) ChangedNamespaces() []string {
+	seen := make(map[string]struct{})
+	for _, pair := range m.KeysToDelete {
+		seen[pair[0]] = struct{}{}
+	}
+	for _, pair := range m.KeysToCreate {
+		seen[pair[0]] = struct{}{}
+	}
+	for _, value := range m.ValuesToCreate {
+		seen[value.NamespaceSlug] = struct{}{}
+	}
+	for _, value := range m.ValuesToModify {
+		seen[value.NamespaceSlug] = struct{}{}
+	}
+	for _, value := range m.ValuesToDelete {
+		seen[value.NamespaceSlug] = struct{}{}
+	}
+	ordered := make([]string, 0, len(seen))
+	for namespace := range seen {
+		ordered = append(ordered, namespace)
+	}
+	sort.Strings(ordered)
+	return ordered
+}
+
+// Changed reports whether the change set stages any content write.
+func (m MirrorChangeSet) Changed() bool {
+	return len(m.KeysToDelete) > 0 || len(m.KeysToCreate) > 0 ||
+		len(m.ValuesToCreate) > 0 || len(m.ValuesToModify) > 0 || len(m.ValuesToDelete) > 0
+}
+
+// ApplyMirrorTx executes one staged MirrorChangeSet against the target
+// environment with SET-BASED writes only (P4-006, DFF-006: staged set-based
+// inserts/updates/deletes in one transaction — never row-by-row writes),
+// reusing the P3-005 chunked multi-row helpers. It runs on the caller's
+// transaction handle (the ambient apply transaction when the store is built
+// over it) and commits or rolls back with the caller's work.
+//
+// Contract (fail-closed): the caller MUST hold the application revision-row
+// lock (lockApplicationRevisionRowTx as its first statement) and MUST have
+// computed the change set from reads through the SAME transaction — the lock
+// serializes concurrent domain mutators on the application, so the staged
+// writes describe exactly the state the caller validated. The caller advances
+// the environment and per-namespace content revisions once on the
+// actual-change path (ApplyMirrorTx performs those advances itself, as the
+// last statements, matching the BulkUpsert discipline); a no-op change set
+// advances nothing.
+func (s *TranslationStore) ApplyMirrorTx(ctx context.Context, tx DBTX, applicationID, targetEnvironment string, mirror MirrorChangeSet, now time.Time) (MirrorApplyResult, error) {
+	if err := ValidateSlug(targetEnvironment); err != nil {
+		return MirrorApplyResult{}, fmt.Errorf("apply mirror environment: %w", err)
+	}
+	result := MirrorApplyResult{
+		KeysCreated:    len(mirror.KeysToCreate),
+		KeysDeleted:    len(mirror.KeysToDelete),
+		ValuesCreated:  len(mirror.ValuesToCreate),
+		ValuesModified: len(mirror.ValuesToModify),
+		ValuesDeleted:  len(mirror.ValuesToDelete),
+		Changed:        mirror.Changed(),
+	}
+	if err := requireEnvironmentRow(ctx, tx, s.rebind, applicationID, targetEnvironment); err != nil {
+		return MirrorApplyResult{}, err
+	}
+	// Set-based writes, in foreign-key-safe order: the deleted keys' values
+	// and presence rows first, then the created key presences before the
+	// values that reference them, then the value rewrites and deletions.
+	if err := s.deleteKeyPairsTx(ctx, tx, applicationID, targetEnvironment, mirror.KeysToDelete); err != nil {
+		return MirrorApplyResult{}, err
+	}
+	if err := s.insertKeyPairsTx(ctx, tx, applicationID, targetEnvironment, mirror.KeysToCreate, now); err != nil {
+		return MirrorApplyResult{}, err
+	}
+	if err := s.insertNewValuesTx(ctx, tx, mirror.ValuesToCreate); err != nil {
+		return MirrorApplyResult{}, err
+	}
+	if err := s.upsertChangedValuesTx(ctx, tx, mirror.ValuesToModify); err != nil {
+		return MirrorApplyResult{}, err
+	}
+	if err := s.deleteValuesTx(ctx, tx, mirror.ValuesToDelete); err != nil {
+		return MirrorApplyResult{}, err
+	}
+	if !result.Changed {
+		// Actual-change rule: a no-op mirror advances no revision.
+		return result, nil
+	}
+	if err := advanceEnvironmentContentRevisionTx(ctx, tx, s.rebind, applicationID, targetEnvironment); err != nil {
+		return MirrorApplyResult{}, err
+	}
+	result.ChangedNamespaces = mirror.ChangedNamespaces()
+	return result, s.advanceNamespaceContentRevisionsTx(ctx, tx, applicationID, targetEnvironment, result.ChangedNamespaces, now)
+}
+
+// deleteKeyPairsTx removes key-presence rows — together with every value row
+// under them, the same storage effect DeleteKey has — as chunked set-based
+// DELETEs (P4-006, DFF-006). The identity list joins through a VALUES-list
+// subquery (the same shape deleteValuesTx uses) rather than a bare row-value
+// IN list, which PostgreSQL's parser stack depth limit (SQLSTATE 54001)
+// rejects at batch scale. Values are deleted before the presence rows so the
+// statement order is foreign-key-safe on both backends.
+func (s *TranslationStore) deleteKeyPairsTx(ctx context.Context, tx DBTX, applicationID, environmentSlug string, pairs [][2]string) error {
+	for _, chunk := range chunkSlice(pairs, bulkKeyWriteChunk) {
+		if len(chunk) == 0 {
+			continue
+		}
+		var valuesQuery strings.Builder
+		valuesQuery.WriteString("DELETE FROM translation_values WHERE application_id = ? AND environment_slug = ? AND (namespace_slug, translation_key) IN (SELECT b.column1, b.column2 FROM (VALUES ")
+		args := make([]any, 0, 2+2*len(chunk))
+		args = append(args, applicationID, environmentSlug)
+		for index, pair := range chunk {
+			if index > 0 {
+				valuesQuery.WriteString(", ")
+			}
+			valuesQuery.WriteString("(?, ?)")
+			args = append(args, pair[0], pair[1])
+		}
+		valuesQuery.WriteString(") b)")
+		if _, err := tx.ExecContext(ctx, s.rebind.Rebind(valuesQuery.String()), args...); err != nil {
+			return err
+		}
+		var keysQuery strings.Builder
+		keysQuery.WriteString("DELETE FROM translation_keys WHERE application_id = ? AND environment_slug = ? AND (namespace_slug, translation_key) IN (SELECT b.column1, b.column2 FROM (VALUES ")
+		keysArgs := make([]any, 0, 2+2*len(chunk))
+		keysArgs = append(keysArgs, applicationID, environmentSlug)
+		for index, pair := range chunk {
+			if index > 0 {
+				keysQuery.WriteString(", ")
+			}
+			keysQuery.WriteString("(?, ?)")
+			keysArgs = append(keysArgs, pair[0], pair[1])
+		}
+		keysQuery.WriteString(") b)")
+		if _, err := tx.ExecContext(ctx, s.rebind.Rebind(keysQuery.String()), keysArgs...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ensureKeyTx inserts the environment-local key-presence row when it is absent
 // and reports whether it created one. It performs no revision effects of its
 // own; the caller advances the content revisions once per operation on the

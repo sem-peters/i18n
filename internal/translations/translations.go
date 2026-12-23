@@ -68,10 +68,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/idempotency"
+	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/snapshotfile"
 )
@@ -187,6 +189,39 @@ type Service struct {
 	// (barrier-synchronized, no wall-clock pacing) and prove the plan never
 	// tears. Nil in production.
 	copyPlanAfterOrderReadHook func(ctx context.Context)
+	// copyApplyAfterWritesHook is test instrumentation (P4-006, recorded in
+	// ADR-0055): it fires INSIDE the copy-apply transaction, after the staged
+	// set-based mirror writes and before the outbox append, so a test can
+	// inject a mid-apply failure deterministically (barrier-synchronized, no
+	// wall-clock pacing) and prove the rollback leaves no partial mirror and
+	// no orphan outbox event (DFF-005/RT-003 failure injection). A non-nil
+	// error return aborts the apply. Nil in production.
+	copyApplyAfterWritesHook func(ctx context.Context) error
+	// copyApplyBeforeTxHook is test instrumentation (P4-006, recorded in
+	// ADR-0055): it fires after the copy apply's pre-execution authorization
+	// and before the idempotency DoTx, so a test can commit a grant
+	// revocation or environment reorder in that window deterministically and
+	// prove the in-transaction revalidation (coordinator pins 3 and 5) fails
+	// the apply closed. Nil in production.
+	copyApplyBeforeTxHook func(ctx context.Context)
+	// outbox is the P4-005 generic transactional outbox appender (RT-003).
+	// Nil means the outbox is not configured; the copy-apply flow fails
+	// closed with a coded internal error when it is absent (the
+	// receipts-not-configured pattern).
+	outbox *outbox.Appender
+	// engineOn builds an authorization engine whose every input read runs
+	// through the given handle — the ambient apply transaction (P4-006
+	// coordinator pin 5, recorded in ADR-0055). The returned engine must be
+	// cache-less so the in-transaction revalidation reads FRESH grant state
+	// (a decision cache could serve pre-revocation grants up to its TTL —
+	// the fail-open direction). Nil means in-transaction authorization
+	// revalidation is not configured; the copy-apply flow fails closed with
+	// a coded internal error when it is absent.
+	engineOn func(db domain.DBTX) *authz.Engine
+	// now is the service clock for the copy-apply flow's staged row
+	// timestamps (P4-006). Production leaves it nil (real UTC clock); tests
+	// inject the manual clock.
+	now func() time.Time
 }
 
 // Config carries the service's injected dependencies as a named struct
@@ -249,6 +284,30 @@ type Config struct {
 	// ruling m4a, recorded in ADR-0054) — see the Service field. Nil in
 	// production.
 	CopyPlanAfterOrderReadHook func(ctx context.Context)
+	// CopyApplyAfterWritesHook is test instrumentation (P4-006, recorded in
+	// ADR-0055) — see the Service field. Nil in production.
+	CopyApplyAfterWritesHook func(ctx context.Context) error
+	// CopyApplyBeforeTxHook is test instrumentation (P4-006, recorded in
+	// ADR-0055) — see the Service field. Nil in production.
+	CopyApplyBeforeTxHook func(ctx context.Context)
+	// Outbox is the P4-005 generic transactional outbox appender (RT-003)
+	// the copy-apply flow appends its one environment-replaced event
+	// through, inside the apply transaction (DFF-006). Nil means the outbox
+	// is not configured; the copy-apply flow fails closed with a coded
+	// internal error when it is absent.
+	Outbox *outbox.Appender
+	// EngineOn builds an authorization engine whose every input read runs
+	// through the given handle — the ambient apply transaction (P4-006
+	// coordinator pin 5, recorded in ADR-0055) — for the in-transaction
+	// authorization revalidation of the copy apply. The returned engine must
+	// be cache-less (fresh grant state; see the Service field). Nil means
+	// in-transaction revalidation is not configured; the copy-apply flow
+	// fails closed with a coded internal error when it is absent.
+	EngineOn func(db domain.DBTX) *authz.Engine
+	// Clock is the service clock for the copy-apply flow's staged row
+	// timestamps (P4-006). Nil selects the real UTC clock; tests inject the
+	// manual clock.
+	Clock func() time.Time
 }
 
 // NewService builds the translation service over the injected Config. It
@@ -320,7 +379,20 @@ func NewService(cfg Config) (*Service, error) {
 		bulkUpsertMaxDecodedBytes:    bulkUpsertMaxDecodedBytes,
 		previewAfterSnapshotReadHook: cfg.PreviewAfterSnapshotReadHook,
 		copyPlanAfterOrderReadHook:   cfg.CopyPlanAfterOrderReadHook,
+		copyApplyAfterWritesHook:     cfg.CopyApplyAfterWritesHook,
+		copyApplyBeforeTxHook:        cfg.CopyApplyBeforeTxHook,
+		outbox:                       cfg.Outbox,
+		engineOn:                     cfg.EngineOn,
+		now:                          clockOrReal(cfg.Clock),
 	}, nil
+}
+
+// clockOrReal selects the injected clock or the real UTC clock.
+func clockOrReal(clock func() time.Time) func() time.Time {
+	if clock != nil {
+		return clock
+	}
+	return func() time.Time { return time.Now().UTC() }
 }
 
 // storeOn builds a translation store over the given handle. For the pool

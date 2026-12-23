@@ -187,10 +187,20 @@ func (s *UserStore) ByIDTx(ctx context.Context, db contract.DBTX, id string) (Us
 // (P2-001 review round 1, perf m5). Unknown users return (false, nil) — the
 // fail-closed default for the marker port.
 func (s *UserStore) IsInstanceAdministrator(ctx context.Context, id string) (bool, error) {
+	return s.IsInstanceAdministratorTx(ctx, s.db, id)
+}
+
+// IsInstanceAdministratorTx reads the instance-administrator marker through
+// the given handle (which may be an ambient transaction), so a caller inside
+// a transaction never reads through the pool (the P2-013 round-1 PERF MAJOR-1
+// rule that produced ByIDTx: a pool-backed read inside a DoTx handler
+// deadlocks when the pool is exhausted). P4-006 uses it for the in-transaction
+// authorization revalidation of the atomic copy apply (coordinator pin 5).
+func (s *UserStore) IsInstanceAdministratorTx(ctx context.Context, db contract.DBTX, id string) (bool, error) {
 	query := s.backend.Rebind(
 		"SELECT is_instance_administrator FROM users WHERE id = ?")
 	var raw any
-	err := s.db.QueryRowContext(ctx, query, id).Scan(&raw)
+	err := db.QueryRowContext(ctx, query, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

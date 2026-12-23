@@ -21,6 +21,7 @@ import (
 	"github.com/sempeters/i18n/internal/config"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/identity"
+	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/overload"
 	"github.com/sempeters/i18n/internal/reqscope"
 	"github.com/sempeters/i18n/internal/secrets"
@@ -194,6 +195,15 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 		return nil, fmt.Errorf("construct snapshot file manager: %w", err)
 	}
 
+	// P4-006 (RT-003, DFF-006): the generic transactional outbox appender the
+	// atomic copy apply appends its one environment-replaced event through,
+	// inside the apply transaction. The primitive stays generic (ADR-0050);
+	// the event policy lives in internal/translations (ADR-0055).
+	outboxAppender, err := outbox.NewAppender(handle, handle.Backend)
+	if err != nil {
+		return nil, fmt.Errorf("construct outbox appender: %w", err)
+	}
+
 	translationsService, err := translations.NewService(translations.Config{
 		DB:           handle,
 		Rebind:       handle.Backend,
@@ -213,6 +223,33 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 		// ceilings inside NewService).
 		BulkUpsertMaxValues:       cfg.Overload.Write.MaxValues,
 		BulkUpsertMaxDecodedBytes: cfg.Overload.Write.MaxDecodedBytes,
+		// P4-006 (coordinator pin 5, ADR-0055): the in-transaction
+		// authorization revalidation of the atomic copy apply builds a
+		// cache-less engine per call whose every input read runs through the
+		// ambient apply transaction — fresh grant and marker state, never the
+		// pool (the SQLite self-deadlock rule) and never the decision cache
+		// (which could serve pre-revocation grants up to its TTL). The grant
+		// store's existing-user lookup port is required by the constructor but
+		// never invoked on the list path this engine uses.
+		EngineOn: func(db domain.DBTX) *authz.Engine {
+			return authz.NewEngine(
+				authz.NewSubjectGrantReader(
+					domain.NewGrantStore(db, handle.Backend, domain.ExistingUserLookupFunc(func(ctx context.Context, id string) (domain.ExistingUser, error) {
+						user, err := users.ByIDTx(ctx, db, id)
+						if err != nil {
+							if errors.Is(err, identity.ErrUserNotFound) {
+								return domain.ExistingUser{}, domain.ErrUserNotFound
+							}
+							return domain.ExistingUser{}, err
+						}
+						return domain.ExistingUser{ID: user.ID}, nil
+					})),
+					domain.NewAPIKeyStore(db, handle.Backend, apiKeyHMAC),
+				),
+				&authz.IdentityMarkerReaderOn{Users: users, DB: db},
+			)
+		},
+		Outbox: outboxAppender,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("construct translations service: %w", err)

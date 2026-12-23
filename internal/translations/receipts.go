@@ -434,15 +434,20 @@ func markStorageFailure(op string, err error) error {
 // The operation gate is a service-flow rule (400 invalid_argument, mapped to
 // the wire's validation_failed): empty or OperationPreviewDiff issue a
 // diff-review receipt — the ONLY operation this flow may bind into a NEW
-// receipt. OperationApplyPreviousCopy is rejected on first-page
-// (cursor-absent) issuance with the registry-valid 400 validation_failed
-// (P4-004 fix round ruling F-2(c), ADR-0054): copy-preview issuance composes
-// PlanPreviousCopy — which enforces the DFF-003 immediate-predecessor rule
-// in-snapshot — and issues from the plan's binding (P4-006), never through
-// this flow. Cursor CONTINUATIONS of an already-issued copy-review session
-// pass the gate and are gated on the presented receipt instead: it is
-// revalidated read-only against the applyPreviousCopy binding, and a token
-// that was never issued fails that check fail-closed.
+// receipt, on EVERY path (P4-006 coordinator pin 2, recorded in ADR-0055).
+// OperationApplyPreviousCopy is rejected UNCONDITIONALLY — cursor presence no
+// longer matters: the P4-004 fix round F-2(c) guard keyed on first-page
+// (cursor-absent) requests only, which left the stale-basis path
+// (PreviewDiff → previewStaleBasisHandler → previewIssueHandler → IssueTx)
+// able to mint an operation-bound receipt without the check. Pin 2 keys the
+// guard on the OPERATION BEING ISSUED on every issuance path: the command gate
+// below rejects the operation upfront, and previewIssueHandler re-asserts it
+// at the single IssueTx choke point (defense in depth), so no path can mint a
+// non-previewDiff receipt. Copy-preview issuance composes PlanPreviousCopy —
+// which enforces the DFF-003 immediate-predecessor rule in-snapshot — and
+// issues from the plan's binding through the dedicated copy-preview flow
+// (P4-006), never through this flow; copy-review cursor continuations run on
+// the copy-preview route family for the same reason.
 // OperationApplyExactReplace is rejected because a correct exact-replace
 // preview diffs the canonical desired payload against the target (no source
 // environment), which is P4-007 scope, not this source→target diff; preview
@@ -477,25 +482,24 @@ func validatePreviewDiffCommand(actor Actor, cmd PreviewDiffCommand) (string, er
 	case receipts.OperationPreviewDiff:
 		// The only operation this flow may bind into a NEW receipt.
 	case receipts.OperationApplyPreviousCopy:
-		// P4-004 fix round ruling F-2(c), recorded in ADR-0054: this flow
-		// must not mint a NEW receipt bound to any operation other than
-		// previewDiff. Copy-preview issuance composes PlanPreviousCopy —
-		// which enforces the DFF-003 immediate-predecessor rule in-snapshot
-		// over the unfiltered full mirror — and issues from the plan's
-		// binding (P4-006); mounting copy-preview on this flow would mint
-		// applyPreviousCopy receipts for arbitrary source pairs with no
-		// predecessor enforcement. Cursor CONTINUATIONS of an already-issued
-		// copy-review session keep working (the round-D m5
-		// parameterization): the presented receipt is revalidated read-only
-		// against the applyPreviousCopy binding, and a token that was never
-		// issued fails that check fail-closed.
-		if cmd.Cursor == "" {
-			// Registry-valid issuance-rejection code (the same convention as
-			// the desired-payload-hash rejection below): 400 validation_failed.
-			return "", newError(400, "validation_failed", fmt.Errorf(
-				"operation %q: new receipts issued through this flow bind only %q; copy previews compose PlanPreviousCopy and issue from the plan binding (P4-006)",
-				cmd.Operation, receipts.OperationPreviewDiff))
-		}
+		// P4-006 coordinator pin 2 (recorded in ADR-0055), closing the
+		// P4-004 fix round F-2(c) residual gap (ADR-0054): the guard keys
+		// on the OPERATION BEING ISSUED, not cursor presence, so the
+		// stale-basis path can no longer mint an operation-bound receipt
+		// without the check. This flow must not mint a NEW receipt bound
+		// to any operation other than previewDiff on ANY path —
+		// first-page, stale-basis, or continuation. Copy previews compose
+		// PlanPreviousCopy — which enforces the DFF-003
+		// immediate-predecessor rule in-snapshot over the unfiltered full
+		// mirror — and issue from the plan's binding through the dedicated
+		// copy-preview flow (P4-006); copy-review cursor continuations run
+		// on that route family too. previewIssueHandler re-asserts the same
+		// rule at the single IssueTx choke point (defense in depth).
+		// Registry-valid issuance-rejection code (the same convention as
+		// the desired-payload-hash rejection below): 400 validation_failed.
+		return "", newError(400, "validation_failed", fmt.Errorf(
+			"operation %q: new receipts issued through this flow bind only %q on every path; copy previews compose PlanPreviousCopy and issue from the plan binding through the copy-preview flow (P4-006)",
+			cmd.Operation, receipts.OperationPreviewDiff))
 	case receipts.OperationApplyExactReplace:
 		return "", newError(400, CodeInvalidArgument, fmt.Errorf(
 			"operation %q: an exact-replace preview diffs the canonical desired payload against the target (no source environment); that flow is P4-007 scope, not this source→target diff preview",
@@ -933,15 +937,14 @@ func (s *Service) revalidateBoundRevisions(ctx context.Context, tx *sql.Tx, appl
 // stale check, and returns 409 on a payload-hash mismatch.
 //
 // The command operation selects the receipt's EXACT bound operation
-// (ADR-0053), subject to the P4-004 fix round F-2(c) issuance guard
-// (ADR-0054): empty or OperationPreviewDiff issues a diff-review receipt —
-// the only operation this flow may bind into a NEW receipt; first-page
-// (cursor-absent) issuance carrying OperationApplyPreviousCopy is rejected
-// 400 validation_failed (copy previews compose PlanPreviousCopy and issue
-// from the plan's binding, P4-006), while cursor continuations of an
-// already-issued copy-review session keep working, gated on the presented
-// receipt being revalidated read-only against the applyPreviousCopy binding
-// (a never-issued token fails that check fail-closed).
+// (ADR-0053), subject to the P4-006 coordinator pin 2 issuance guard
+// (recorded in ADR-0055, closing the ADR-0054 residual gap): empty or
+// OperationPreviewDiff issues a diff-review receipt — the only operation this
+// flow may bind into a NEW receipt, on EVERY path (first-page, stale-basis,
+// continuation); any other operation is rejected 400 validation_failed at the
+// command gate and re-asserted at the previewIssueHandler IssueTx choke point.
+// Copy previews compose PlanPreviousCopy and issue from the plan's binding
+// through the dedicated copy-preview flow (P4-006), never through this flow.
 // OperationApplyExactReplace is rejected (P4-007 scope); preview request
 // operationIds and unknown operations are rejected.
 func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffCommand) (PreviewDiffResult, error) {
@@ -1176,6 +1179,16 @@ func (s *Service) previewStaleBasisHandler(application domain.Application, cmd P
 //
 // When binding is empty (the stale-basis monotonic edge), the handler first
 // runs the full snapshot read through tx and builds the binding itself.
+//
+// P4-006 coordinator pin 2 (recorded in ADR-0055): this handler is the single
+// IssueTx choke point of the PreviewDiff flow, so it re-asserts the issuance
+// guard on the OPERATION BEING ISSUED — every path (first-page, the
+// stale-basis monotonic edge that builds its binding inside the transaction,
+// and cursor continuations) must bind previewDiff, and any other operation is
+// a recorded 400 validation_failed that mints nothing. The command gate in
+// validatePreviewDiffCommand rejects foreign operations upfront; this
+// assertion is the defense-in-depth backstop that closes the former
+// stale-basis residual gap (ADR-0054) structurally.
 func (s *Service) previewIssueHandler(application domain.Application, cmd PreviewDiffCommand, diffCmd DiffCommand, operation, resourceID string, binding receipts.Binding, captured *previewIssuance) idempotency.TxHandler {
 	return func(handlerCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
 		if binding.Operation == "" {
@@ -1196,6 +1209,11 @@ func (s *Service) previewIssueHandler(application domain.Application, cmd Previe
 			}
 			captured.diff = diff
 			binding = receiptBindingFromDiff(diff, operation, cmd.DesiredPayloadHash, namespaceRevisions)
+		}
+		// Pin 2 choke point: the operation being issued must be previewDiff
+		// on every path — never a copy or exact-replace operation.
+		if binding.Operation != receipts.OperationPreviewDiff {
+			return recordedFailureOutcome(400, "validation_failed", resourceID), nil
 		}
 		// (1) R-A revalidation: every bound revision is re-read through this
 		// write transaction's fresh snapshot. A write that committed between
@@ -1288,10 +1306,11 @@ func recordedCursorFailure(err error, resourceID string) (idempotency.Outcome, b
 // failures (which return directly rather than recording a wrong outcome).
 //
 // operation is the command's normalized receipt-binding operation (m5): the
-// current-state binding is built with the SAME operation the issuance bound,
-// so a copy-preview continuation checks the applyPreviousCopy binding instead
-// of always mismatching against a hardcoded previewDiff binding (which would
-// 409 every P4-006 copy-preview continuation).
+// current-state binding is built with the SAME operation the issuance bound.
+// After the P4-006 pin 2 guard (ADR-0055) this flow only ever issues
+// previewDiff receipts, so operation is previewDiff on every reachable path;
+// the parameterization keeps the check honest for any future flow that
+// continues a session under a different bound operation.
 func (s *Service) checkReviewReceiptForCursor(ctx context.Context, cmd PreviewDiffCommand, operation string, snapshot previewSnapshot, resourceID string) (outcome idempotency.Outcome, ok bool, err error) {
 	binding := receiptBindingFromDiff(snapshot.diff, operation, cmd.DesiredPayloadHash, snapshot.namespaceRevisions)
 	record, err := s.receipts.Check(ctx, cmd.ReceiptToken, validationFromBinding(binding))
@@ -1339,6 +1358,16 @@ type PreviewReviewCommand struct {
 	// ReceiptToken is the REQUIRED X-I18N-Receipt capability of the review
 	// session.
 	ReceiptToken string
+	// Operation is the receipt-bound operation this route family expects
+	// (P4-006 coordinator pin 4, recorded in ADR-0055): the read-only Check
+	// binding is built with THIS operation, so a copy-review continuation
+	// binds applyPreviousCopy instead of always mismatching against a
+	// hardcoded previewDiff binding. Empty defaults to
+	// receipts.OperationPreviewDiff — the diffs:preview review route family
+	// — so existing callers are unchanged and route-family isolation stays
+	// fail-closed (a receipt bound to a different operation fails the check
+	// 409 receipt_stale on either family).
+	Operation string
 }
 
 // PreviewValuePage is one receipt-bound value-details page (R-F): the page
@@ -1438,7 +1467,16 @@ func (s *Service) previewReviewSnapshot(ctx context.Context, actor Actor, cmd Pr
 	// 15-minute window (expired → 409 receipt_expired) and every bound field
 	// (mismatch → 409 receipt_stale). Paginating within the receipt's bound
 	// snapshot is exactly this: the fresh state must equal the bound state.
-	binding := receiptBindingFromDiff(snapshot.diff, receipts.OperationPreviewDiff, "", snapshot.namespaceRevisions)
+	// P4-006 coordinator pin 4 (recorded in ADR-0055): the Check binding
+	// carries the route family's expected operation (cmd.Operation,
+	// defaulting to previewDiff) instead of a hardcoded previewDiff, so
+	// copy-review continuations bind applyPreviousCopy and route-family
+	// isolation stays fail-closed in both directions.
+	operation := cmd.Operation
+	if operation == "" {
+		operation = receipts.OperationPreviewDiff
+	}
+	binding := receiptBindingFromDiff(snapshot.diff, operation, "", snapshot.namespaceRevisions)
 	record, err := s.receipts.Check(ctx, cmd.ReceiptToken, validationFromBinding(binding))
 	if err != nil {
 		var receiptErr *receipts.Error

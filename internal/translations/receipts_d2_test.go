@@ -278,17 +278,20 @@ func TestPreviewReviewCursorReceiptBinding(t *testing.T) {
 	}
 }
 
-// TestPreviewDiffCopyPreviewCursorContinuation proves the m5
-// operation-parameterized cursor-continuation receipt check on both
-// backends after the P4-004 fix round ruling F-2(c) guard: PreviewDiff no
-// longer mints copy-operation receipts on first-page issuance, so the
-// copy-review receipt is constructed the way P4-006 will — issued directly
-// through the receipts service from the PlanPreviousCopy artifact's binding
-// (which enforces the DFF-003 immediate-predecessor rule in-snapshot) —
-// and the continuation presents it under its own operation. With the former
-// hardcoded previewDiff binding this always failed 409 receipt_stale on the
-// operation mismatch.
-func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
+// TestPreviewDiffCopyOperationContinuationRejected proves the P4-006
+// coordinator pin 2 guard on the continuation path, on both backends: the
+// P4-004 fix round F-2(c) guard keyed on first-page (cursor-absent) requests
+// only, so a cursor continuation carrying the copy operation could still
+// reach the issuance handler. Pin 2 keys the guard on the OPERATION BEING
+// ISSUED on every path: a continuation carrying applyPreviousCopy is rejected
+// at the command gate with the registered 400 validation_failed and writes
+// ZERO receipt rows — copy-review continuations run on the dedicated
+// copy-preview route family (P4-006), which issues exclusively through
+// PlanPreviousCopy. The copy-review receipt is constructed the way the
+// copy-preview flow issues it — directly through the receipts service from
+// the PlanPreviousCopy artifact's binding — so the rejection is proven
+// against a REAL, valid copy receipt, not a synthetic token.
+func TestPreviewDiffCopyOperationContinuationRejected(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {
 			handle := openTestDB(t, backend)
@@ -297,10 +300,18 @@ func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
 			application, _, actor := fixture.setup(t)
 			seedReceiptDiff(t, fixture, application.ID)
 
-			// Issue the copy-review receipt the way P4-006 will: from the
-			// PlanPreviousCopy artifact's binding (DFF-003 enforced
-			// in-snapshot), directly through the receipts service — never
-			// through PreviewDiff first-page issuance (ruling F-2(c)).
+			countReceiptRows := func() int {
+				var n int
+				if err := handle.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&n); err != nil {
+					t.Fatalf("count receipt rows: %v", err)
+				}
+				return n
+			}
+
+			// Issue the copy-review receipt the way the P4-006 copy-preview
+			// flow issues it: from the PlanPreviousCopy artifact's binding
+			// (DFF-003 enforced in-snapshot), directly through the receipts
+			// service.
 			plan, err := fixture.service.PlanPreviousCopy(bg, actor, CopyPlanCommand{
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
@@ -354,11 +365,11 @@ func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
 				t.Fatalf("encodeDiffCursor: %v", err)
 			}
 
-			// The cursor continuation presents the copy-preview receipt:
-			// the receipt check runs against the applyPreviousCopy binding
-			// (m5), so the continuation succeeds and re-issues under the
-			// same operation.
-			cont, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+			before := countReceiptRows()
+			// Pin 2: the continuation carrying the copy operation is
+			// rejected at the command gate — cursor presence no longer
+			// opens the gate — and mints nothing.
+			_, err = fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
@@ -370,20 +381,147 @@ func TestPreviewDiffCopyPreviewCursorContinuation(t *testing.T) {
 				Cursor:                cursor,
 				ReceiptToken:          issued.Token,
 			})
+			requireServiceError(t, err, 400, "validation_failed")
+			if after := countReceiptRows(); after != before {
+				t.Fatalf("receipt rows = %d after the rejected continuation, want %d (zero rows written)", after, before)
+			}
+
+			// Pin 2 stale-basis path: the former residual hole was the
+			// stale-basis route (PreviewDiff → previewStaleBasisHandler →
+			// previewIssueHandler → IssueTx) minting an operation-bound
+			// receipt without the first-page check. A stale declared basis
+			// plus the copy operation is rejected at the same command gate
+			// before any path selection, and mints nothing.
+			_, err = fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+				ApplicationSlug:               application.Slug,
+				SourceEnvironmentSlug:         "dev",
+				TargetEnvironmentSlug:         "prod",
+				Operation:                     receipts.OperationApplyPreviousCopy,
+				IdempotencyKey:                nextPreviewKey(t, fixture),
+				ExpectedTargetContentRevision: "999999",
+				Cursor:                        cursor,
+				ReceiptToken:                  issued.Token,
+			})
+			requireServiceError(t, err, 400, "validation_failed")
+			if after := countReceiptRows(); after != before {
+				t.Fatalf("receipt rows = %d after the rejected stale-basis continuation, want %d (zero rows written)", after, before)
+			}
+
+			// Positive control: a plain diff-review continuation (operation
+			// previewDiff) still works on the same cursor shape — the guard
+			// is operation-specific, not cursor-specific.
+			diffReceipt, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
+				Limit:                 1,
+				LimitSet:              true,
+				LimitRaw:              "1",
+			})
 			if err != nil {
-				t.Fatalf("PreviewDiff(continuation): %v", err)
+				t.Fatalf("PreviewDiff(first page): %v", err)
+			}
+			cont, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
+				Limit:                 1,
+				LimitSet:              true,
+				LimitRaw:              "1",
+				Cursor:                diffReceipt.NextCursor,
+				ReceiptToken:          diffReceipt.Receipt.Token,
+			})
+			if err != nil {
+				t.Fatalf("PreviewDiff(diff-review continuation): %v", err)
 			}
 			if cont.Status != 200 {
-				t.Fatalf("continuation status = %d code %q, want 200 (summary %s)", cont.Status, cont.Code, cont.Summary)
+				t.Fatalf("diff-review continuation status = %d code %q, want 200", cont.Status, cont.Code)
 			}
-			if cont.Receipt.Record.Binding.Operation != receipts.OperationApplyPreviousCopy {
+			if cont.Receipt.Record.Binding.Operation != receipts.OperationPreviewDiff {
 				t.Errorf("continued receipt binding operation = %q, want %q",
-					cont.Receipt.Record.Binding.Operation, receipts.OperationApplyPreviousCopy)
+					cont.Receipt.Record.Binding.Operation, receipts.OperationPreviewDiff)
 			}
-			// The page really continued past the cursor position.
-			if len(cont.Details) != 1 || cont.Details[0] != diff.Result.Values[1] {
-				t.Errorf("continuation details = %+v, want the single detail after the cursor position %+v",
-					cont.Details, diff.Result.Values[1])
+		})
+	}
+}
+
+// TestPreviewIssueHandlerChokePointRejectsForeignOperation proves the pin 2
+// defense-in-depth backstop directly, on both backends: previewIssueHandler
+// is the single IssueTx choke point of the PreviewDiff flow, and it re-asserts
+// the guard on the OPERATION BEING ISSUED — a handler handed a foreign
+// (copy-operation) binding records a 400 validation_failed outcome and mints
+// NOTHING, even when called directly with an otherwise valid binding. This is
+// the test with teeth for the stale-basis residual gap (ADR-0054): the former
+// hole reached IssueTx through exactly this handler with a binding built
+// in-transaction.
+func TestPreviewIssueHandlerChokePointRejectsForeignOperation(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newReceiptsTestFixture(t, handle)
+			bg := context.Background()
+			application, _, actor := fixture.setup(t)
+			seedReceiptDiff(t, fixture, application.ID)
+
+			plan, err := fixture.service.PlanPreviousCopy(bg, actor, CopyPlanCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+			})
+			if err != nil {
+				t.Fatalf("PlanPreviousCopy: %v", err)
+			}
+			foreignBinding := plan.ReceiptBinding()
+			if foreignBinding.Operation != receipts.OperationApplyPreviousCopy {
+				t.Fatalf("binding operation = %q, want %q", foreignBinding.Operation, receipts.OperationApplyPreviousCopy)
+			}
+
+			countReceiptRows := func() int {
+				var n int
+				if err := handle.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&n); err != nil {
+					t.Fatalf("count receipt rows: %v", err)
+				}
+				return n
+			}
+			before := countReceiptRows()
+
+			// Drive the choke point directly inside a real transaction with
+			// the foreign binding — the exact call the former stale-basis
+			// hole made.
+			handler := fixture.service.previewIssueHandler(application, PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+			}, DiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+			}, receipts.OperationApplyPreviousCopy, previewResourceID(PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+			}), foreignBinding, &previewIssuance{})
+			tx, err := handle.DB.BeginTx(bg, nil)
+			if err != nil {
+				t.Fatalf("begin tx: %v", err)
+			}
+			outcome, err := handler(bg, tx)
+			if err != nil {
+				t.Fatalf("handler error: %v", err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatalf("rollback: %v", err)
+			}
+			if outcome.Status != 400 {
+				t.Fatalf("outcome status = %d, want 400 (summary %s)", outcome.Status, outcome.Summary)
+			}
+			if outcome.Failure == nil || outcome.Failure.Code != "validation_failed" {
+				t.Fatalf("outcome failure = %+v, want code validation_failed", outcome.Failure)
+			}
+			if after := countReceiptRows(); after != before {
+				t.Fatalf("receipt rows = %d after the choke-point rejection, want %d (zero rows written)", after, before)
 			}
 		})
 	}

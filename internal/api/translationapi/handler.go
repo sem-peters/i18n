@@ -278,6 +278,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+translations.RouteDiffPreviewValues, h.handlePreviewDiffValues)
 	mux.HandleFunc("GET "+translations.RouteDiffPreviewKeys, h.handlePreviewDiffKeys)
 	mux.HandleFunc("GET "+translations.RouteDiffPreviewExport, h.handlePreviewDiffExport)
+	// P4-006: the registered copy endpoints (OpenAPI operationIds
+	// previewPreviousCopy and applyPreviousCopy) — the atomic
+	// previous-environment copy: the preview issuance (exclusively through
+	// PlanPreviousCopy, coordinator pin 1) and the one-transaction apply with
+	// in-transaction authorization revalidation (pin 5), predecessor
+	// re-resolution (pin 3), receipt consumption, staged set-based writes
+	// (DFF-006), and exactly one environment-replaced outbox event (RT-003).
+	mux.HandleFunc("POST "+translations.RouteCopyPreviousPreview, h.handleCopyPreviousPreview)
+	mux.HandleFunc("POST "+translations.RouteCopyPreviousApply, h.handleCopyPreviousApply)
 }
 
 // requestScope is the validated, resolved, and authorized target of one

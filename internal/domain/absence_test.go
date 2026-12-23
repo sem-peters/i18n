@@ -184,6 +184,16 @@ func TestNoAggregateOrchestration(t *testing.T) {
 			// their skip-check contract (caller proved scope existence on the
 			// same handle) is documented on each method.
 			"ListSnapshotKeys", "ListSnapshotValues",
+			// P4-006 (DFF-006): ApplyMirrorTx is the staged SET-BASED
+			// full-mirror write primitive of the atomic copy apply — chunked
+			// multi-row inserts/updates/deletes over the translation tables
+			// this file owns, reusing the P3-005 set-based helpers. It writes
+			// only the ONE target environment the caller names, orchestrates no
+			// aggregate (no cross-environment or cross-application cascade),
+			// and makes no authorization decision; its caller contract (the
+			// revision-row lock held and the change set computed through the
+			// same transaction) is documented on the method.
+			"ApplyMirrorTx",
 		},
 	}
 	for name, value := range map[string]any{
