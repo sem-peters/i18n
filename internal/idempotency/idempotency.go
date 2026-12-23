@@ -362,10 +362,10 @@ type Handler func(ctx context.Context) (Outcome, error)
 // never through the service's database handle — so the path cannot
 // self-deadlock on SQLite at MaxOpenConns(1) (coordinator ruling R-C,
 // recorded in ADR-0053). The transaction's isolation is per-call
-// (coordinator ruling C1b): DoTx uses the backend default (read committed on
-// PostgreSQL — every statement sees the latest committed state); flows that
-// need one pinned snapshot opt in via DoTxWithOptions with
-// DoTxOptions{Isolation: sql.LevelRepeatableRead}.
+// (ADR-0053 §Decision, C1b per-call DoTx isolation): DoTx uses the backend
+// default (read committed on PostgreSQL — every statement sees the latest
+// committed state); flows that need one pinned snapshot opt in via
+// DoTxWithOptions with DoTxOptions{Isolation: sql.LevelRepeatableRead}.
 type TxHandler func(ctx context.Context, tx *sql.Tx) (Outcome, error)
 
 // Policy is the validated retention and wait configuration.
