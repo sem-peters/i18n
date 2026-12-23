@@ -21,7 +21,10 @@ import (
 // # Receipt binding from a diff (DFF-004, DOM-011)
 //
 // A diff preview receipt binds exactly the values DFF-004 requires:
-//   - operation (diffPreview / previewCopy / previewExactReplace),
+//   - operation (EXACT binding, P4-003 ruling / ADR-0053: diffPreview for a
+//     plain diff review, or the APPLY operation the receipt authorizes —
+//     applyCopy / applyExactReplace; preview request operationIds are never
+//     bound),
 //   - source and target environments (exact-replace receipts have no
 //     source — ADR-0016),
 //   - the complete namespace/locale scope,
@@ -43,13 +46,19 @@ type PreviewDiffCommand struct {
 	ApplicationSlug       string
 	SourceEnvironmentSlug string
 	TargetEnvironmentSlug string
-	// Operation is the receipt operation identity: OperationDiffPreview for
-	// a plain diff review, or the preview operation of the flow the receipt
-	// will authorize (previewCopy, previewExactReplace).
+	// Operation is the receipt operation identity (EXACT binding, P4-003
+	// ruling / ADR-0053): OperationDiffPreview for a plain diff review, or
+	// the APPLY operation of the flow the receipt will authorize
+	// (OperationApplyCopy, OperationApplyExactReplace). A preview issuance
+	// binds the apply operation it authorizes (ADR-0016 wording); preview
+	// request operationIds are never bound and are rejected at issuance.
 	Operation string
 	// DesiredPayloadHash is the canonical desired-payload SHA-256 for
-	// exact-replace preview receipts (DFF-007); empty for copy/diff
-	// receipts, which never contain it (ADR-0016).
+	// exact-replace preview receipts (DFF-007). It is RESERVED for the
+	// P4-007 exact-replace preview flow: this source→target PreviewDiff
+	// rejects OperationApplyExactReplace, and copy/diff receipts never
+	// contain a desired-payload hash (ADR-0016), so any non-empty value
+	// here is rejected at issuance.
 	DesiredPayloadHash string
 }
 
@@ -81,19 +90,23 @@ func receiptBindingFromDiff(diff EnvironmentDiff, operation, desiredPayloadHash 
 		MissingValues:  diff.Result.MissingValues,
 	}
 	binding := receipts.Binding{
-		Operation:                  operation,
-		ApplicationSlug:            diff.Application,
-		TargetEnvironment:          diff.TargetEnvironment,
-		ScopeNamespaces:            append([]string(nil), diff.Namespaces...),
-		ScopeLocales:               append([]string(nil), diff.Locales...),
-		TargetContentRevision:      diff.TargetVector.ContentRevision,
-		NamespaceContentRevisions:  namespaceRevisions,
-		StructureRevision:          diff.TargetVector.StructureRevision,
-		DesiredPayloadHash:         desiredPayloadHash,
-		ChangeSetHash:              diff.ChangeSetHash,
-		ChangeCounts:               counts,
+		Operation:                 operation,
+		ApplicationSlug:           diff.Application,
+		TargetEnvironment:         diff.TargetEnvironment,
+		ScopeNamespaces:           append([]string(nil), diff.Namespaces...),
+		ScopeLocales:              append([]string(nil), diff.Locales...),
+		TargetContentRevision:     diff.TargetVector.ContentRevision,
+		NamespaceContentRevisions: namespaceRevisions,
+		StructureRevision:         diff.TargetVector.StructureRevision,
+		DesiredPayloadHash:        desiredPayloadHash,
+		ChangeSetHash:             diff.ChangeSetHash,
+		ChangeCounts:              counts,
 	}
-	if operation != receipts.OperationPreviewExactReplace && operation != receipts.OperationApplyExactReplace {
+	// Exact-replace receipts (bound operation applyExactReplace — the apply
+	// operation the preview authorizes, ADR-0016 wording) have NO source;
+	// copy/diff receipts bind the source environment and its content
+	// revision.
+	if operation != receipts.OperationApplyExactReplace {
 		binding.SourceEnvironment = diff.SourceEnvironment
 		binding.SourceContentRevision = diff.SourceVector.ContentRevision
 	}
@@ -124,12 +137,34 @@ func namespaceContentRevisionsOn(ctx context.Context, s *Service, tx domain.DBTX
 // DiffEnvironments: content.read at WHOLE-ENVIRONMENT scope on BOTH sides,
 // fail-closed. The receipt record commits in its own transaction after the
 // diff snapshot read commits; the raw token is returned exactly once.
+//
+// The command operation selects the receipt's EXACT bound operation (P4-003
+// ruling, ADR-0053): empty or OperationDiffPreview issues a diff-review
+// receipt; OperationApplyCopy issues a copy-preview receipt binding the
+// applyCopy operation it authorizes. OperationApplyExactReplace is rejected
+// here: a correct exact-replace preview diffs the canonical desired payload
+// against the target (no source environment), which is P4-007 scope, not
+// this source→target diff. Preview request operationIds are never bound and
+// are rejected.
 func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffCommand) (PreviewDiffResult, error) {
 	if s.receipts == nil {
 		return PreviewDiffResult{}, newError(500, CodeInternalError, fmt.Errorf("receipts service is not configured"))
 	}
-	if cmd.Operation == "" {
+	switch cmd.Operation {
+	case "":
 		cmd.Operation = receipts.OperationDiffPreview
+	case receipts.OperationDiffPreview, receipts.OperationApplyCopy:
+		// Bindable operations for this source→target diff preview.
+	case receipts.OperationApplyExactReplace:
+		return PreviewDiffResult{}, newError(400, CodeInvalidArgument, fmt.Errorf(
+			"operation %q: an exact-replace preview diffs the canonical desired payload against the target (no source environment); that flow is P4-007 scope, not this source→target diff preview",
+			cmd.Operation))
+	case receipts.OperationPreviewCopy, receipts.OperationPreviewExactReplace:
+		return PreviewDiffResult{}, newError(400, CodeInvalidArgument, fmt.Errorf(
+			"operation %q is a preview request operationId (the API-008 scope of the preview request), never a receipt binding; a preview issuance binds the apply operation it authorizes",
+			cmd.Operation))
+	default:
+		return PreviewDiffResult{}, newError(400, CodeInvalidArgument, fmt.Errorf("unknown receipt operation %q", cmd.Operation))
 	}
 	diff, err := s.DiffEnvironments(ctx, actor, DiffCommand{
 		ApplicationSlug:       cmd.ApplicationSlug,

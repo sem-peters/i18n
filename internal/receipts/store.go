@@ -117,17 +117,17 @@ func (s *Store) GetByHash(ctx context.Context, tokenHash string) (*Record, error
 // scanRecord reads one receipt_records row.
 func (s *Store) scanRecord(row *sql.Row) (*Record, error) {
 	var (
-		record           Record
-		sourceEnv        sql.NullString
-		sourceRevision   sql.NullString
-		desiredHash      sql.NullString
-		consumedAt       sql.NullString
-		scopeNamespaces  string
-		scopeLocales     string
-		nsRevisions      string
-		changeCounts     string
-		issuedAt         string
-		expiresAt        string
+		record          Record
+		sourceEnv       sql.NullString
+		sourceRevision  sql.NullString
+		desiredHash     sql.NullString
+		consumedAt      sql.NullString
+		scopeNamespaces string
+		scopeLocales    string
+		nsRevisions     string
+		changeCounts    string
+		issuedAt        string
+		expiresAt       string
 	)
 	err := row.Scan(&record.TokenHash, &record.Binding.Operation,
 		&record.Binding.ApplicationSlug, &record.Binding.TargetEnvironment,

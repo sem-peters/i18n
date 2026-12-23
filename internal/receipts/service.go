@@ -131,9 +131,11 @@ func (s *Service) IssueTx(ctx context.Context, tx *sql.Tx, binding Binding) (Iss
 // transaction"). Every field is compared against the receipt's stored
 // binding; any mismatch is a 409 receipt_stale.
 type Validation struct {
-	// Operation is the operation the caller is attempting. For an
-	// exact-replace apply this is OperationApplyExactReplace; the receipt
-	// must have been issued for the matching preview flow.
+	// Operation is the operation the caller is attempting. Binding is EXACT
+	// (P4-003 ruling, ADR-0053): it must equal the receipt's bound operation
+	// precisely — an exact-replace apply presents OperationApplyExactReplace,
+	// a copy apply OperationApplyCopy, a diff detail/export consumption
+	// OperationDiffPreview. Any cross-flow presentation is 409 receipt_stale.
 	Operation string
 	// ApplicationSlug is the current application scope.
 	ApplicationSlug string
@@ -273,22 +275,19 @@ func validateBindingMatch(bound Binding, current Validation) error {
 }
 
 // operationMatches reports whether a receipt issued for boundOperation
-// authorizes a first-time apply attempting currentOperation. A preview
-// receipt authorizes its corresponding apply operation; the apply operation
-// names are the exact OpenAPI operationIds (ADR-0010).
+// authorizes a first-time consumption attempting currentOperation.
+//
+// Operation binding is EXACT (P4-003 coordinator ruling, recorded in
+// ADR-0053): per ADR-0016 ("An exact-replace receipt binds: operation
+// `applyExactReplace`…") and DFF-004 ("Bind the receipt to operation"), a
+// receipt authorizes only the precise operation flow it was issued for. A
+// receipt issued under one flow must NEVER authorize a different flow — a
+// diff-preview receipt must not authorize a copy or exact-replace apply —
+// and such cross-flow use returns 409 receipt_stale. A preview issuance
+// binds the apply operation it authorizes (ADR-0016 wording), so the
+// comparison is exact equality with no preview→apply or cross-flow mapping.
 func operationMatches(boundOperation, currentOperation string) bool {
-	switch boundOperation {
-	case OperationPreviewExactReplace:
-		return currentOperation == OperationApplyExactReplace
-	case OperationPreviewCopy:
-		return currentOperation == OperationApplyCopy
-	case OperationDiffPreview:
-		return currentOperation == OperationDiffPreview ||
-			currentOperation == OperationApplyCopy ||
-			currentOperation == OperationApplyExactReplace
-	default:
-		return boundOperation == currentOperation
-	}
+	return boundOperation == currentOperation
 }
 
 // stringSlicesEqual reports whether two string slices are equal in order.
@@ -325,5 +324,3 @@ func (s *Service) Lookup(ctx context.Context, token string) (*Record, error) {
 	}
 	return s.store.GetByHash(ctx, HashToken(token))
 }
-
-

@@ -1780,6 +1780,99 @@
             "stream_id",
             "sequence"
           ]
+        },
+        {
+          "name": "receipt_records",
+          "columns": [
+            {
+              "name": "token_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "operation",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "application_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "target_environment",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "source_environment",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "scope_namespaces",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope_locales",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "target_content_revision",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "source_content_revision",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "namespace_content_revisions",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "structure_revision",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "desired_payload_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "change_set_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "change_counts",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "issued_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "consumed_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "token_hash"
+          ]
         }
       ]
     },
@@ -3554,6 +3647,99 @@
           "primaryKey": [
             "stream_id",
             "sequence"
+          ]
+        },
+        {
+          "name": "receipt_records",
+          "columns": [
+            {
+              "name": "token_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "operation",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "application_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "target_environment",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "source_environment",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "scope_namespaces",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope_locales",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "target_content_revision",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "source_content_revision",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "namespace_content_revisions",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "structure_revision",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "desired_payload_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "change_set_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "change_counts",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "issued_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "consumed_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "token_hash"
           ]
         }
       ]

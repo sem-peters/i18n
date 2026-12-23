@@ -76,26 +76,38 @@ var tokenPattern = regexp.MustCompile(`^r1_[A-Za-z0-9_-]{43}$`)
 // sha256HexPattern matches a "sha256:"-prefixed lowercase hex digest.
 var sha256HexPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// Operation identifiers bound into receipts (ADR-0010 grammar). The
-// exact-replace pair follows the OpenAPI skeleton operationIds; the diff
-// preview receipt binds the diff review that a later copy or exact-replace
-// apply consumes.
+// Operation identifiers (ADR-0010 grammar). Operation binding is EXACT
+// (P4-003 coordinator ruling, recorded in ADR-0053): per ADR-0016 ("An
+// exact-replace receipt binds: operation `applyExactReplace`…") and DFF-004
+// ("Bind the receipt to operation"), a receipt binds the single precise
+// operation it authorizes and NEVER authorizes a different flow. A preview
+// issuance binds the APPLY operation it authorizes (ADR-0016 wording); the
+// preview operationIds scope the preview REQUEST under API-008 and are never
+// bound into a receipt. Cross-flow consumption (for example a diff-preview
+// receipt presented to a copy or exact-replace apply) is 409 receipt_stale.
 const (
-	// OperationPreviewExactReplace issues a receipt for an exact-replace
-	// preview (DFF-007).
-	OperationPreviewExactReplace = "previewExactReplace"
 	// OperationApplyExactReplace is the operation an exact-replace receipt
-	// authorizes (DFF-007). The receipt's bound operation is
-	// OperationPreviewExactReplace; apply validates the receipt was issued
-	// for the applyExactReplace flow.
+	// binds and authorizes (DFF-007, ADR-0016). Exact-replace receipts have
+	// no source environment or source content revision and bind the canonical
+	// desired-payload SHA-256.
 	OperationApplyExactReplace = "applyExactReplace"
-	// OperationPreviewCopy issues a receipt for a copy preview (DFF-003).
-	OperationPreviewCopy = "previewCopy"
-	// OperationApplyCopy is the operation a copy receipt authorizes.
+	// OperationApplyCopy is the operation a copy receipt binds and
+	// authorizes (DFF-003). Copy receipts bind the immediate-predecessor
+	// source/target revisions and never contain a desired-payload hash.
 	OperationApplyCopy = "applyCopy"
-	// OperationDiffPreview issues a receipt binding a directional diff
-	// review (DFF-004).
+	// OperationDiffPreview is the operation a directional diff-review
+	// receipt binds and authorizes (DFF-004): diff detail/export
+	// consumption. It never authorizes a copy or exact-replace apply.
 	OperationDiffPreview = "diffPreview"
+	// OperationPreviewExactReplace is the exact-replace PREVIEW request
+	// operationId — the API-008 uniqueness scope of the preview request
+	// itself. It is never bound into a receipt: the preview issuance binds
+	// OperationApplyExactReplace, the apply operation it authorizes.
+	OperationPreviewExactReplace = "previewExactReplace"
+	// OperationPreviewCopy is the copy PREVIEW request operationId — the
+	// API-008 uniqueness scope of the preview request itself. It is never
+	// bound into a receipt: the preview issuance binds OperationApplyCopy.
+	OperationPreviewCopy = "previewCopy"
 )
 
 // Sentinel errors. Callers classify them with errors.Is; the HTTP layer maps
@@ -163,22 +175,24 @@ type DB interface {
 // (ADR-0016 "bounded change counts"). It uses the closed common-v1
 // changeCounts vocabulary.
 type ChangeCounts struct {
-	CreatedKeys   int `json:"createdKeys"`
-	ModifiedKeys  int `json:"modifiedKeys"`
-	DeletedKeys   int `json:"deletedKeys"`
-	CreatedValues int `json:"createdValues"`
+	CreatedKeys    int `json:"createdKeys"`
+	ModifiedKeys   int `json:"modifiedKeys"`
+	DeletedKeys    int `json:"deletedKeys"`
+	CreatedValues  int `json:"createdValues"`
 	ModifiedValues int `json:"modifiedValues"`
-	DeletedValues int `json:"deletedValues"`
-	MissingValues int `json:"missingValues"`
+	DeletedValues  int `json:"deletedValues"`
+	MissingValues  int `json:"missingValues"`
 }
 
 // Binding is the complete set of values a receipt binds (DFF-004, DFF-007,
 // DOM-011). Every field is validated at issuance and revalidated at
 // first-time apply inside the apply transaction.
 type Binding struct {
-	// Operation is the receipt's operation identity. For an exact-replace
-	// receipt this is OperationPreviewExactReplace; apply revalidates that
-	// the receipt was issued for the applyExactReplace flow.
+	// Operation is the receipt's operation identity: the single precise
+	// operation the receipt authorizes (EXACT binding, P4-003 ruling /
+	// ADR-0053). A preview issuance binds the apply operation it authorizes
+	// (OperationApplyExactReplace or OperationApplyCopy); a diff review binds
+	// OperationDiffPreview. Preview request operationIds are never bound.
 	Operation string
 	// ApplicationSlug is the application the receipt scopes.
 	ApplicationSlug string
@@ -240,18 +254,23 @@ func (b Binding) Validate() error {
 	if !sha256HexPattern.MatchString(b.ChangeSetHash) {
 		return fmt.Errorf("%w: change-set hash %q", ErrInvalidBinding, b.ChangeSetHash)
 	}
-	// Exact-replace receipts bind a desired-payload hash and have NO source;
-	// copy/diff receipts bind a source and have NO desired-payload hash
-	// (ADR-0016 "Payload and receipt bindings").
-	exactReplace := b.Operation == OperationPreviewExactReplace || b.Operation == OperationApplyExactReplace
-	if exactReplace {
+	// Operation binding is EXACT (P4-003 ruling, ADR-0053): the bound
+	// operation selects the binding rules below and is the only operation the
+	// receipt ever authorizes. The bindable set is closed — preview request
+	// operationIds and unknown operations are rejected at issuance.
+	switch b.Operation {
+	case OperationApplyExactReplace:
+		// Exact-replace receipts bind a desired-payload hash and have NO
+		// source (ADR-0016 "Payload and receipt bindings").
 		if b.SourceEnvironment != "" || b.SourceContentRevision != "" {
 			return fmt.Errorf("%w: exact-replace receipts have no source environment or source content revision", ErrInvalidBinding)
 		}
 		if !sha256HexPattern.MatchString(b.DesiredPayloadHash) {
 			return fmt.Errorf("%w: exact-replace desired-payload hash %q", ErrInvalidBinding, b.DesiredPayloadHash)
 		}
-	} else {
+	case OperationApplyCopy, OperationDiffPreview:
+		// Copy/diff receipts bind a source and have NO desired-payload hash
+		// (ADR-0016 "Payload and receipt bindings").
 		if b.SourceEnvironment == "" {
 			return fmt.Errorf("%w: copy/diff receipts require a source environment", ErrInvalidBinding)
 		}
@@ -261,6 +280,10 @@ func (b Binding) Validate() error {
 		if b.DesiredPayloadHash != "" {
 			return fmt.Errorf("%w: copy/diff receipts never contain a desired-payload hash", ErrInvalidBinding)
 		}
+	case OperationPreviewExactReplace, OperationPreviewCopy:
+		return fmt.Errorf("%w: operation %q is a preview request operation (API-008 scope of the preview request), never a receipt binding; a preview issuance binds the apply operation it authorizes", ErrInvalidBinding, b.Operation)
+	default:
+		return fmt.Errorf("%w: unknown receipt operation %q", ErrInvalidBinding, b.Operation)
 	}
 	return nil
 }
@@ -268,11 +291,11 @@ func (b Binding) Validate() error {
 // Record is one durable receipt_records row. The raw token is never part of
 // a record; only its SHA-256 hash is stored.
 type Record struct {
-	TokenHash                string
-	Binding                  Binding
-	IssuedAt                 time.Time
-	ExpiresAt                time.Time
-	ConsumedAt               *time.Time
+	TokenHash  string
+	Binding    Binding
+	IssuedAt   time.Time
+	ExpiresAt  time.Time
+	ConsumedAt *time.Time
 }
 
 // Expired reports whether the receipt is past its fixed validity at now:

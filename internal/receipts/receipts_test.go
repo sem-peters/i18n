@@ -77,36 +77,39 @@ func newManualClock() *testutil.ManualClock {
 // testBinding builds a valid diff-preview binding for tests.
 func testBinding() Binding {
 	return Binding{
-		Operation:         OperationDiffPreview,
-		ApplicationSlug:   "acme",
-		TargetEnvironment: "prod",
-		SourceEnvironment: "dev",
-		ScopeNamespaces:   []string{"admin", "app"},
-		ScopeLocales:      []string{"en", "de"},
-		TargetContentRevision: "42",
-		SourceContentRevision: "7",
+		Operation:                 OperationDiffPreview,
+		ApplicationSlug:           "acme",
+		TargetEnvironment:         "prod",
+		SourceEnvironment:         "dev",
+		ScopeNamespaces:           []string{"admin", "app"},
+		ScopeLocales:              []string{"en", "de"},
+		TargetContentRevision:     "42",
+		SourceContentRevision:     "7",
 		NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
-		StructureRevision: "5",
-		ChangeSetHash:     "sha256:" + strings.Repeat("a", 64),
-		ChangeCounts:      ChangeCounts{CreatedKeys: 1, ModifiedKeys: 2, DeletedKeys: 3, CreatedValues: 4, ModifiedValues: 5, DeletedValues: 6, MissingValues: 7},
+		StructureRevision:         "5",
+		ChangeSetHash:             "sha256:" + strings.Repeat("a", 64),
+		ChangeCounts:              ChangeCounts{CreatedKeys: 1, ModifiedKeys: 2, DeletedKeys: 3, CreatedValues: 4, ModifiedValues: 5, DeletedValues: 6, MissingValues: 7},
 	}
 }
 
-// testExactReplaceBinding builds a valid exact-replace preview binding.
+// testExactReplaceBinding builds a valid exact-replace binding. Per the
+// exact operation-binding ruling (P4-003, ADR-0053), the preview issuance
+// binds the APPLY operation it authorizes (ADR-0016: "An exact-replace
+// receipt binds: operation applyExactReplace").
 func testExactReplaceBinding() Binding {
 	return Binding{
-		Operation:         OperationPreviewExactReplace,
+		Operation:         OperationApplyExactReplace,
 		ApplicationSlug:   "acme",
 		TargetEnvironment: "prod",
 		// Exact-replace receipts have NO source (ADR-0016).
-		ScopeNamespaces:   []string{"admin", "app"},
-		ScopeLocales:      []string{"en", "de"},
-		TargetContentRevision: "42",
+		ScopeNamespaces:           []string{"admin", "app"},
+		ScopeLocales:              []string{"en", "de"},
+		TargetContentRevision:     "42",
 		NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
-		StructureRevision: "5",
-		DesiredPayloadHash: "sha256:" + strings.Repeat("b", 64),
-		ChangeSetHash:     "sha256:" + strings.Repeat("c", 64),
-		ChangeCounts:      ChangeCounts{CreatedKeys: 1, ModifiedKeys: 2, DeletedKeys: 3, CreatedValues: 4, ModifiedValues: 5, DeletedValues: 6, MissingValues: 7},
+		StructureRevision:         "5",
+		DesiredPayloadHash:        "sha256:" + strings.Repeat("b", 64),
+		ChangeSetHash:             "sha256:" + strings.Repeat("c", 64),
+		ChangeCounts:              ChangeCounts{CreatedKeys: 1, ModifiedKeys: 2, DeletedKeys: 3, CreatedValues: 4, ModifiedValues: 5, DeletedValues: 6, MissingValues: 7},
 	}
 }
 
@@ -114,17 +117,17 @@ func testExactReplaceBinding() Binding {
 // testBinding.
 func testValidation() Validation {
 	return Validation{
-		Operation:         OperationDiffPreview,
-		ApplicationSlug:   "acme",
-		TargetEnvironment: "prod",
-		SourceEnvironment: "dev",
-		ScopeNamespaces:   []string{"admin", "app"},
-		ScopeLocales:      []string{"en", "de"},
-		TargetContentRevision: "42",
-		SourceContentRevision: "7",
+		Operation:                 OperationDiffPreview,
+		ApplicationSlug:           "acme",
+		TargetEnvironment:         "prod",
+		SourceEnvironment:         "dev",
+		ScopeNamespaces:           []string{"admin", "app"},
+		ScopeLocales:              []string{"en", "de"},
+		TargetContentRevision:     "42",
+		SourceContentRevision:     "7",
 		NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
-		StructureRevision: "5",
-		ChangeSetHash:     "sha256:" + strings.Repeat("a", 64),
+		StructureRevision:         "5",
+		ChangeSetHash:             "sha256:" + strings.Repeat("a", 64),
 	}
 }
 
@@ -177,7 +180,9 @@ func TestValidTokenFormat(t *testing.T) {
 		"r1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		"r1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		"r1_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
-		"r1_-___________________________",
+		// The base64url-specific alphabet characters at exactly 43 chars.
+		validTestToken("-"),
+		validTestToken("_"),
 	}
 	for _, token := range valid {
 		if !ValidTokenFormat(token) {
@@ -187,7 +192,7 @@ func TestValidTokenFormat(t *testing.T) {
 	invalid := []string{
 		"",
 		"r1_",
-		"r1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",  // 42 chars
+		"r1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",   // 42 chars
 		"r1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // 44 chars
 		"r2_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",  // wrong prefix
 		"r1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!",  // invalid char
@@ -273,6 +278,28 @@ func TestBindingValidate(t *testing.T) {
 	bad.ChangeSetHash = "not-a-hash"
 	if err := bad.Validate(); !errors.Is(err, ErrInvalidBinding) {
 		t.Errorf("bad change-set hash: error = %v, want ErrInvalidBinding", err)
+	}
+
+	// Exact operation binding (P4-003 ruling, ADR-0053): preview request
+	// operationIds are never bound into a receipt — a preview issuance binds
+	// the apply operation it authorizes.
+	bad = testExactReplaceBinding()
+	bad.Operation = OperationPreviewExactReplace
+	if err := bad.Validate(); !errors.Is(err, ErrInvalidBinding) {
+		t.Errorf("preview operation bound: error = %v, want ErrInvalidBinding", err)
+	}
+	bad = testBinding()
+	bad.Operation = OperationPreviewCopy
+	if err := bad.Validate(); !errors.Is(err, ErrInvalidBinding) {
+		t.Errorf("preview copy operation bound: error = %v, want ErrInvalidBinding", err)
+	}
+
+	// The bindable operation set is closed: unknown operations are rejected
+	// at issuance (fail-closed).
+	bad = testBinding()
+	bad.Operation = "applyExactReplce"
+	if err := bad.Validate(); !errors.Is(err, ErrInvalidBinding) {
+		t.Errorf("unknown operation: error = %v, want ErrInvalidBinding", err)
 	}
 }
 
@@ -447,7 +474,13 @@ func TestValidateStaleBindings(t *testing.T) {
 			{"scope namespaces changed", func(v *Validation) { v.ScopeNamespaces = []string{"app"} }},
 			{"scope locales changed", func(v *Validation) { v.ScopeLocales = []string{"en"} }},
 			{"namespace revisions changed", func(v *Validation) { v.NamespaceContentRevisions = map[string]string{"admin": "3", "app": "43"} }},
-			{"operation mismatch", func(v *Validation) { v.Operation = OperationApplyCopy }},
+			// Exact operation binding (P4-003 ruling, ADR-0053): a
+			// diff-preview receipt must NEVER authorize a copy or
+			// exact-replace apply — cross-flow consumption is 409
+			// receipt_stale.
+			{"operation mismatch: diff preview must not authorize copy apply", func(v *Validation) { v.Operation = OperationApplyCopy }},
+			{"operation mismatch: diff preview must not authorize exact-replace apply", func(v *Validation) { v.Operation = OperationApplyExactReplace }},
+			{"operation mismatch: diff preview must not authorize preview request operation", func(v *Validation) { v.Operation = OperationPreviewCopy }},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -484,22 +517,41 @@ func TestValidateExactReplaceReceipt(t *testing.T) {
 			t.Fatalf("Issue: %v", err)
 		}
 
-		// Matching apply validation succeeds (preview → apply operation).
+		// Matching apply validation succeeds: the receipt binds
+		// OperationApplyExactReplace (the apply operation the preview
+		// issuance authorizes, ADR-0016 wording) and the apply presents
+		// exactly that operation — exact equality, no preview→apply mapping.
 		current := Validation{
 			Operation:         OperationApplyExactReplace,
 			ApplicationSlug:   "acme",
 			TargetEnvironment: "prod",
 			// No source for exact-replace.
-			ScopeNamespaces:   []string{"admin", "app"},
-			ScopeLocales:      []string{"en", "de"},
-			TargetContentRevision: "42",
+			ScopeNamespaces:           []string{"admin", "app"},
+			ScopeLocales:              []string{"en", "de"},
+			TargetContentRevision:     "42",
 			NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
-			StructureRevision: "5",
-			DesiredPayloadHash: "sha256:" + strings.Repeat("b", 64),
-			ChangeSetHash:     "sha256:" + strings.Repeat("c", 64),
+			StructureRevision:         "5",
+			DesiredPayloadHash:        "sha256:" + strings.Repeat("b", 64),
+			ChangeSetHash:             "sha256:" + strings.Repeat("c", 64),
 		}
 		if _, err := service.Validate(ctx, nil, token, current); err != nil {
 			t.Fatalf("Validate exact-replace apply: %v", err)
+		}
+
+		// Cross-flow consumption is forbidden (P4-003 ruling, ADR-0053): the
+		// exact-replace receipt must never authorize a copy apply or a diff
+		// review — each is 409 receipt_stale.
+		for _, crossOperation := range []string{OperationApplyCopy, OperationDiffPreview, OperationPreviewExactReplace} {
+			cross := current
+			cross.Operation = crossOperation
+			_, err := service.Validate(ctx, nil, token, cross)
+			var contractErr *Error
+			if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_stale" {
+				t.Errorf("cross-flow operation %q: error = %v, want 409 receipt_stale", crossOperation, err)
+			}
+			if !errors.Is(err, ErrStale) {
+				t.Errorf("cross-flow operation %q: error = %v, want ErrStale", crossOperation, err)
+			}
 		}
 	})
 }
@@ -523,16 +575,16 @@ func TestValidateExactReplaceDesiredPayloadHashMismatch(t *testing.T) {
 		}
 
 		current := Validation{
-			Operation:         OperationApplyExactReplace,
-			ApplicationSlug:   "acme",
-			TargetEnvironment: "prod",
-			ScopeNamespaces:   []string{"admin", "app"},
-			ScopeLocales:      []string{"en", "de"},
-			TargetContentRevision: "42",
+			Operation:                 OperationApplyExactReplace,
+			ApplicationSlug:           "acme",
+			TargetEnvironment:         "prod",
+			ScopeNamespaces:           []string{"admin", "app"},
+			ScopeLocales:              []string{"en", "de"},
+			TargetContentRevision:     "42",
 			NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
-			StructureRevision: "5",
-			DesiredPayloadHash: "sha256:" + strings.Repeat("f", 64), // different!
-			ChangeSetHash:     "sha256:" + strings.Repeat("c", 64),
+			StructureRevision:         "5",
+			DesiredPayloadHash:        "sha256:" + strings.Repeat("f", 64), // different!
+			ChangeSetHash:             "sha256:" + strings.Repeat("c", 64),
 		}
 		_, err = service.Validate(ctx, nil, token, current)
 		var contractErr *Error
