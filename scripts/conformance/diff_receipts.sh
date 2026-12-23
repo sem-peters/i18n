@@ -19,12 +19,13 @@ set -euo pipefail
 # single-flighting, controllable-clock retention/expiry (fixed 900-second
 # validity vs 400-day record retention, 410 without re-execution), and the
 # fail-closed authorization boundary of preview issuance — under every
-# selected backend leg and writes the common verification envelope. Five
+# selected backend leg and writes the common verification envelope. Eight
 # registered preview_http_* cases additionally drive the full authenticated
 # HTTP stack (wire-hash reproduction, strict-decode rejections, error
-# mappings, replay envelopes, cursor route-family binding, and the R-O
-# admission controls). The suite claims no copy/exact-replace apply execution
-# (P4-006/P4-007 own those).
+# mappings, replay envelopes, review-session receipt enforcement, namespace
+# filtering and order=desc, cursor route-family binding, exact-string limit
+# spelling, and the R-O admission controls). The suite claims no
+# copy/exact-replace apply execution (P4-006/P4-007 own those).
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root_dir"

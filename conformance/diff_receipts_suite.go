@@ -120,12 +120,14 @@ import (
 //     fires) and by driver-level statement counting on the SQLite leg (zero
 //     translation_keys/translation_values statements).
 //
-// Five registered preview_http_* cases drive the full authenticated HTTP
+// Eight registered preview_http_* cases drive the full authenticated HTTP
 // stack — the reqscope Authenticator, the Enforcer gates, and the mounted
 // translationapi handler with the R-O admission controls wired exactly as the
 // production composition root wires them (cmd/server/api.go) — so wire-hash
 // reproduction, strict-decode rejections, error mappings, replay envelopes,
-// cursor family binding, and the admission controls are proven at route level.
+// review-session receipt enforcement, namespace filtering and order=desc,
+// cursor route-family binding, exact-string limit spelling, and the admission
+// controls are proven at route level.
 // The suite still claims no copy/exact-replace apply execution (P4-006/P4-007
 // own those) and no permission revalidation inside an apply transaction beyond
 // the receipt binding checks (the apply flows own those).
