@@ -4,7 +4,7 @@
 **Result:** **PASS for static plan/addendum graph, catalog, manifest, and semantic-rejection checks only.**  
 **Evidence limit:** No implementation, production codec/read-view, real SQLite/PostgreSQL backend, security, performance, or phase-gate acceptance was executed. No task or requirement is marked complete and no checkbox was changed.
 
-> **Current status (2026-12-23, round 2):** the PASS above is the historical 2026-12-22 report result, not the current repository state. Round 1 (commit `3be3704`) repaired the 23 ADR `Requirements` lines. Round 2 applied the coordinator ruling of 2026-12-23: the P1-002 and addendum P2-007 wording repairs (§9.4 items 1–2, now resolved and verified) and regeneration of the negative-evidence fixture (harness exit 0, status PASS, 98/98 cases). `make traceability-check` still fails on one remaining evidence-chain blocker: the harness records the 16 semantic rejection cases with the generic `semantic-rejection` code in `matchingErrorCodes`, which `checkVerificationEvidence` rejects (16 `invalid-negative-evidence` when the chain is evaluated) — root cause, evidence, and the recommended one-line fix are in §9.7. No `plan-traceability-evidence` PASS block was added because the chain does not currently validate; adding one would be a false attestation. Neither round marked any task or requirement complete or changed any checkbox.
+> **Current status (2026-12-23, round 3): `make traceability-check` PASSES.** The PASS in the header above remains the historical 2026-12-22 report result; the current pass is recorded in §9.8. Round 1 (commit `3be3704`) repaired the 23 ADR `Requirements` lines; round 2 (commit `a589c33`) applied the coordinator ruling's P1-002 and addendum P2-007 wording repairs and regenerated the negative-evidence fixture; round 3 applied the coordinator-approved one-line harness `matchingCodes` recording fix, regenerated the fixture, and added the `plan-traceability-evidence` PASS block in §9.8 below, whose hashes pin the then-current files. No round marked any task or requirement complete or changed any checkbox; `checkedTaskIds` remains `[]`.
 
 ## 1. Actual inputs and outputs
 
@@ -369,6 +369,8 @@ the final blocker inventory is:
 
 ### 9.7 Round 2 (2026-12-23, coordinator ruling) — wording alignment, fixture regeneration, and the remaining evidence-chain blocker
 
+> Round-2 record. Its remaining blocker (the `matchingErrorCodes` recording mismatch) was resolved in round 3 per the coordinator ruling — see §9.8; `make traceability-check` now passes.
+
 **Coordinator ruling (2026-12-23).** The coordinator authorized editing `docs/implementation-plan.md`
 and `docs/implementation-plan-addendum.md` for exactly two wording repairs (below), then finishing
 the evidence chain: regenerate the negative-evidence fixture with the documented command, add the
@@ -470,3 +472,79 @@ drift blockers (§9.4 items 1–2) are gone. If the recommended harness fix land
 regenerated, adding the PASS block should clear the entire remaining list; that final step was not
 performed here because the chain does not currently validate (see above). Verbatim output is
 retained in the repair session record (`.tmp/r2-final-traceability-output.txt`, gitignored).
+
+### 9.8 Round 3 (2026-12-23, coordinator ruling) — harness recording fix, fixture regeneration, PASS evidence block, and final PASS
+
+**Coordinator ruling (2026-12-23, round 3).** The coordinator approved the one-line harness
+recording fix recommended in §9.7 (tooling bug fix, minimal blast radius; validator and verifier
+untouched), then instructed: regenerate the fixture (mandatory — it pins `testHarnessSha256`),
+add the `plan-traceability-evidence` JSON block with status PASS and all fields
+`checkVerificationEvidence` requires, run `make traceability-check`, log the ruling here, and
+commit. This section is that record.
+
+**Harness fix (the only tooling change).** In `scripts/phase-gate/tests/traceability-validation-test.cjs`,
+`matchingCodes` (line 35) changed from `.map((error) => error.code || error.value)` to
+`.map((error) => (error.code === expected ? error.code : error.value))` — recording the identity the
+filter actually matched. `errorCodes` (line 34) is untouched, as instructed. Effect: the 16 semantic
+rejection records now carry their specific expected code (e.g. `incumbent-adr-0017-approval`)
+instead of the generic `semantic-rejection`; the verifier still requires exitCode 1, status FAIL,
+`passed: true`, and the expected identity present — the evidence is more precise, not weaker.
+`node --check` passes; the diff is exactly one line.
+
+**Fixture regeneration (mandatory).** Command:
+`TRACEABILITY_EVIDENCE_OUTPUT=scripts/phase-gate/tests/fixtures/plan-traceability-negative-evidence.json node scripts/phase-gate/tests/traceability-validation-test.cjs`
+→ **exit 0**, `status: PASS`, rejection 55/55, acceptance 6/6, supplemental 37/37 (98/98). All 55
+rejection records now satisfy the verifier identity check (0 failures, previously 16). New fixture
+SHA-256 `4d3d6c6fddc6952c3d110b51b18b28d63cf2a723a955c3abbe20496519e46fb1`; it pins the new
+`testHarnessSha256` `ff8aec5eb0e17befe4fc986697c9f1b678842018de7f6875bd3bf98569cc684e`.
+
+**Evidence block.** Pre-verified by calling `checkVerificationEvidence` directly against the
+regenerated fixture with this exact block: status PASS, 0 errors. The block below is the only
+`plan-traceability-evidence` HTML comment in this report; its hashes pin the then-current files
+(listed in the table beneath it). The report's own hash is deliberately not embedded (it is not a
+checked field and would be self-referential).
+
+<!-- plan-traceability-evidence
+{
+  "schemaVersion": "i18n.plan-traceability-verification.v1",
+  "status": "PASS",
+  "planSha256": "c527c2ce747169bfd76b2bfe7b72e7c575856fa53b180b47a419ef36baf6a5e0",
+  "specificationSha256": "22b5314e9fcb2492fbd4c6e5de5d3fda9192f7e421a62d10a77d03fb6a85db6d",
+  "addendumSha256": "cf478ff92a65a5a6fea42685d7be1e31b40d6def261c56c0131e76b4d8d644bf",
+  "validatorSha256": "5ba76f2e995c0d2d04af9dceaa7af8202dfe99ea44e164f2b967696e2c2b9ecd",
+  "verificationLibrarySha256": "1faedecc73fc7597e0cb68f189fd625ad6cd618a09fe4c319254164c7ff08f40",
+  "wrapperSha256": "fe46d756bb0cdf0e0891c3f3258a24d99774c0c26702e903cfa92c3e4addb92e",
+  "testHarnessSha256": "ff8aec5eb0e17befe4fc986697c9f1b678842018de7f6875bd3bf98569cc684e",
+  "negativeEvidenceSha256": "4d3d6c6fddc6952c3d110b51b18b28d63cf2a723a955c3abbe20496519e46fb1",
+  "negativeEvidencePath": "scripts/phase-gate/tests/fixtures/plan-traceability-negative-evidence.json"
+}
+-->
+
+**Pinned-file identities at attestation time (round 3).**
+
+| File | SHA-256 |
+|---|---|
+| `docs/implementation-plan.md` | `c527c2ce747169bfd76b2bfe7b72e7c575856fa53b180b47a419ef36baf6a5e0` |
+| `docs/specification.md` | `22b5314e9fcb2492fbd4c6e5de5d3fda9192f7e421a62d10a77d03fb6a85db6d` |
+| `docs/implementation-plan-addendum.md` | `cf478ff92a65a5a6fea42685d7be1e31b40d6def261c56c0131e76b4d8d644bf` |
+| `docs/validate-plan-traceability.js` | `5ba76f2e995c0d2d04af9dceaa7af8202dfe99ea44e164f2b967696e2c2b9ecd` |
+| `scripts/phase-gate/verification-lib.cjs` | `1faedecc73fc7597e0cb68f189fd625ad6cd618a09fe4c319254164c7ff08f40` |
+| `scripts/traceability-check.sh` | `fe46d756bb0cdf0e0891c3f3258a24d99774c0c26702e903cfa92c3e4addb92e` |
+| `scripts/phase-gate/tests/traceability-validation-test.cjs` | `ff8aec5eb0e17befe4fc986697c9f1b678842018de7f6875bd3bf98569cc684e` |
+| `scripts/phase-gate/tests/fixtures/plan-traceability-negative-evidence.json` | `4d3d6c6fddc6952c3d110b51b18b28d63cf2a723a955c3abbe20496519e46fb1` |
+
+**Scope notes.** The attestation covers static plan/addendum graph, catalog, manifest,
+semantic-rejection, ADR-catalog, and verification-evidence checks only — exactly the evidence limit
+stated in the header. No implementation, backend, security, performance, or phase-gate acceptance is
+claimed; no task or requirement is marked complete (`checkedTaskIds` is `[]`); no checkbox was
+changed in any round. Any future edit to a pinned file invalidates this block and the fixture and
+requires regenerating both (fixture first, then this block) before the check can pass again.
+
+**Final result (round 3).** `make traceability-check` exits **0** with `"status":"passed"`,
+`"blockers":[]`, `validatorExitCode: 0`, `analysisExitCode: 0`,
+`"acceptance_status":"passed"`, `"acceptance_eligible":true`, `requirementCount: 78`,
+`taskCount: 102`, `dependencyEdgeCount: 244`, `checkedTaskIds: []`, and
+`negativeEvidenceSha256` matching the regenerated fixture (`4d3d6c6f…19e46fb1`). Across the three
+rounds the blocker count went 36 (base) → 7 (round 1) → 7 (round 2, all verification-chain) → 0
+(round 3). Verbatim output is retained in the repair session record
+(`.tmp/r3-final-traceability-output.txt`, gitignored).

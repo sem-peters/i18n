@@ -32,7 +32,7 @@ const write = (file, text) => {
 const writeJSON = (file, value) => write(file, `${JSON.stringify(value, null, 2)}\n`);
 const unique = (values) => [...new Set(values)];
 const errorCodes = (errors) => unique((errors || []).map((error) => error.code || error.value).filter(Boolean));
-const matchingCodes = (errors, expected) => unique((errors || []).filter((error) => error.code === expected || error.value === expected).map((error) => error.code || error.value));
+const matchingCodes = (errors, expected) => unique((errors || []).filter((error) => error.code === expected || error.value === expected).map((error) => (error.code === expected ? error.code : error.value)));
 
 function replaceOnce(text, before, after) {
   assert(text.includes(before), `fixture source not found: ${before}`);

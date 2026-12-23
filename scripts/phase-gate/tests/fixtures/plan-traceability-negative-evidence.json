@@ -7,7 +7,7 @@
   "validatorSha256": "5ba76f2e995c0d2d04af9dceaa7af8202dfe99ea44e164f2b967696e2c2b9ecd",
   "verificationLibrarySha256": "1faedecc73fc7597e0cb68f189fd625ad6cd618a09fe4c319254164c7ff08f40",
   "wrapperSha256": "fe46d756bb0cdf0e0891c3f3258a24d99774c0c26702e903cfa92c3e4addb92e",
-  "testHarnessSha256": "15cde07dc82bb34d6b47b6b73445ba5d0360596f6d5d43b47a2e6f9d9c25df01",
+  "testHarnessSha256": "ff8aec5eb0e17befe4fc986697c9f1b678842018de7f6875bd3bf98569cc684e",
   "rejectionCaseCount": 55,
   "rejectionCasesPassed": 55,
   "rejectionResults": [
@@ -22,7 +22,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "incumbent-adr-0017-approval"
       ],
       "checkedTaskIds": []
     },
@@ -37,7 +37,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "etag-v2-approval"
       ],
       "checkedTaskIds": []
     },
@@ -52,7 +52,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "etag-v2-approval"
       ],
       "checkedTaskIds": []
     },
@@ -67,7 +67,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "forbidden-task-reference"
       ],
       "checkedTaskIds": []
     },
@@ -82,7 +82,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "forbidden-task-reference"
       ],
       "checkedTaskIds": []
     },
@@ -97,7 +97,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "fixture-only-completion"
       ],
       "checkedTaskIds": []
     },
@@ -112,7 +112,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "result-expired-machine-spelling"
       ],
       "checkedTaskIds": []
     },
@@ -127,7 +127,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "retention-maximum"
       ],
       "checkedTaskIds": []
     },
@@ -142,7 +142,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "retention-maximum"
       ],
       "checkedTaskIds": []
     },
@@ -157,7 +157,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "generic-deletion-approval"
       ],
       "checkedTaskIds": []
     },
@@ -172,7 +172,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "generic-deletion-approval"
       ],
       "checkedTaskIds": []
     },
@@ -187,7 +187,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "p1-002-appender-ownership"
       ],
       "checkedTaskIds": []
     },
@@ -202,7 +202,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "p1-002-appender-ownership"
       ],
       "checkedTaskIds": []
     },
@@ -217,7 +217,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "configurable-presence"
       ],
       "checkedTaskIds": []
     },
@@ -232,7 +232,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "fixture-provenance"
       ],
       "checkedTaskIds": []
     },
@@ -247,7 +247,7 @@
         "semantic-rejection"
       ],
       "matchingErrorCodes": [
-        "semantic-rejection"
+        "resolved-logout-blocker"
       ],
       "checkedTaskIds": []
     },
