@@ -161,3 +161,11 @@ entry (the `bulk_workflows` entry already existed), declaring backends
   append broke ETag verification). CLI `export` validates `--format` before
   `buildClient` on every branch (round-1 coherence: the previous ordering
   masked invalid formats behind profile resolution failures).
+
+## Coordinator decision: accepted follow-ups (R3 review)
+
+The following residual test-coverage gaps were reviewed and accepted as documented follow-ups rather than blocking issues:
+
+1. **M9 — over-256MiB response enforcement not behaviorally tested.** The 256 MiB export bound is pinned by a unit test on the constant (`TestMaxExportResponseBytesAlignsWithSnapshotLimit`). A behavioral test would require a mock server streaming >256 MiB, which is slow and complex. Risk accepted: the server itself bounds exports at 256 MiB (`snapshotTemporaryPerExport` in defaults-v1.json), so a compliant server never exceeds the client bound. The residual risk is a non-compliant server, which is low for a self-hosted single-node tool. Follow-up: add a behavioral test in Phase 8 (Operational Hardening) when chaos/fault-injection infrastructure exists.
+
+2. **SPA UI never calls the bulk methods.** The plan requires client *capability* only (CLT-003/CLT-004), not UI integration. The methods are exposed on the production client and pinned by 13 vitest tests + 8 e2e scenarios through `window.__i18nE2E`. UI integration is a future product decision.

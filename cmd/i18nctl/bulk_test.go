@@ -274,9 +274,12 @@ func TestImportUpsertFileAndStdinMutuallyExclusive(t *testing.T) {
 // R3-1: exactly one of --file/--stdin is required.
 func TestImportUpsertRequiresFileOrStdin(t *testing.T) {
 	deps, _, _ := depsWithServer(t, "http://127.0.0.1:1") // unreachable
-	_, _, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env"})
+	_, stderr, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env"})
 	if code != 2 {
 		t.Errorf("neither --file nor --stdin exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr, "--file") && !strings.Contains(stderr, "--stdin") {
+		t.Errorf("neither --file nor --stdin stderr = %q, want it to mention --file or --stdin", stderr)
 	}
 }
 
@@ -296,9 +299,12 @@ func TestImportUpsertEmptyPayloadExits2(t *testing.T) {
 	if err := os.WriteFile(emptyFile, []byte{}, 0o600); err != nil {
 		t.Fatalf("write empty file: %v", err)
 	}
-	_, _, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env", "--file", emptyFile})
+	_, stderr, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env", "--file", emptyFile})
 	if code != 2 {
 		t.Errorf("empty payload exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr, "empty") {
+		t.Errorf("empty payload stderr = %q, want it to mention 'empty'", stderr)
 	}
 }
 
@@ -327,6 +333,39 @@ func TestImportUpsertOverLimitDetected(t *testing.T) {
 	_, _, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env", "--file", overLimitFile})
 	if code != 2 {
 		t.Errorf("over-limit payload exit code = %d, want 2 (usage)", code)
+	}
+}
+
+// R3-tests M2: the bounded read (os.Open + io.LimitReader) is pinned against
+// reverting to os.ReadFile. A 16 GiB sparse file would cause os.ReadFile to
+// attempt a 16 GiB allocation (OOM/timeout on any reasonable host), while
+// LimitReader reads at most 64 MiB+1 and exits 2 immediately. Sparse files
+// consume no actual disk space — truncate is instant.
+func TestImportUpsertBoundedReadNotUnbounded(t *testing.T) {
+	deps, _, _ := depsWithServer(t, "http://127.0.0.1:1") // unreachable
+
+	const hugeSize = 16 << 30 // 16 GiB — would OOM with os.ReadFile
+	hugeFile := filepath.Join(t.TempDir(), "huge.json")
+	f, err := os.Create(hugeFile)
+	if err != nil {
+		t.Fatalf("create huge file: %v", err)
+	}
+	if err := f.Truncate(hugeSize); err != nil {
+		_ = f.Close()
+		t.Fatalf("truncate huge file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close huge file: %v", err)
+	}
+
+	// With LimitReader: reads 64 MiB+1, detects over-limit, exits 2 in ~0.1s.
+	// With os.ReadFile (the round-1 defect): attempts 16 GiB allocation → OOM.
+	_, stderr, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env", "--file", hugeFile})
+	if code != 2 {
+		t.Errorf("16 GiB sparse file exit code = %d, want 2 (bounded read must detect over-limit without loading the file)", code)
+	}
+	if !strings.Contains(stderr, "limit") && !strings.Contains(stderr, "exceed") {
+		t.Errorf("16 GiB sparse file stderr = %q, want it to mention the size limit", stderr)
 	}
 }
 
