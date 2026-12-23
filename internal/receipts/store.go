@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sempeters/i18n/internal/storage/contract"
@@ -15,9 +16,7 @@ import (
 // value is not usable; construct one with NewStore. The store persists
 // records only; issuance and validation coordination belongs to Service.
 //
-// P4-003 fix round (finding H): the former now/WithClock state was
-// write-only — no store method read it (every timestamp arrives as a
-// parameter) — so it was removed instead of being left as dead state.
+// Every timestamp arrives as a parameter; the store carries no clock state.
 type Store struct {
 	db      DB
 	backend contract.Backend
@@ -106,7 +105,7 @@ func (s *Store) getByHash(ctx context.Context, q contract.DBTX, tokenHash string
 // transaction. It is used by the read-only, non-authorizing paths
 // (Service.Check, Service.Lookup); the consuming validation uses
 // GetByHashTx so the whole check/consume sequence runs inside the apply
-// transaction (P4-003 fix round, finding A / ruling 5).
+// transaction (ADR-0053).
 func (s *Store) GetByHash(ctx context.Context, tokenHash string) (*Record, error) {
 	return s.getByHash(ctx, s.db, tokenHash)
 }
@@ -114,7 +113,7 @@ func (s *Store) GetByHash(ctx context.Context, tokenHash string) (*Record, error
 // GetByHashTx reads the receipt record for one stored token hash INSIDE tx.
 // The consuming validation reads through the apply transaction so a
 // concurrent consumer is serialized by the database instead of being
-// observed through a stale outside-the-tx read (finding A).
+// observed through a stale outside-the-tx read.
 func (s *Store) GetByHashTx(ctx context.Context, tx *sql.Tx, tokenHash string) (*Record, error) {
 	return s.getByHash(ctx, tx, tokenHash)
 }
@@ -236,8 +235,7 @@ func (s *Store) Insert(ctx context.Context, record *Record) error {
 // serialization point of concurrent consumers: exactly one wins. A loser
 // (0 rows affected — a concurrent transaction consumed the receipt first)
 // gets an error wrapping ErrAlreadyConsumed, which Service.Validate maps to
-// 409 receipt_stale instead of a 500 storage error (P4-003 fix round,
-// finding A).
+// 409 receipt_stale instead of a 500 storage error (ADR-0053).
 func (s *Store) MarkConsumedTx(ctx context.Context, tx *sql.Tx, tokenHash string, consumedAt time.Time) error {
 	update := s.backend.Rebind(`UPDATE receipt_records SET consumed_at = ?
 		WHERE token_hash = ? AND consumed_at IS NULL`)
@@ -261,7 +259,8 @@ func (s *Store) MarkConsumedTx(ctx context.Context, tx *sql.Tx, tokenHash string
 // cleanupBatchSize bounds one cleanup batch: each keyset page scans at most
 // this many candidate rows and each batch transaction deletes at most this
 // many rows, so no single DELETE holds the writer lock for the whole
-// backlog (P4-003 fix round, finding B perf review).
+// backlog. It also bounds the IN-list placeholder count of one set-based
+// DELETE (500 is far below every backend's variable limit).
 const cleanupBatchSize = 500
 
 // CleanupExpired deletes receipt records whose stored expires_at is at or
@@ -273,19 +272,25 @@ const cleanupBatchSize = 500
 // stored issued_at/expires_at, so cleanup never makes an expired receipt
 // usable again.
 //
-// Expiry is compared in Go, never in SQL (P4-003 fix round, finding B).
-// expires_at is TEXT in RFC3339Nano, whose variable-width fractional seconds
-// make lexicographic order differ from chronological order within one
-// second: "...05.5Z" sorts BEFORE "...05Z" because '.' < 'Z', so a SQL
-// `expires_at <= ?` delete can remove live rows up to a second early or
-// retain expired ones. The SQL pre-filter uses a bound one second in the
-// future, a guaranteed superset of the expired rows: any row expiring at or
-// before the horizon falls in an earlier second than the bound, and across
-// different seconds RFC3339Nano UTC strings sort chronologically (the same
-// pattern internal/idempotency/store.go documents). The exact comparison
-// then runs on the parsed timestamps and deletes go by primary key in
-// bounded keyset batches, so mixed stored formats compare correctly and the
-// writer lock is held only per batch.
+// Expiry is compared in Go, never in SQL. expires_at is TEXT in RFC3339Nano,
+// whose variable-width fractional seconds make lexicographic order differ
+// from chronological order within one second: "...05.5Z" sorts BEFORE
+// "...05Z" because '.' < 'Z', so a SQL `expires_at <= ?` delete can remove
+// live rows up to a second early or retain expired ones. The SQL pre-filter
+// uses a bound one second in the future, a guaranteed superset of the expired
+// rows: any row expiring at or before the horizon falls in an earlier second
+// than the bound, and across different seconds RFC3339Nano UTC strings sort
+// chronologically (the same pattern internal/idempotency/store.go documents).
+// The exact comparison then runs on the parsed timestamps and deletes go by
+// primary key in bounded keyset batches, so mixed stored formats compare
+// correctly and the writer lock is held only per batch.
+//
+// Each batch is deleted with ONE set-based statement — a single
+// `DELETE ... WHERE token_hash IN (...)` over the exact primary keys the Go
+// comparison selected — not one statement per row (coordinator ruling R-P,
+// recorded in ADR-0053). The batch's row count is accumulated batch-local
+// and merged into the returned total only after that batch's transaction
+// commits, so a rolled-back batch never inflates the returned count.
 func (s *Store) CleanupExpired(ctx context.Context, retentionHorizon time.Time) (int64, error) {
 	var deleted int64
 	lastTokenHash := ""
@@ -334,31 +339,51 @@ func (s *Store) CleanupExpired(ctx context.Context, retentionHorizon time.Time) 
 			}
 		}
 		if len(expired) > 0 {
-			// One bounded transaction per batch: at most cleanupBatchSize
-			// primary-key deletes, so the writer lock is never held for
-			// the whole backlog.
-			err := contract.WithTx(ctx, s.db, contract.TxOptions{}, func(txCtx context.Context, tx *sql.Tx) error {
-				delete := s.backend.Rebind("DELETE FROM receipt_records WHERE token_hash = ?")
-				for _, tokenHash := range expired {
-					result, err := tx.ExecContext(txCtx, delete, tokenHash)
-					if err != nil {
-						return err
-					}
-					affected, err := result.RowsAffected()
-					if err != nil {
-						return err
-					}
-					deleted += affected
-				}
-				return nil
-			})
+			// One bounded transaction per batch holding ONE set-based
+			// DELETE, so the writer lock is never held for the whole
+			// backlog. The count merges only after the commit succeeds.
+			batchDeleted, err := s.deleteBatch(ctx, expired)
 			if err != nil {
 				return deleted, storageError("delete expired receipt records", err)
 			}
+			deleted += batchDeleted
 		}
 		if len(batch) < cleanupBatchSize {
 			// Last page of the pre-filter.
 			return deleted, nil
 		}
 	}
+}
+
+// deleteBatch removes one batch of receipt rows in a single set-based
+// DELETE statement inside one bounded transaction and returns the number of
+// rows it removed. The count is batch-local: on any failure the transaction
+// rolls back and the caller reports only previously committed batches, so a
+// rolled-back batch never inflates the returned total (coordinator ruling
+// R-P, recorded in ADR-0053).
+func (s *Store) deleteBatch(ctx context.Context, tokenHashes []string) (int64, error) {
+	var deleted int64
+	err := contract.WithTx(ctx, s.db, contract.TxOptions{}, func(txCtx context.Context, tx *sql.Tx) error {
+		placeholders := make([]string, len(tokenHashes))
+		args := make([]any, len(tokenHashes))
+		for i, tokenHash := range tokenHashes {
+			placeholders[i] = "?"
+			args[i] = tokenHash
+		}
+		delete := s.backend.Rebind("DELETE FROM receipt_records WHERE token_hash IN (" + strings.Join(placeholders, ",") + ")")
+		result, err := tx.ExecContext(txCtx, delete, args...)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		deleted = affected
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }

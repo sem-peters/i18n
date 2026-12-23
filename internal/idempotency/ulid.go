@@ -33,7 +33,7 @@ type ULID [16]byte
 
 // String returns the canonical uppercase Crockford base32 rendering. It uses
 // the same allocation-free byte-oriented bit walk as internal/domain's
-// encodeULID (P2-001 review round 1, F6), replacing the former math/big codec.
+// encodeULID, replacing the former math/big codec.
 // Measured on the development machine (linux/arm64, Go 1.27): String ~89
 // ns/op and ParseULID ~94 ns/op, both 0 allocs/op (BenchmarkULIDString /
 // BenchmarkParseULID in ulid_bench_test.go). The former math/big codec allocated
@@ -66,7 +66,7 @@ func (u ULID) Timestamp() time.Time {
 // 1): exactly 26 characters from the Crockford alphabet, first character at
 // most 7 (128-bit bound). Lowercase, I/L/O lookalikes, and other lengths are
 // rejected rather than normalized. The decoder is the byte-oriented inverse
-// of String (P2-001 review round 1, F6), replacing the former math/big codec.
+// of String, replacing the former math/big codec.
 func ParseULID(value string) (ULID, error) {
 	var result ULID
 	if len(value) != ULIDLength {

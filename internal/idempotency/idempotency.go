@@ -100,9 +100,7 @@ const (
 )
 
 // Sentinel errors. Callers classify them with errors.Is; the HTTP layer maps
-// them to the stable contract error codes via the Error Status/Code fields
-// (P4-003 fix round: the former comment referenced nonexistent
-// Error.HTTPStatus/HTTPCode fields).
+// them to the stable contract error codes via the Error Status/Code fields.
 var (
 	// ErrInvalidKey reports an Idempotency-Key that is not one canonical
 	// uppercase ULID (400 invalid_idempotency_key).
@@ -130,8 +128,7 @@ var (
 	// ErrInvalidPolicy reports an invalid non-retention policy field
 	// (single-flight wait range, summary byte bound). Split from
 	// ErrInvalidRetention so callers classify retention misconfiguration
-	// separately from wait/bound misconfiguration (P2-001 review round 1,
-	// UX minor 4).
+	// separately from wait/bound misconfiguration.
 	ErrInvalidPolicy = errors.New("idempotency: invalid policy field")
 	// ErrInvalidRequest reports a malformed scope, envelope, or payload hash
 	// (400 invalid_idempotency_payload / invalid_idempotency_scope).
@@ -141,8 +138,8 @@ var (
 	// or a summary over the 4096-byte bound or outside the closed non-secret
 	// field set. Split from the former catch-all ErrSummaryTooLarge so
 	// callers distinguish "bad status/metadata" from "summary too large"
-	// (P2-001 review round 1, UX minor 4). The outcome is uncertain and
-	// follows recovery rather than automatic re-execution.
+	// The outcome is uncertain and follows recovery rather than automatic
+	// re-execution.
 	ErrInvalidOutcome = errors.New("idempotency: invalid handler outcome")
 	// ErrSummaryTooLarge reports a handler result summary over the 4096-byte
 	// bound or outside the closed non-secret field set. The outcome is
@@ -255,8 +252,7 @@ const (
 // record. OriginalStatus == 0 means no status was recorded (NULL column);
 // FailureRetryAfter == 0 means no Retry-After was recorded. The separate
 // HasOriginalStatus/HasFailureRetryAfter booleans were removed as dead code
-// (P2-001 review round 1): HTTP statuses are always 100-599, so zero
-// unambiguously means absent.
+// HTTP statuses are always 100-599, so zero unambiguously means absent.
 type Record struct {
 	Scope             Scope
 	KeyText           string
@@ -321,7 +317,7 @@ type Result struct {
 	// SecretRedacted reports that the operation produces a one-time secret
 	// and the stored summary carries secretRedacted:true, so a replay never
 	// returns a reusable secret (API-008). It is surfaced directly on the
-	// Result so callers need not dig through Record (P2-004 round-1 ux-m4).
+	// Result so callers need not dig through Record.
 	SecretRedacted bool
 	Record         Record
 }
@@ -336,7 +332,7 @@ type Result struct {
 // The returned error's Code is the registered failure code; where two
 // recorded outcomes share a code (for example a duplicate-grant conflict and
 // a last-owner rejection both report resource_conflict), the bounded Summary
-// state field remains the discriminator (P2-003 round-1 review, ux minor 2).
+// state field remains the discriminator.
 func (r Result) Err() error {
 	if r.Status < 400 || r.Record.FailureCode == "" {
 		return nil
@@ -361,6 +357,12 @@ type Handler func(ctx context.Context) (Outcome, error)
 // wrote plus the completed record; handlers must return a known-failure
 // Outcome (Status >= 400) only when the transaction carries no domain writes.
 // A non-nil error rolls the transaction back and follows recovery.
+//
+// Every database access the handler needs MUST go through the provided tx —
+// never through the service's database handle — so the path cannot
+// self-deadlock on SQLite at MaxOpenConns(1) (coordinator ruling R-C,
+// recorded in ADR-0053). The transaction runs at repeatable read on
+// PostgreSQL, pinning one snapshot for all handler reads.
 type TxHandler func(ctx context.Context, tx *sql.Tx) (Outcome, error)
 
 // Policy is the validated retention and wait configuration.
@@ -458,9 +460,9 @@ func scanBool(raw any) (bool, error) {
 }
 
 // storageError wraps a storage-layer failure with ErrStorageUnavailable.
-// The driver error is wrapped with %w (P4-003 fix-round ruling 2), so
-// errors.Is/As root-cause mapping works while ErrStorageUnavailable stays in
-// the chain for the 503 database_unavailable mapping.
+// The driver error is wrapped with %w, so errors.Is/As root-cause mapping
+// works while ErrStorageUnavailable stays in the chain for the 503
+// database_unavailable mapping.
 func storageError(op string, err error) error {
 	return fmt.Errorf("%w: %s: %w", ErrStorageUnavailable, op, err)
 }
@@ -476,9 +478,7 @@ func isUniqueViolation(err error) bool {
 		return false
 	}
 	// Same case-insensitive substring pattern as internal/domain and
-	// internal/identity (P2-001 review round 1, F7): the hand-rolled
-	// containsFold/foldContains reimplementation is replaced with the
-	// standard library form.
+	// internal/identity.
 	message := strings.ToLower(err.Error())
 	return strings.Contains(message, "unique") || strings.Contains(message, "duplicate")
 }

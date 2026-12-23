@@ -340,17 +340,37 @@ func (h *LogoutHandler) loadLogoutProof(ctx context.Context, scope idempotency.S
 	return &proof, nil
 }
 
-// CleanupExpiredLogoutProofs deletes logout_replay_records rows whose stored
-// expires_at is at or before now and returns the number removed. Expiry
-// decisions never depend on the row being present: they derive from the ULID
-// timestamp, so cleanup never makes an expired key replayable again.
+// CleanupExpiredLogoutProofs deletes logout_replay_records rows whose key is
+// expired under the CURRENT configured retention policy and returns the
+// number removed. Expiry decisions never depend on the row being present:
+// they derive from the ULID timestamp, so cleanup never makes an expired key
+// replayable again.
+//
+// Deletability is decided on the SAME basis as replay expiry (coordinator
+// ruling R-L, recorded in ADR-0053): EvaluateLogoutReplay computes expiry
+// from the ULID timestamp plus the current IdempotencyRetention, so cleanup
+// must not delete by the row's STORED expires_at alone (written under the
+// retention in effect at insert). After an allowed retention increase
+// (400→500 days; the addendum permits lengthening only), a stored-expiry
+// delete could remove a proof the current policy still considers valid — the
+// retry would then find no proof and be rejected 403 instead of replaying
+// (violating ADR-0018 section 7). A row is therefore deleted only when
+// now >= ULID timestamp + the current IdempotencyRetention, so it NEVER
+// deletes a proof still valid under the current configured policy, even when
+// the stored expires_at has passed.
 //
 // Expiry is compared in Go, never in SQL — the same variable-width RFC3339Nano
-// lexicographic hazard fixed in idempotency.Store.CleanupExpired (P2-001
-// review round 1, F3/F4; the P1-004 review F2 pattern). The SQL pre-filter
-// uses a bound one second in the future (a guaranteed superset); the exact
-// comparison runs on parsed timestamps and deletes go by primary key.
+// lexicographic hazard documented in idempotency.Store.CleanupExpired. The
+// SQL pre-filter uses a bound one second in the future (a guaranteed
+// superset: a deletable row's stored expires_at = ULID timestamp + the
+// retention in effect at insert, retention may only lengthen, so its stored
+// expires_at <= now and falls in an earlier second than the bound; rows
+// written outside that invariant can only be missed CONSERVATIVELY — kept
+// longer, never deleted early). The exact comparison runs on the parsed ULID
+// timestamp (integer milliseconds, no fractional-TEXT hazard) and deletes go
+// by primary key.
 func (h *LogoutHandler) CleanupExpiredLogoutProofs(ctx context.Context, now time.Time) (int64, error) {
+	retention := h.idem.Policy().IdempotencyRetention
 	rows, err := h.db.QueryContext(ctx, h.backend.Rebind(
 		"SELECT subject, operation, application_scope, idempotency_key, expires_at FROM logout_replay_records WHERE expires_at <= ?"),
 		formatTimestamp(now.Add(time.Second)))
@@ -371,13 +391,23 @@ func (h *LogoutHandler) CleanupExpiredLogoutProofs(ctx context.Context, now time
 		if err := rows.Scan(&key.subject, &key.operation, &key.applicationScope, &key.keyText, &expiresAt); err != nil {
 			return 0, storageError("scan expired logout proof", err)
 		}
-		expires, err := parseTimestamp(expiresAt)
-		if err != nil {
+		if _, err := parseTimestamp(expiresAt); err != nil {
 			return 0, storageError("parse logout proof expires_at", err)
 		}
-		if !now.Before(expires) {
-			expired = append(expired, key)
+		keyULID, err := idempotency.ParseULID(key.keyText)
+		if err != nil {
+			// A corrupt key text fails closed: surface it as a storage
+			// failure rather than silently deleting or keeping the row.
+			return 0, storageError("parse logout proof idempotency key", err)
 		}
+		// Decide on the CURRENT policy basis, exactly like the replay path.
+		// A proof still valid under the current configured policy is never
+		// deleted, even when its stored expires_at (written under an older,
+		// shorter retention) has already passed.
+		if now.Before(keyULID.Timestamp().Add(retention)) {
+			continue
+		}
+		expired = append(expired, key)
 	}
 	if err := rows.Err(); err != nil {
 		return 0, storageError("read expired logout proofs", err)

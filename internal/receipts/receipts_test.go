@@ -79,7 +79,7 @@ func newManualClock() *testutil.ManualClock {
 // testBinding builds a valid diff-preview binding for tests.
 func testBinding() Binding {
 	return Binding{
-		Operation:                 OperationDiffPreview,
+		Operation:                 OperationPreviewDiff,
 		ApplicationSlug:           "acme",
 		TargetEnvironment:         "prod",
 		SourceEnvironment:         "dev",
@@ -121,7 +121,7 @@ func testExactReplaceBinding() Binding {
 // them is a deterministic mismatch.
 func testValidation() Validation {
 	return Validation{
-		Operation:                 OperationDiffPreview,
+		Operation:                 OperationPreviewDiff,
 		ApplicationSlug:           "acme",
 		TargetEnvironment:         "prod",
 		SourceEnvironment:         "dev",
@@ -319,7 +319,7 @@ func TestBindingValidate(t *testing.T) {
 		t.Errorf("preview operation bound: error = %v, want ErrInvalidBinding", err)
 	}
 	bad = testBinding()
-	bad.Operation = OperationPreviewCopy
+	bad.Operation = OperationPreviewPreviousCopy
 	if err := bad.Validate(); !errors.Is(err, ErrInvalidBinding) {
 		t.Errorf("preview copy operation bound: error = %v, want ErrInvalidBinding", err)
 	}
@@ -370,8 +370,8 @@ func TestIssueAndValidateSuccess(t *testing.T) {
 		if record == nil {
 			t.Fatal("Validate returned nil record")
 		}
-		if record.Binding.Operation != OperationDiffPreview {
-			t.Errorf("record operation = %q, want %q", record.Binding.Operation, OperationDiffPreview)
+		if record.Binding.Operation != OperationPreviewDiff {
+			t.Errorf("record operation = %q, want %q", record.Binding.Operation, OperationPreviewDiff)
 		}
 	})
 }
@@ -509,9 +509,9 @@ func TestValidateStaleBindings(t *testing.T) {
 			// diff-preview receipt must NEVER authorize a copy or
 			// exact-replace apply — cross-flow consumption is 409
 			// receipt_stale.
-			{"operation mismatch: diff preview must not authorize copy apply", func(v *Validation) { v.Operation = OperationApplyCopy }},
+			{"operation mismatch: diff preview must not authorize copy apply", func(v *Validation) { v.Operation = OperationApplyPreviousCopy }},
 			{"operation mismatch: diff preview must not authorize exact-replace apply", func(v *Validation) { v.Operation = OperationApplyExactReplace }},
-			{"operation mismatch: diff preview must not authorize preview request operation", func(v *Validation) { v.Operation = OperationPreviewCopy }},
+			{"operation mismatch: diff preview must not authorize preview request operation", func(v *Validation) { v.Operation = OperationPreviewPreviousCopy }},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -590,7 +590,7 @@ func TestValidateExactReplaceReceipt(t *testing.T) {
 		// Cross-flow consumption is forbidden (P4-003 ruling, ADR-0053): the
 		// exact-replace receipt must never authorize a copy apply or a diff
 		// review — each is 409 receipt_stale.
-		for _, crossOperation := range []string{OperationApplyCopy, OperationDiffPreview, OperationPreviewExactReplace} {
+		for _, crossOperation := range []string{OperationApplyPreviousCopy, OperationPreviewDiff, OperationPreviewExactReplace} {
 			cross := current
 			cross.Operation = crossOperation
 			_, err := validateInTx(t, service, handle, token, cross)

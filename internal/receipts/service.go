@@ -18,15 +18,13 @@ import (
 // time apply validation looks up the record by token hash INSIDE the apply
 // transaction (constant-time comparison), checks the fixed 15-minute
 // validity, revalidates every binding against the caller-supplied current
-// state, and marks the receipt consumed in the SAME transaction (P4-003 fix
-// round, finding A / ruling 5). A completed API-008 retry never reaches this
+// state, and marks the receipt consumed in the SAME transaction (ADR-0053).
+// A completed API-008 retry never reaches this
 // service: the idempotency primitive replays the completed record before any
 // receipt check (ADR-0011 section 3 step 4).
 //
-// P4-003 fix round (finding H): the former db/backend fields were dead —
-// every database access goes through the store or the caller-supplied
-// transaction — so they were removed; the constructor keeps its signature
-// because both are needed to build the store.
+// Every database access goes through the store or the caller-supplied
+// transaction; the constructor takes db and backend to build the store.
 type Service struct {
 	store  *Store
 	now    func() time.Time
@@ -107,12 +105,12 @@ func (s *Service) IssueTx(ctx context.Context, tx *sql.Tx, binding Binding) (Iss
 
 // issue is the shared issuance path of Issue and IssueTx.
 //
-// P4-003 fix round, ruling 2: a binding rejection is 400 validation_failed
-// (the registry-valid code) — invalid_argument is CLI-local and forbidden on
-// the /v1 wire. Finding G: the generator's token is validated against the
-// exact grammar BEFORE hashing/inserting, so a faulty generator cannot
-// persist an unreachable receipt; the error is actionable and plainly a
-// server-side fault (not a client 400).
+// A binding rejection is 400 validation_failed (the registry-valid code) —
+// invalid_argument is CLI-local and forbidden on the /v1 wire
+// (docs/contract/error-codes-v1.json). The generator's token is validated
+// against the exact grammar BEFORE hashing/inserting, so a faulty generator
+// cannot persist an unreachable receipt; the error is actionable and plainly
+// a server-side fault (not a client 400).
 func (s *Service) issue(ctx context.Context, binding Binding, insert func(context.Context, *Record) error) (IssuedReceipt, error) {
 	if err := binding.Validate(); err != nil {
 		return IssuedReceipt{}, ValidationFailedError(err)
@@ -144,10 +142,10 @@ func (s *Service) issue(ctx context.Context, binding Binding, insert func(contex
 // binding; any mismatch is a 409 receipt_stale.
 type Validation struct {
 	// Operation is the operation the caller is attempting. Binding is EXACT
-	// (P4-003 ruling, ADR-0053): it must equal the receipt's bound operation
-	// precisely — an exact-replace apply presents OperationApplyExactReplace,
-	// a copy apply OperationApplyCopy, a diff detail/export consumption
-	// OperationDiffPreview. Any cross-flow presentation is 409 receipt_stale.
+	// (ADR-0053): it must equal the receipt's bound operation precisely — an
+	// exact-replace apply presents OperationApplyExactReplace, a copy apply
+	// OperationApplyPreviousCopy, a diff-review presentation consumption
+	// OperationPreviewDiff. Any cross-flow presentation is 409 receipt_stale.
 	Operation string
 	// ApplicationSlug is the current application scope.
 	ApplicationSlug string
@@ -177,10 +175,9 @@ type Validation struct {
 	// state for comparison with the receipt's bound hash.
 	ChangeSetHash string
 	// ChangeCounts is the current bounded change-count summary, compared
-	// against the receipt's bound counts at consumption (P4-003 fix-round
-	// ruling 3: ADR-0016 binds "bounded change counts" into the receipt, so
-	// they are enforced at consumption — a deterministic mismatch is 409
-	// receipt_stale).
+	// against the receipt's bound counts at consumption (ADR-0016 binds
+	// "bounded change counts" into the receipt, so they are enforced at
+	// consumption — a deterministic mismatch is 409 receipt_stale).
 	ChangeCounts ChangeCounts
 }
 
@@ -188,13 +185,12 @@ type Validation struct {
 // against the caller-supplied current state, inside the caller's apply
 // transaction (DFF-004, ADR-0016).
 //
-// P4-003 fix-round ruling 5: the transaction is REQUIRED. The entire
-// check/consume sequence runs through it — the record lookup, every check,
-// and the consumption mark — so a concurrent consumer is serialized by the
-// database instead of being observed through a stale outside-the-transaction
-// read (finding A). A nil tx is a caller programming error and is rejected
-// loudly; it never silently skips consumption (the former reusable-receipt
-// mode). The processing order is:
+// The transaction is REQUIRED (ADR-0053). The entire check/consume
+// sequence runs through it — the record lookup, every check, and the
+// consumption mark — so a concurrent consumer is serialized by the database
+// instead of being observed through a stale outside-the-transaction read. A
+// nil tx is a caller programming error and is rejected loudly; it never
+// silently skips consumption. The processing order is:
 //
 //  1. Token format check: a malformed token is 400 invalid_receipt.
 //  2. Record lookup by SHA-256 token hash THROUGH tx: an unknown token is
@@ -203,24 +199,23 @@ type Validation struct {
 //     from the stored timestamps, so it applies even when the metadata row
 //     outlives validity under record retention.
 //  4. Prior consumption: an already-consumed receipt is 409 receipt_stale.
-//  5. Stored-binding revalidation (finding E): a stored binding that fails
-//     the issuance rules — including the closed set of registered
-//     operationIds (ruling 1) — is 409 receipt_stale. Legacy or directly
-//     inserted rows with forbidden/unknown operations can no longer pass
-//     exact-equality.
+//  5. Stored-binding revalidation: a stored binding that fails the
+//     issuance rules — including the closed set of registered operationIds
+//     — is 409 receipt_stale. Legacy or directly inserted rows with
+//     forbidden/unknown operations can never pass exact-equality.
 //  6. Binding revalidation: operation, target, scope, revision, and
 //     change-count mismatches are 409 receipt_stale; desired-payload and
-//     change-set hash mismatches are 409 receipt_hash_mismatch (ruling 2).
+//     change-set hash mismatches are 409 receipt_hash_mismatch
+//     (docs/contract/error-codes-v1.json).
 //
 // On success the receipt is marked consumed inside tx and the stored record
 // is returned. The conditional consumption UPDATE serializes concurrent
 // consumers: exactly one wins, and a loser is mapped to 409 receipt_stale —
-// never a 500 storage error (finding A). A completed API-008 retry never
-// reaches this function: the idempotency primitive replays the completed
-// record first.
+// never a 500 storage error. A completed API-008 retry never reaches this
+// function: the idempotency primitive replays the completed record first.
 func (s *Service) Validate(ctx context.Context, tx *sql.Tx, token string, current Validation) (*Record, error) {
 	if tx == nil {
-		return nil, fmt.Errorf("receipts: Validate requires a non-nil apply transaction: the check/consume sequence must run inside the apply transaction (P4-003 fix-round ruling 5); use Check for a read-only, non-authorizing validation")
+		return nil, fmt.Errorf("receipts: Validate requires a non-nil apply transaction: the check/consume sequence must run inside the apply transaction; use Check for a read-only, non-authorizing validation")
 	}
 	if !ValidTokenFormat(token) {
 		return nil, InvalidTokenError(fmt.Errorf("%w: malformed token", ErrInvalidToken))
@@ -240,8 +235,7 @@ func (s *Service) Validate(ctx context.Context, tx *sql.Tx, token string, curren
 	if err := s.store.MarkConsumedTx(ctx, tx, tokenHash, now); err != nil {
 		if errors.Is(err, ErrAlreadyConsumed) {
 			// Concurrent loser: another transaction consumed the receipt
-			// first. Map to 409 receipt_stale, not a 500 storage error
-			// (finding A).
+			// first. Map to 409 receipt_stale, not a 500 storage error.
 			return nil, StaleError(err)
 		}
 		return nil, storageError("mark receipt consumed", err)
@@ -253,10 +247,9 @@ func (s *Service) Validate(ctx context.Context, tx *sql.Tx, token string, curren
 // Check performs the same receipt checks as Validate but READ-ONLY: it never
 // consumes the receipt and its result is NON-AUTHORIZING — a successful
 // Check does not authorize any mutation. Only Validate inside the apply
-// transaction consumes the receipt and authorizes the flow (P4-003 fix-round
-// ruling 5). Check exists for preflight/inspection callers that must not
-// burn the receipt; it runs outside any transaction through the store's
-// read path.
+// transaction consumes the receipt and authorizes the flow (ADR-0053).
+// Check exists for preflight/inspection callers that must not burn the
+// receipt; it runs outside any transaction through the store's read path.
 func (s *Service) Check(ctx context.Context, token string, current Validation) (*Record, error) {
 	if !ValidTokenFormat(token) {
 		return nil, InvalidTokenError(fmt.Errorf("%w: malformed token", ErrInvalidToken))
@@ -286,6 +279,20 @@ func (s *Service) evaluateRecord(record *Record, tokenHash string, now time.Time
 	if !ConstantTimeEqual(record.TokenHash, tokenHash) {
 		return InvalidTokenError(fmt.Errorf("%w: token hash mismatch", ErrInvalidToken))
 	}
+	// The stored validity interval must be EXACTLY the fixed 900 seconds
+	// (coordinator ruling R-E, recorded in ADR-0053; ADR-0016: "issuedAt and
+	// expiresAt are exactly 900 seconds apart"). A legacy or directly
+	// inserted row with an extended — or shortened — interval is rejected
+	// 409 receipt_stale: validity is fixed by contract, never by whatever
+	// interval a row happens to store, and record retention never extends
+	// it. The check precedes the expiry comparison so every non-conforming
+	// row is classified uniformly as stale.
+	if interval := record.ExpiresAt.Sub(record.IssuedAt); interval != Validity {
+		return StaleError(fmt.Errorf("%w: stored validity interval %s is not the fixed %s (issued %s, expires %s)",
+			ErrStale, interval, Validity,
+			record.IssuedAt.UTC().Format(time.RFC3339Nano),
+			record.ExpiresAt.UTC().Format(time.RFC3339Nano)))
+	}
 	if record.Expired(now) {
 		return ExpiredError(fmt.Errorf("%w: issued %s expires %s",
 			ErrExpired,
@@ -296,16 +303,15 @@ func (s *Service) evaluateRecord(record *Record, tokenHash string, now time.Time
 		return StaleError(fmt.Errorf("%w: consumed at %s",
 			ErrAlreadyConsumed, record.ConsumedAt.UTC().Format(time.RFC3339Nano)))
 	}
-	// Finding E / ruling 1: revalidate the STORED binding at consumption.
+	// Revalidate the STORED binding at consumption (ADR-0053).
 	// Binding.Validate enforces the closed set of registered operationIds
-	// (preview request operationIds and unknown operations are rejected) plus
-	// every other issuance rule, so a legacy or directly inserted row with a
-	// forbidden/unknown operation can never pass exact-equality. The inner
-	// error is rendered with %v deliberately: only ErrStale is wrapped so
-	// errors.Is classification stays unambiguous for the HTTP mapper. (Rows
-	// issued before this fix are moot in practice: validity is 900 seconds.)
+	// (request-only preview operationIds and unknown operations are rejected)
+	// plus every other issuance rule, so a legacy or directly inserted row
+	// with a forbidden/unknown operation can never pass exact-equality. The
+	// inner error is rendered with %v deliberately: only ErrStale is wrapped
+	// so errors.Is classification stays unambiguous for the HTTP mapper.
 	if err := record.Binding.Validate(); err != nil {
-		return StaleError(fmt.Errorf("%w: stored binding fails issuance revalidation (closed registered operation set, ruling 1): %v", ErrStale, err))
+		return StaleError(fmt.Errorf("%w: stored binding fails issuance revalidation (closed registered operation set): %v", ErrStale, err))
 	}
 	if err := validateBindingMatch(record.Binding, current); err != nil {
 		if errors.Is(err, ErrHashMismatch) {
@@ -320,9 +326,9 @@ func (s *Service) evaluateRecord(record *Record, tokenHash string, now time.Time
 // caller-supplied current state. The first mismatch wins and is reported with
 // the mismatched field name; the comparison is deterministic so both backends
 // produce identical rejections. Desired-payload and change-set hash
-// mismatches wrap ErrHashMismatch (409 receipt_hash_mismatch, ruling 2); all
-// other mismatches — including change counts (ruling 3) — wrap ErrStale (409
-// receipt_stale).
+// mismatches wrap ErrHashMismatch (409 receipt_hash_mismatch per
+// docs/contract/error-codes-v1.json); all other mismatches — including
+// change counts — wrap ErrStale (409 receipt_stale).
 func validateBindingMatch(bound Binding, current Validation) error {
 	if !operationMatches(bound.Operation, current.Operation) {
 		return fmt.Errorf("%w: operation: receipt binds %q, apply attempts %q",
@@ -367,9 +373,8 @@ func validateBindingMatch(bound Binding, current Validation) error {
 	if bound.ChangeSetHash != current.ChangeSetHash {
 		return fmt.Errorf("%w: change-set hash mismatch", ErrHashMismatch)
 	}
-	// Ruling 3: ADR-0016 binds "bounded change counts" into the receipt, so
-	// they are enforced at consumption — a deterministic mismatch is 409
-	// receipt_stale.
+	// ADR-0016 binds "bounded change counts" into the receipt, so they are
+	// enforced at consumption — a deterministic mismatch is 409 receipt_stale.
 	if bound.ChangeCounts != current.ChangeCounts {
 		return fmt.Errorf("%w: change counts: receipt binds %+v, current %+v",
 			ErrStale, bound.ChangeCounts, current.ChangeCounts)
@@ -380,9 +385,9 @@ func validateBindingMatch(bound Binding, current Validation) error {
 // operationMatches reports whether a receipt issued for boundOperation
 // authorizes a first-time consumption attempting currentOperation.
 //
-// Operation binding is EXACT (P4-003 coordinator ruling, recorded in
-// ADR-0053): per ADR-0016 ("An exact-replace receipt binds: operation
-// `applyExactReplace`…") and DFF-004 ("Bind the receipt to operation"), a
+// Operation binding is EXACT (ADR-0053): per ADR-0016 ("An exact-replace
+// receipt binds: operation `applyExactReplace`…") and DFF-004 ("Bind the
+// receipt to operation"), a
 // receipt authorizes only the precise operation flow it was issued for. A
 // receipt issued under one flow must NEVER authorize a different flow — a
 // diff-preview receipt must not authorize a copy or exact-replace apply —

@@ -907,12 +907,15 @@ func TestStaticIdempotencyMessage_R2(t *testing.T) {
 	}
 }
 
-// TestCleanupExpiredLogoutProofsVariableWidth_R2 mirrors the idempotency
-// Store.CleanupExpired variable-width-timestamp regression test for the
-// logout_replay_records table (P2-001 round-2 MINOR-1): a proof expiring at
-// "...05.5Z" must NOT be deleted when now is "...05Z" (lexicographically
-// "...05.5Z" < "...05Z" because '.' < 'Z', but chronologically it is 500ms in
-// the future).
+// TestCleanupExpiredLogoutProofsVariableWidth_R2 guards the variable-width
+// RFC3339Nano TEXT hazard for the logout_replay_records cleanup under the
+// current-policy basis (coordinator ruling R-L, recorded in ADR-0053):
+// deletability is decided on the ULID timestamp plus the CURRENT retention —
+// integer milliseconds, no fractional-TEXT hazard — and the stored expires_at
+// TEXT is only a superset pre-filter. A proof whose stored TEXT sorts BEFORE
+// now ("...05.5Z" < "...05Z" because '.' < 'Z') but whose current-policy
+// expiry is in the future must SURVIVE cleanup; the boundary is then
+// exercised at the true current-policy expiry.
 func TestCleanupExpiredLogoutProofsVariableWidth_R2(t *testing.T) {
 	t.Parallel()
 	forEachBackend(t, func(t *testing.T, db DB, backend contract.Backend) {
@@ -920,46 +923,184 @@ func TestCleanupExpiredLogoutProofsVariableWidth_R2(t *testing.T) {
 		ctx := context.Background()
 
 		now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-		expiresAt := now.Add(500 * time.Millisecond)
-
-		// Prove the lexicographic hazard this test guards against.
-		if !(formatTimestamp(expiresAt) < formatTimestamp(now)) {
+		// The stored expires_at carries a fractional component and sorts
+		// BEFORE now's TEXT lexicographically, while chronologically it is
+		// 500ms in the future — the hazard shape.
+		storedExpiresAt := now.Add(500 * time.Millisecond)
+		if !(formatTimestamp(storedExpiresAt) < formatTimestamp(now)) {
 			t.Fatalf("test setup invalid: %q should sort before %q lexicographically",
-				formatTimestamp(expiresAt), formatTimestamp(now))
+				formatTimestamp(storedExpiresAt), formatTimestamp(now))
+		}
+		// The key's current-policy expiry (ULID timestamp + the 400-day
+		// default retention) is one hour in the FUTURE: the proof is not
+		// deletable at now under the current policy, even though its stored
+		// TEXT sorts before now.
+		keyULID, err := idempotency.NewULID(now.Add(-400*24*time.Hour+time.Hour).UnixMilli(), [10]byte{0xA1})
+		if err != nil {
+			t.Fatalf("NewULID: %v", err)
+		}
+		key := keyULID.String()
+		policyExpiry := fixture.idem.Policy().ExpiryAt(keyULID)
+		if !policyExpiry.After(now) {
+			t.Fatalf("test setup invalid: policy expiry %s not after now %s", policyExpiry, now)
 		}
 
-		// Insert a proof row expiring 500ms in the future.
 		insert := backend.Rebind(`INSERT INTO logout_replay_records
 			(subject, operation, application_scope, idempotency_key, session_key_id, session_id_hash,
 			 revocation_reason, csrf_token_hash, original_status, completed_at, expires_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-		_, err := db.ExecContext(ctx, insert,
-			"user:u1", LogoutOperationID, LogoutApplicationScope, "01KDVDNA000000000000000001",
+		_, err = db.ExecContext(ctx, insert,
+			"user:u1", LogoutOperationID, LogoutApplicationScope, key,
 			"family-1", hashToken("sid-1"), string(ReasonSelfLogout),
 			hashToken("csrf-1"), http.StatusOK,
-			formatTimestamp(now.Add(-time.Hour)), formatTimestamp(expiresAt))
+			formatTimestamp(now.Add(-time.Hour)), formatTimestamp(storedExpiresAt))
 		if err != nil {
 			t.Fatalf("insert proof: %v", err)
 		}
 
-		// Cleanup at now must NOT remove the proof (it expires 500ms in the
-		// future). The old SQL `expires_at <= now` delete would have removed
-		// it because "...05.5Z" < "...05Z" lexicographically.
+		// Cleanup at now must NOT remove the proof: its current-policy
+		// expiry is one hour in the future. A SQL lexicographic delete on
+		// the stored TEXT would have removed it ("...05.5Z" < "...05Z").
 		removed, err := fixture.handler.CleanupExpiredLogoutProofs(ctx, now)
 		if err != nil {
 			t.Fatalf("CleanupExpiredLogoutProofs: %v", err)
 		}
 		if removed != 0 {
-			t.Errorf("removed = %d, want 0 (proof expires 500ms in the future)", removed)
+			t.Errorf("removed = %d, want 0 (current-policy expiry is one hour in the future)", removed)
 		}
 
-		// Once now reaches the true expiry, cleanup removes it.
-		removed, err = fixture.handler.CleanupExpiredLogoutProofs(ctx, expiresAt)
+		// At the true current-policy expiry the proof is deleted.
+		removed, err = fixture.handler.CleanupExpiredLogoutProofs(ctx, policyExpiry)
 		if err != nil {
-			t.Fatalf("CleanupExpiredLogoutProofs at expiry: %v", err)
+			t.Fatalf("CleanupExpiredLogoutProofs at policy expiry: %v", err)
 		}
 		if removed != 1 {
-			t.Errorf("removed at expiry = %d, want 1", removed)
+			t.Errorf("removed at policy expiry = %d, want 1", removed)
+		}
+	})
+}
+
+// TestCleanupExpiredLogoutProofsRetentionIncrease_RL proves the ruling R-L
+// fix end to end on both backends (recorded in ADR-0053): after an ALLOWED
+// retention increase (400→500 days; the addendum permits lengthening only),
+// logout-proof cleanup must decide on the same current-policy basis as replay
+// expiry — a still-valid proof SURVIVES cleanup and the retry REPLAYS (200),
+// not 403. Under the former stored-expires_at basis the proof was deleted
+// past the old 400-day expiry and the retry was rejected 403
+// permission_denied (proof missing → LogoutReplayIneligible). The boundary
+// is exercised immediately-before / at the current-policy expiry with the
+// controllable clock.
+func TestCleanupExpiredLogoutProofsRetentionIncrease_RL(t *testing.T) {
+	t.Parallel()
+	forEachBackend(t, func(t *testing.T, db DB, backend contract.Backend) {
+		fixture := newLogoutFixture(t, db, backend) // 400-day default policy
+		ctx := context.Background()
+		_, rawSessionID, csrfToken := fixture.createSessionUser(t, "rl@example.test")
+		key := fixture.nextKey(t)
+
+		// First execution at the 400-day policy: revocation, proof row, and
+		// completed record commit in one transaction. The proof's stored
+		// expires_at is written under the 400-day policy.
+		first := fixture.doLogout(t, rawSessionID, csrfToken, key, nil)
+		if first.Code != http.StatusOK {
+			t.Fatalf("first logout status = %d, body=%s", first.Code, first.Body.String())
+		}
+		keyULID, err := idempotency.ParseULID(key)
+		if err != nil {
+			t.Fatalf("ParseULID: %v", err)
+		}
+		expiry400 := fixture.idem.Policy().ExpiryAt(keyULID)
+
+		// The allowed retention increase: a NEW idempotency service and
+		// logout handler over the SAME database with the 500-day policy
+		// (configuration change + restart). The stored expires_at remains
+		// T0+400d — exactly the ruling R-L hazard.
+		policy500 := idempotency.DefaultPolicy()
+		policy500.IdempotencyRetention = 500 * 24 * time.Hour
+		idem500, err := idempotency.NewService(db, backend, policy500,
+			idempotency.WithServiceClock(fixture.clock.Now),
+			idempotency.WithServiceSleep(fixture.clock.Sleep))
+		if err != nil {
+			t.Fatalf("NewService(500d): %v", err)
+		}
+		transportPolicy, err := NewTransportPolicy(ModeLoopbackHTTP)
+		if err != nil {
+			t.Fatalf("NewTransportPolicy: %v", err)
+		}
+		handler500, err := NewLogoutHandler(db, backend, fixture.service, transportPolicy, idem500,
+			WithLogoutHandlerClock(fixture.clock.Now))
+		if err != nil {
+			t.Fatalf("NewLogoutHandler(500d): %v", err)
+		}
+		routes500 := handler500.Routes()
+		expiry500 := idem500.Policy().ExpiryAt(keyULID)
+		if !expiry500.After(expiry400) {
+			t.Fatalf("test setup invalid: 500d expiry %s not after 400d expiry %s", expiry500, expiry400)
+		}
+
+		doRetry := func() *httptest.ResponseRecorder {
+			t.Helper()
+			request := httptest.NewRequest(http.MethodPost, "http://example.test"+LogoutRoute, nil)
+			request.RemoteAddr = "203.0.113.10:12345"
+			request.AddCookie(&http.Cookie{Name: SessionCookieNameLoopback, Value: rawSessionID})
+			request.Header.Set(CSRFHeader, csrfToken)
+			request.Header.Set("Idempotency-Key", key)
+			recorder := httptest.NewRecorder()
+			routes500.ServeHTTP(recorder, request)
+			return recorder
+		}
+
+		// Advance PAST the stored (400-day) expiry but BEFORE the current
+		// (500-day) expiry, then run cleanup under the current policy: the
+		// still-valid proof must SURVIVE.
+		fixture.clock.Set(expiry400.Add(time.Hour))
+		removed, err := handler500.CleanupExpiredLogoutProofs(ctx, fixture.clock.Now())
+		if err != nil {
+			t.Fatalf("CleanupExpiredLogoutProofs: %v", err)
+		}
+		if removed != 0 {
+			t.Errorf("cleanup past the stored expiry removed %d proofs, want 0 (proof still valid under the current 500-day policy)", removed)
+		}
+
+		// The retry must REPLAY the original result — not 403 (proof
+		// missing) and not a re-execution.
+		retry := doRetry()
+		if retry.Code != http.StatusOK {
+			t.Fatalf("retry status = %d, body=%s — want 200 replay (the proof must have survived cleanup)", retry.Code, retry.Body.String())
+		}
+		if got := retry.Header().Get("Idempotency-Replayed"); got != "true" {
+			t.Errorf("retry Idempotency-Replayed = %q, want true", got)
+		}
+
+		// Immediately before the current-policy expiry: cleanup keeps the
+		// proof and the retry still replays.
+		fixture.clock.Set(expiry500.Add(-time.Millisecond))
+		removed, err = handler500.CleanupExpiredLogoutProofs(ctx, fixture.clock.Now())
+		if err != nil {
+			t.Fatalf("CleanupExpiredLogoutProofs(before): %v", err)
+		}
+		if removed != 0 {
+			t.Errorf("cleanup immediately before current expiry removed %d, want 0", removed)
+		}
+		if retry := doRetry(); retry.Code != http.StatusOK {
+			t.Errorf("retry immediately before expiry status = %d, want 200 replay", retry.Code)
+		}
+
+		// At the current-policy expiry (inclusive): cleanup deletes the
+		// proof and the key returns 410 from the ULID timestamp.
+		fixture.clock.Set(expiry500)
+		removed, err = handler500.CleanupExpiredLogoutProofs(ctx, fixture.clock.Now())
+		if err != nil {
+			t.Fatalf("CleanupExpiredLogoutProofs(at): %v", err)
+		}
+		if removed != 1 {
+			t.Errorf("cleanup at current expiry removed %d, want 1", removed)
+		}
+		retry = doRetry()
+		if retry.Code != http.StatusGone {
+			t.Errorf("retry at current expiry status = %d, want 410 idempotency_key_expired", retry.Code)
+		} else if _, code := decodeLogoutError(t, retry); code != "idempotency_key_expired" {
+			t.Errorf("retry at current expiry code = %q, want idempotency_key_expired", code)
 		}
 	})
 }

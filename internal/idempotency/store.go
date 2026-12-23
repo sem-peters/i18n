@@ -16,10 +16,8 @@ import (
 //
 // The store carries the validated retention Policy because cleanup must
 // decide deletability on the SAME basis the request path uses — the ULID
-// timestamp plus the CURRENT configured retention (P4-003 fix round, finding
-// C). The former now/WithClock state was write-only (no store method read
-// it; cleanup receives now as a parameter) and was removed as dead state
-// (finding H).
+// timestamp plus the CURRENT configured retention. The store keeps no clock
+// state; cleanup receives now as a parameter.
 type Store struct {
 	db      DB
 	backend contract.Backend
@@ -28,10 +26,7 @@ type Store struct {
 
 // NewStore builds the repository over db for backend with the validated
 // retention policy. A nil db panics at construction (fail fast) rather than
-// at first use (P2-001 review round 3, R3-6: the previous comment inaccurately
-// claimed "the same convention as NewService" — NewService error-returns on
-// nil because its signature returns an error, while NewStore panics because
-// its signature does not). A zero policy selects DefaultPolicy; an invalid
+// at first use. A zero policy selects DefaultPolicy; an invalid
 // policy panics (constructor convention: fail fast, never in the request
 // path). NewService validates the policy before constructing the store, so
 // the panic path is only reachable by direct store construction.
@@ -266,16 +261,16 @@ func (s *Store) MarkRecoveryRequired(ctx context.Context, scope Scope, keyText s
 // ULID timestamp, so cleanup never makes an expired key executable again
 // (ADR-0011 section 5).
 //
-// P4-003 fix round, finding C (spec blocker): the request path computes
-// expiry from the ULID timestamp plus the CURRENT retention policy
-// (Policy.ExpiryAt), but cleanup previously deleted by the row's STORED
-// expires_at (computed under the retention in effect at insert). After an
-// allowed retention increase (400→500 days; the addendum permits lengthening
-// only), cleanup could delete a completed row the current policy still
-// considers valid — a retry would then find no record and re-enter the
-// handler path, duplicating writes/provider calls (violating ADR-0011
-// no-reexecution). Cleanup now decides on the SAME basis as the request
-// path: a row is deleted only when now >= ULID timestamp + the current
+// Cleanup decides deletability on the SAME basis as the request path: the
+// request path computes expiry from the ULID timestamp plus the CURRENT
+// retention policy (Policy.ExpiryAt), so cleanup must not delete by the
+// row's STORED expires_at alone (computed under the retention in effect at
+// insert). After an allowed retention increase (400→500 days; the addendum
+// permits lengthening only), a stored-expiry delete could remove a completed
+// row the current policy still considers valid — a retry would then find no
+// record and re-enter the handler path, duplicating writes/provider calls
+// (violating ADR-0011 no-reexecution). Cleanup therefore decides on the
+// same basis as the request path: a row is deleted only when now >= ULID timestamp + the current
 // IdempotencyRetention, so it NEVER deletes a row still valid under the
 // current configured policy, even when the stored expires_at has passed.
 //
@@ -283,9 +278,8 @@ func (s *Store) MarkRecoveryRequired(ctx context.Context, scope Scope, keyText s
 // whose variable-width fractional seconds make lexicographic order differ
 // from chronological order within one second: "...00Z" (no fraction) sorts
 // AFTER "...00.5Z" because 'Z' > '.', so a SQL `expires_at <= ?` filter can
-// misclassify rows within one second (P2-001 review round 1, F4; the same
-// defect class the P1-004 review round 3 F2 fix addressed in the OIDC
-// flow-state janitor). The SQL pre-filter therefore uses a bound one second
+// misclassify rows within one second. The SQL pre-filter therefore uses a
+// bound one second
 // in the future — a guaranteed superset of the deletable rows for
 // well-formed records: stored expires_at = ULID timestamp + the retention in
 // effect at insert, retention may only lengthen, so a deletable row (current
@@ -323,10 +317,10 @@ func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error
 			// failure rather than silently deleting or keeping the row.
 			return 0, storageError("parse idempotency record key", err)
 		}
-		// Finding C: decide on the CURRENT policy basis, exactly like the
-		// request path. A row still valid under the current configured
-		// policy is never deleted, even when its stored expires_at (written
-		// under an older, shorter retention) has already passed.
+		// Decide on the CURRENT policy basis, exactly like the request
+		// path. A row still valid under the current configured policy is
+		// never deleted, even when its stored expires_at (written under an
+		// older, shorter retention) has already passed.
 		if now.Before(keyULID.Timestamp().Add(s.policy.IdempotencyRetention)) {
 			continue
 		}

@@ -76,32 +76,32 @@ var tokenPattern = regexp.MustCompile(`^r1_[A-Za-z0-9_-]{43}$`)
 // sha256HexPattern matches a "sha256:"-prefixed lowercase hex digest.
 var sha256HexPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// Operation identifiers (ADR-0010 grammar). Operation binding is EXACT
-// (P4-003 coordinator ruling, recorded in ADR-0053): per ADR-0016 ("An
-// exact-replace receipt binds: operation `applyExactReplace`…") and DFF-004
-// ("Bind the receipt to operation"), a receipt binds the single precise
-// operation it authorizes and NEVER authorizes a different flow. A preview
-// issuance binds the APPLY operation it authorizes (ADR-0016 wording); the
-// preview operationIds scope the preview REQUEST under API-008 and are never
-// bound into a receipt. Cross-flow consumption (for example a diff-preview
-// receipt presented to a copy or exact-replace apply) is 409 receipt_stale.
+// Operation identifiers (ADR-0010 grammar, ADR-0016 bindings). Every value
+// below is the EXACT operationId registered in api/openapi/v1/openapi.json.
 //
-// P4-003 fix-round ruling 1: the OpenAPI registry wins. Every constant value
-// below is the EXACT operationId registered in api/openapi/v1/openapi.json
-// (ADR-0011 requires exact OpenAPI operationIds), verified against the
-// registry on 2026-12-23:
+// A receipt binds exactly one operation from the CLOSED BINDABLE SET
+// (ADR-0016, DFF-004; coordinator ruling R-R, recorded in ADR-0053):
 //
-//   - diff-preview:          "previewDiff"          POST /v1/applications/{applicationSlug}/diffs:preview
-//   - copy-preview:          "previewPreviousCopy"  POST /v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:preview
-//   - copy-apply:            "applyPreviousCopy"    POST /v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:apply
-//   - exact-replace-preview: "previewExactReplace"  POST /v1/applications/{applicationSlug}/environments/{environmentSlug}/exact-replace:preview
-//   - exact-replace-apply:   "applyExactReplace"    POST /v1/applications/{applicationSlug}/environments/{environmentSlug}/exact-replace:apply
+//	{previewDiff, applyPreviousCopy, applyExactReplace}
 //
-// The Go identifier names are unchanged from P4-003 (renaming them would
-// break the integration scope owned by the follow-up fix agent); the bound
-// IDENTITIES are the registered operationIds above, verbatim. The registry
-// contains every operation the receipt flows need, so no operationId was
-// added to openapi.json.
+// previewDiff has a DUAL ROLE: it is the diff-preview REQUEST operation
+// (POST .../diffs:preview, scoped under API-008 like every request) AND the
+// bound operation of diff-review receipts — the receipt a diff preview
+// issues authorizes the diff-review presentation flows (paginated
+// value/key pages and the full export), never a copy or exact-replace
+// apply. A preview issuance for copy or exact-replace binds the APPLY
+// operation it authorizes (applyPreviousCopy / applyExactReplace), per
+// ADR-0016 ("An exact-replace receipt binds: operation applyExactReplace…").
+//
+// The remaining registered operationIds are REQUEST-ONLY API-008 scopes —
+// they scope the preview REQUEST under API-008 and are NEVER bound into a
+// receipt:
+//
+//	{previewPreviousCopy, previewExactReplace}
+//
+// Operation binding is EXACT: a receipt authorizes only the single precise
+// operation it binds, and cross-flow consumption (for example a diff-review
+// receipt presented to a copy apply) is 409 receipt_stale.
 const (
 	// OperationApplyExactReplace is the operation an exact-replace receipt
 	// binds and authorizes (DFF-007, ADR-0016). Exact-replace receipts have
@@ -109,37 +109,35 @@ const (
 	// desired-payload SHA-256. Value = registered operationId
 	// "applyExactReplace" (exact-replace:apply).
 	OperationApplyExactReplace = "applyExactReplace"
-	// OperationApplyCopy is the operation a copy receipt binds and
+	// OperationApplyPreviousCopy is the operation a copy receipt binds and
 	// authorizes (DFF-003). Copy receipts bind the immediate-predecessor
 	// source/target revisions and never contain a desired-payload hash.
 	// Value = registered operationId "applyPreviousCopy"
-	// (copy-previous:apply) — ruling 1; it was "applyCopy" at P4-003, which
-	// the OpenAPI registry does not register.
-	OperationApplyCopy = "applyPreviousCopy"
-	// OperationDiffPreview is the operation a directional diff-review
-	// receipt binds and authorizes (DFF-004): diff-review consumption. It
-	// never authorizes a copy or exact-replace apply. Value = registered
-	// operationId "previewDiff" (diffs:preview) — ruling 1; it was
-	// "diffPreview" at P4-003, which the registry does not register.
-	OperationDiffPreview = "previewDiff"
+	// (copy-previous:apply).
+	OperationApplyPreviousCopy = "applyPreviousCopy"
+	// OperationPreviewDiff is the diff-preview request operationId (POST
+	// .../diffs:preview) AND — its dual role — the operation a diff-review
+	// receipt binds and authorizes (DFF-004): the receipt issued by a diff
+	// preview authorizes the diff-review presentation flows (paginated
+	// pages, full export), never a copy or exact-replace apply. Value =
+	// registered operationId "previewDiff".
+	OperationPreviewDiff = "previewDiff"
 	// OperationPreviewExactReplace is the exact-replace PREVIEW request
-	// operationId — the API-008 uniqueness scope of the preview request
+	// operationId — a request-only API-008 scope of the preview request
 	// itself. It is never bound into a receipt: the preview issuance binds
 	// OperationApplyExactReplace, the apply operation it authorizes. Value =
 	// registered operationId "previewExactReplace" (exact-replace:preview).
 	OperationPreviewExactReplace = "previewExactReplace"
-	// OperationPreviewCopy is the copy PREVIEW request operationId — the
-	// API-008 uniqueness scope of the preview request itself. It is never
-	// bound into a receipt: the preview issuance binds OperationApplyCopy.
-	// Value = registered operationId "previewPreviousCopy"
-	// (copy-previous:preview) — ruling 1; it was "previewCopy" at P4-003.
-	OperationPreviewCopy = "previewPreviousCopy"
+	// OperationPreviewPreviousCopy is the copy PREVIEW request operationId —
+	// a request-only API-008 scope of the preview request itself. It is never
+	// bound into a receipt: the preview issuance binds
+	// OperationApplyPreviousCopy. Value = registered operationId
+	// "previewPreviousCopy" (copy-previous:preview).
+	OperationPreviewPreviousCopy = "previewPreviousCopy"
 )
 
 // Sentinel errors. Callers classify them with errors.Is; the HTTP layer maps
-// them to the stable contract error codes via the Error Status/Code fields
-// (P4-003 fix round: the former comment referenced nonexistent
-// Error.HTTPStatus/HTTPCode fields).
+// them to the stable contract error codes via the Error Status/Code fields.
 var (
 	// ErrInvalidToken reports a malformed or unknown receipt token (400
 	// invalid_receipt).
@@ -149,14 +147,15 @@ var (
 	// applies even when the metadata row is retained beyond expiry.
 	ErrExpired = errors.New("receipts: receipt expired")
 	// ErrStale reports a receipt whose bindings no longer match the current
-	// state (409 receipt_stale): a revision, scope, operation, target, or
-	// change-count mismatch detected at first-time apply revalidation.
+	// state (409 receipt_stale): a revision, scope, operation, target,
+	// validity-interval, or change-count mismatch detected at first-time
+	// apply revalidation.
 	ErrStale = errors.New("receipts: receipt stale")
 	// ErrHashMismatch reports a desired-payload or change-set hash mismatch
 	// against the receipt's bound hashes (409 receipt_hash_mismatch per the
-	// normative docs/contract/error-codes-v1.json registry — P4-003 fix-round
-	// ruling 2). Split from ErrStale so the HTTP layer maps the two
-	// rejections to their distinct registered codes.
+	// normative docs/contract/error-codes-v1.json registry). Split from
+	// ErrStale so the HTTP layer maps the two rejections to their distinct
+	// registered codes.
 	ErrHashMismatch = errors.New("receipts: receipt hash mismatch")
 	// ErrAlreadyConsumed reports a receipt that was already consumed by a
 	// completed apply (409 receipt_stale). A completed API-008 retry replays
@@ -165,8 +164,9 @@ var (
 	// ErrInvalidBinding reports a malformed receipt binding at issuance
 	// (400 validation_failed — the registry-valid code; invalid_argument is
 	// CLI-local and forbidden on the /v1 wire per error-codes-v1.json): an
-	// empty required field, a hash outside the sha256: hex shape, or a
-	// namespace-revision map that does not exactly cover the scope.
+	// empty required field, a hash outside the sha256: hex shape, a
+	// duplicate or non-canonical scope entry, or a namespace-revision map
+	// that does not exactly cover the scope.
 	ErrInvalidBinding = errors.New("receipts: invalid receipt binding")
 	// ErrStorageUnavailable marks an infrastructure failure in the storage
 	// layer (mapped to 503 database_unavailable by the HTTP layer). Driver
@@ -199,15 +199,15 @@ func ExpiredError(err error) error { return newError(409, "receipt_expired", err
 // StaleError maps err to 409 receipt_stale.
 func StaleError(err error) error { return newError(409, "receipt_stale", err) }
 
-// HashMismatchError maps err to 409 receipt_hash_mismatch (P4-003 fix-round
-// ruling 2: desired-payload and change-set hash mismatches use the
-// registered receipt_hash_mismatch entry, not receipt_stale).
+// HashMismatchError maps err to 409 receipt_hash_mismatch (desired-payload
+// and change-set hash mismatches use the registered receipt_hash_mismatch
+// entry, not receipt_stale).
 func HashMismatchError(err error) error { return newError(409, "receipt_hash_mismatch", err) }
 
 // ValidationFailedError maps err to 400 validation_failed — the
-// registry-valid code for package-level issuance rejections (P4-003
-// fix-round ruling 2: invalid_argument is CLI-local and forbidden on the
-// /v1 wire, so agent B's HTTP mapper can map this correctly).
+// registry-valid code for package-level issuance rejections (invalid_argument
+// is CLI-local and forbidden on the /v1 wire, so the HTTP layer maps this
+// correctly).
 func ValidationFailedError(err error) error { return newError(400, "validation_failed", err) }
 
 // DB is the storage contract the store runs against: the neutral
@@ -237,10 +237,11 @@ type ChangeCounts struct {
 // first-time apply inside the apply transaction.
 type Binding struct {
 	// Operation is the receipt's operation identity: the single precise
-	// operation the receipt authorizes (EXACT binding, P4-003 ruling /
-	// ADR-0053). A preview issuance binds the apply operation it authorizes
-	// (OperationApplyExactReplace or OperationApplyCopy); a diff review binds
-	// OperationDiffPreview. Preview request operationIds are never bound.
+	// operation the receipt authorizes (EXACT binding, ADR-0053). A preview
+	// issuance binds the apply operation it authorizes
+	// (OperationApplyExactReplace or OperationApplyPreviousCopy); a diff
+	// review binds OperationPreviewDiff. Request-only preview operationIds
+	// are never bound.
 	Operation string
 	// ApplicationSlug is the application the receipt scopes.
 	ApplicationSlug string
@@ -252,8 +253,8 @@ type Binding struct {
 	// revision").
 	SourceEnvironment string
 	// ScopeNamespaces is the complete ASCII-sorted namespace set. It may be
-	// EMPTY for zero-namespace applications (DOM-003, P4-003 fix-round
-	// ruling 4); the namespace-revision map must then be empty too.
+	// EMPTY for zero-namespace applications (DOM-003); the namespace-revision
+	// map must then be empty too.
 	ScopeNamespaces []string
 	// ScopeLocales is the complete application-ordered locale list.
 	ScopeLocales []string
@@ -264,8 +265,8 @@ type Binding struct {
 	SourceContentRevision string
 	// NamespaceContentRevisions maps each relevant namespace slug to its
 	// content revision, serialized canonically for storage. Its keys must
-	// equal the ScopeNamespaces set exactly (finding E; empty map iff the
-	// scope is empty, ruling 4).
+	// equal the ScopeNamespaces set exactly (empty map iff the scope is
+	// empty).
 	NamespaceContentRevisions map[string]string
 	// StructureRevision is the application structure revision (DOM-011).
 	StructureRevision string
@@ -283,12 +284,12 @@ type Binding struct {
 // covers the scope namespace set, and the exact-replace/copy source and
 // desired-payload rules hold.
 //
-// P4-003 fix-round ruling 4: an EMPTY namespace scope is valid (DOM-003
-// permits zero-namespace applications); issuance accepts it and produces a
-// valid empty review receipt. The namespace-revision map must then be empty
-// too. Finding E: the map keys must equal the scope namespace set EXACTLY —
-// nil, empty, incomplete, or unrelated maps are rejected at issuance
-// (ADR-0016 requires every relevant target-namespace content revision).
+// An EMPTY namespace scope is valid (DOM-003 permits zero-namespace
+// applications); issuance accepts it and produces a valid empty review
+// receipt. The namespace-revision map must then be empty too. The map keys
+// must equal the scope namespace set EXACTLY — nil, empty, incomplete, or
+// unrelated maps are rejected at issuance (ADR-0016 requires every relevant
+// target-namespace content revision).
 func (b Binding) Validate() error {
 	if b.Operation == "" {
 		return fmt.Errorf("%w: operation is required", ErrInvalidBinding)
@@ -299,11 +300,24 @@ func (b Binding) Validate() error {
 	if b.TargetEnvironment == "" {
 		return fmt.Errorf("%w: target environment is required", ErrInvalidBinding)
 	}
-	// Ruling 4: empty ScopeNamespaces is VALID (zero-namespace
+	// Ruling 4 (ADR-0053): empty ScopeNamespaces is VALID (zero-namespace
 	// applications, DOM-003). ScopeLocales stays required: DOM-003 requires
 	// at least one language at application creation.
 	if len(b.ScopeLocales) == 0 {
 		return fmt.Errorf("%w: scope locales are required", ErrInvalidBinding)
+	}
+	// Scope entries must be unique and in canonical form (coordinator ruling
+	// R-J, recorded in ADR-0053; receipt-v1.schema.json requires uniqueItems
+	// for both lists). The namespace set's canonical form is ascending ASCII
+	// order — the same order NamespaceSlugs.Slugs() produces — and the locale
+	// list keeps its application order. Duplicates are rejected outright: a
+	// length-only cover check would let ["admin","admin"] with revisions
+	// {"admin":"3","app":"42"} pass as if the map covered the scope.
+	if !strictlyAscending(b.ScopeNamespaces) {
+		return fmt.Errorf("%w: scope namespaces must be unique and in ascending ASCII order, got %v", ErrInvalidBinding, b.ScopeNamespaces)
+	}
+	if !uniqueStrings(b.ScopeLocales) {
+		return fmt.Errorf("%w: scope locales must be unique, got %v", ErrInvalidBinding, b.ScopeLocales)
 	}
 	if b.TargetContentRevision == "" {
 		return fmt.Errorf("%w: target content revision is required", ErrInvalidBinding)
@@ -314,10 +328,9 @@ func (b Binding) Validate() error {
 	if !sha256HexPattern.MatchString(b.ChangeSetHash) {
 		return fmt.Errorf("%w: change-set hash %q", ErrInvalidBinding, b.ChangeSetHash)
 	}
-	// Finding E: NamespaceContentRevisions must bind EXACTLY the scope
-	// namespace set — every relevant target-namespace content revision
-	// (ADR-0016), no more, no less. Empty scope (ruling 4) requires an
-	// empty map.
+	// NamespaceContentRevisions must bind EXACTLY the scope namespace set —
+	// every relevant target-namespace content revision (ADR-0016), no more,
+	// no less. An empty scope requires an empty map.
 	if len(b.ScopeNamespaces) == 0 {
 		if len(b.NamespaceContentRevisions) != 0 {
 			return fmt.Errorf("%w: empty namespace scope requires empty namespace content revisions, got %d entries", ErrInvalidBinding, len(b.NamespaceContentRevisions))
@@ -336,10 +349,10 @@ func (b Binding) Validate() error {
 			}
 		}
 	}
-	// Operation binding is EXACT (P4-003 ruling, ADR-0053): the bound
-	// operation selects the binding rules below and is the only operation the
-	// receipt ever authorizes. The bindable set is closed — preview request
-	// operationIds and unknown operations are rejected at issuance.
+	// Operation binding is EXACT: the bound operation selects the binding
+	// rules below and is the only operation the receipt ever authorizes. The
+	// bindable set is closed — request-only preview operationIds and unknown
+	// operations are rejected at issuance.
 	switch b.Operation {
 	case OperationApplyExactReplace:
 		// Exact-replace receipts bind a desired-payload hash and have NO
@@ -350,7 +363,7 @@ func (b Binding) Validate() error {
 		if !sha256HexPattern.MatchString(b.DesiredPayloadHash) {
 			return fmt.Errorf("%w: exact-replace desired-payload hash %q", ErrInvalidBinding, b.DesiredPayloadHash)
 		}
-	case OperationApplyCopy, OperationDiffPreview:
+	case OperationApplyPreviousCopy, OperationPreviewDiff:
 		// Copy/diff receipts bind a source and have NO desired-payload hash
 		// (ADR-0016 "Payload and receipt bindings").
 		if b.SourceEnvironment == "" {
@@ -362,12 +375,37 @@ func (b Binding) Validate() error {
 		if b.DesiredPayloadHash != "" {
 			return fmt.Errorf("%w: copy/diff receipts never contain a desired-payload hash", ErrInvalidBinding)
 		}
-	case OperationPreviewExactReplace, OperationPreviewCopy:
-		return fmt.Errorf("%w: operation %q is a preview request operation (API-008 scope of the preview request), never a receipt binding; a preview issuance binds the apply operation it authorizes", ErrInvalidBinding, b.Operation)
+	case OperationPreviewExactReplace, OperationPreviewPreviousCopy:
+		return fmt.Errorf("%w: operation %q is a request-only preview operation (API-008 scope of the preview request), never a receipt binding; a preview issuance binds the operation it authorizes", ErrInvalidBinding, b.Operation)
 	default:
 		return fmt.Errorf("%w: unknown receipt operation %q", ErrInvalidBinding, b.Operation)
 	}
 	return nil
+}
+
+// strictlyAscending reports whether values are strictly increasing — unique
+// and in canonical ascending ASCII order (coordinator ruling R-J). An empty
+// or single-element list is trivially canonical.
+func strictlyAscending(values []string) bool {
+	for i := 1; i < len(values); i++ {
+		if values[i-1] >= values[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// uniqueStrings reports whether values contains no duplicate entries
+// (receipt-v1.schema.json uniqueItems, coordinator ruling R-J).
+func uniqueStrings(values []string) bool {
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			return false
+		}
+		seen[value] = struct{}{}
+	}
+	return true
 }
 
 // Record is one durable receipt_records row. The raw token is never part of
@@ -437,10 +475,9 @@ func parseTimestamp(value string) (time.Time, error) {
 }
 
 // storageError wraps a storage-layer failure with ErrStorageUnavailable.
-// The driver error is wrapped with %w (P4-003 fix-round ruling 2), so
-// errors.Is/As root-cause mapping works and the HTTP layer can still
-// distinguish the failure as 503 database_unavailable via
-// ErrStorageUnavailable.
+// The driver error is wrapped with %w, so errors.Is/As root-cause mapping
+// works and the HTTP layer can still distinguish the failure as 503
+// database_unavailable via ErrStorageUnavailable.
 func storageError(op string, err error) error {
 	return fmt.Errorf("%w: %s: %w", ErrStorageUnavailable, op, err)
 }

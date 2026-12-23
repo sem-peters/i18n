@@ -163,7 +163,7 @@ func TestValidateLegacyStoredBindingRevalidation(t *testing.T) {
 			name      string
 			operation string
 		}{
-			{"preview request operationId bound (forbidden)", OperationPreviewCopy},
+			{"preview request operationId bound (forbidden)", OperationPreviewPreviousCopy},
 			{"legacy pre-fix operation value applyCopy (unregistered)", "applyCopy"},
 			{"legacy pre-fix operation value diffPreview (unregistered)", "diffPreview"},
 			{"unknown operation", "totallyUnknownOp"},

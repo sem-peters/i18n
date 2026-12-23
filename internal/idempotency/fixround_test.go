@@ -143,7 +143,18 @@ func TestCleanupExpiredRetentionIncrease_API008(t *testing.T) {
 
 		// After the boundary (row already gone): still 410, still no
 		// re-execution — expiry derives from the ULID, not row presence.
+		// The after-expiry leg also INVOKES cleanup (coordinator ruling
+		// R-K(4), recorded in ADR-0053): cleanup at a now past the current
+		// policy expiry removes nothing further (the row is already gone)
+		// and must not resurrect or re-execute anything.
 		fixture.clock.Set(expiry500.Add(time.Hour))
+		removed, err = service500.Store().CleanupExpired(ctx, fixture.clock.Now())
+		if err != nil {
+			t.Fatalf("CleanupExpired(after): %v", err)
+		}
+		if removed != 0 {
+			t.Errorf("cleanup after the boundary removed %d, want 0 (row already deleted at the boundary)", removed)
+		}
 		_, err = service500.Do(ctx, request, handler)
 		if !errors.As(err, &contractErr) || contractErr.Status != 410 {
 			t.Errorf("post-expiry error = %v, want 410", err)
@@ -154,41 +165,47 @@ func TestCleanupExpiredRetentionIncrease_API008(t *testing.T) {
 	})
 }
 
-// ---- finding D: receipt-aware no-body envelope hashing ----
+// ---- finding D / rulings R-M+R-S: receipt-aware envelope hashing ----
 
-// TestHashNoBodyEnvelopeWithReceipt_API008 proves the finding-D fix at the
-// constructor level: no-body operations (copy apply) with different receipt
-// tokens produce DIFFERENT payload hashes (the former HashNoBodyEnvelope
-// trap made them identical, so a same-key retry presenting a different
-// receipt replayed instead of returning 409), while an empty receipt
-// preserves the receipt-less hash byte-for-byte (existing records still
-// replay; the published fixtures remain valid).
+// TestHashNoBodyEnvelopeWithReceipt_API008 proves the receipt-aware no-body
+// constructor at the constructor level (coordinator rulings R-M/R-S, recorded
+// in ADR-0053): on a TRULY no-body operation, different receipt tokens
+// produce DIFFERENT payload hashes (a same-key retry presenting a different
+// receipt is 409 idempotency_payload_mismatch, not a silent replay), while an
+// empty receipt preserves the receipt-less hash byte-for-byte (existing
+// records still replay; the published fixtures remain valid). The
+// body-carrying apply operations are REJECTED by this helper — they must hash
+// their canonical bodies with HashBodyEnvelopeWithReceipt (R-M) — and an
+// invalid receipt grammar is rejected.
 func TestHashNoBodyEnvelopeWithReceipt_API008(t *testing.T) {
 	t.Parallel()
-	const route = "/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:apply"
-	path := map[string]string{"applicationSlug": "acme", "environmentSlug": "prod"}
+	const route = "/v1/applications/{applicationSlug}/diffs:preview/pages"
+	path := map[string]string{"applicationSlug": "acme"}
 	receiptA := "r1_" + strings.Repeat("A", 43)
 	receiptB := "r1_" + strings.Repeat("B", 43)
+	// A truly no-body operation: the diff-review presentation page request
+	// carries the receipt capability but no request body.
+	const operation = "previewDiff"
 
-	hashA, err := HashNoBodyEnvelopeWithReceipt("applyPreviousCopy", "application:acme", "POST", route, path, nil, receiptA)
+	hashA, err := HashNoBodyEnvelopeWithReceipt(operation, "application:acme", "POST", route, path, nil, receiptA)
 	if err != nil {
 		t.Fatalf("HashNoBodyEnvelopeWithReceipt(A): %v", err)
 	}
-	hashB, err := HashNoBodyEnvelopeWithReceipt("applyPreviousCopy", "application:acme", "POST", route, path, nil, receiptB)
+	hashB, err := HashNoBodyEnvelopeWithReceipt(operation, "application:acme", "POST", route, path, nil, receiptB)
 	if err != nil {
 		t.Fatalf("HashNoBodyEnvelopeWithReceipt(B): %v", err)
 	}
-	hashNone, err := HashNoBodyEnvelope("applyPreviousCopy", "application:acme", "POST", route, path, nil)
+	hashNone, err := HashNoBodyEnvelope(operation, "application:acme", "POST", route, path, nil)
 	if err != nil {
 		t.Fatalf("HashNoBodyEnvelope: %v", err)
 	}
-	hashEmpty, err := HashNoBodyEnvelopeWithReceipt("applyPreviousCopy", "application:acme", "POST", route, path, nil, "")
+	hashEmpty, err := HashNoBodyEnvelopeWithReceipt(operation, "application:acme", "POST", route, path, nil, "")
 	if err != nil {
 		t.Fatalf("HashNoBodyEnvelopeWithReceipt(empty): %v", err)
 	}
 
 	if hashA == hashB {
-		t.Error("different receipts produced the SAME payload hash — the finding-D trap")
+		t.Error("different receipts produced the SAME payload hash — the receipt must be hashed in")
 	}
 	if hashA == hashNone {
 		t.Error("receipt-bearing hash equals the receipt-less hash — the receipt is not hashed in")
@@ -197,7 +214,7 @@ func TestHashNoBodyEnvelopeWithReceipt_API008(t *testing.T) {
 		t.Errorf("empty receipt hash = %q, want the receipt-less hash %q (existing records must still replay)", hashEmpty, hashNone)
 	}
 	// Determinism.
-	hashA2, err := HashNoBodyEnvelopeWithReceipt("applyPreviousCopy", "application:acme", "POST", route, path, nil, receiptA)
+	hashA2, err := HashNoBodyEnvelopeWithReceipt(operation, "application:acme", "POST", route, path, nil, receiptA)
 	if err != nil {
 		t.Fatalf("HashNoBodyEnvelopeWithReceipt(A) again: %v", err)
 	}
@@ -205,27 +222,40 @@ func TestHashNoBodyEnvelopeWithReceipt_API008(t *testing.T) {
 		t.Errorf("hash not deterministic: %q vs %q", hashA2, hashA)
 	}
 	// Invalid receipt grammar is rejected.
-	if _, err := HashNoBodyEnvelopeWithReceipt("applyPreviousCopy", "application:acme", "POST", route, path, nil, "not-a-receipt"); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := HashNoBodyEnvelopeWithReceipt(operation, "application:acme", "POST", route, path, nil, "not-a-receipt"); !errors.Is(err, ErrInvalidRequest) {
 		t.Errorf("invalid receipt error = %v, want ErrInvalidRequest", err)
+	}
+	// R-M: the body-carrying apply operations are rejected by the
+	// receipt-aware no-body helper — they must use
+	// HashBodyEnvelopeWithReceipt. The generic receipt-less
+	// HashNoBodyEnvelope path stays open for pre-receipt fixtures (the P2-001
+	// write_idempotency suite's applyExactReplace fixture cases).
+	for _, applyOp := range []string{"applyPreviousCopy", "applyExactReplace"} {
+		if _, err := HashNoBodyEnvelopeWithReceipt(applyOp, "application:acme", "POST", route, path, nil, receiptA); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("HashNoBodyEnvelopeWithReceipt(%q) error = %v, want ErrInvalidRequest (apply flows must hash their canonical body)", applyOp, err)
+		}
+		if _, err := HashNoBodyEnvelope(applyOp, "application:acme", "POST", route, path, nil); err != nil {
+			t.Errorf("HashNoBodyEnvelope(%q) error = %v, want success (generic receipt-less path stays open for fixtures)", applyOp, err)
+		}
 	}
 	// The receipt-less localLogout vector is untouched (pinned separately by
 	// TestHashNoBodyEnvelopeLocalLogout_API008 against the contract fixture).
 }
 
-// TestDoNoBodyReceiptPayloadMismatch_API008 proves the finding-D fix end to
-// end on both backends: a same-key retry presenting a DIFFERENT receipt
-// token (hashed via the receipt-aware no-body constructor) is 409
-// idempotency_payload_mismatch and never re-executes, while the same receipt
-// replays.
+// TestDoNoBodyReceiptPayloadMismatch_API008 proves end to end on both
+// backends that a same-key retry presenting a DIFFERENT receipt token on a
+// truly no-body operation (hashed via the receipt-aware no-body constructor)
+// is 409 idempotency_payload_mismatch and never re-executes, while the same
+// receipt replays.
 func TestDoNoBodyReceiptPayloadMismatch_API008(t *testing.T) {
 	t.Parallel()
 	forEachBackend(t, func(t *testing.T, handle *contract.Handle) {
 		fixture := newTestFixture(t, handle)
 		ctx := context.Background()
-		scope := testScope("user:u1", "applyPreviousCopy", "application:acme")
+		scope := testScope("user:u1", "previewDiff", "application:acme")
 		key := fixture.nextKey(t)
-		const route = "/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:apply"
-		path := map[string]string{"applicationSlug": "acme", "environmentSlug": "prod"}
+		const route = "/v1/applications/{applicationSlug}/diffs:preview/pages"
+		path := map[string]string{"applicationSlug": "acme"}
 		receiptA := "r1_" + strings.Repeat("A", 43)
 		receiptB := "r1_" + strings.Repeat("B", 43)
 

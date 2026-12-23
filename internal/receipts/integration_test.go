@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sempeters/i18n/internal/canonical"
 	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/storage/contract"
 	"github.com/sempeters/i18n/internal/testutil"
@@ -91,7 +91,7 @@ func (f *integrationFixture) nextKey(t *testing.T) string {
 // change-set hash.
 func copyBinding() Binding {
 	return Binding{
-		Operation:                 OperationApplyCopy,
+		Operation:                 OperationApplyPreviousCopy,
 		ApplicationSlug:           "acme",
 		TargetEnvironment:         "prod",
 		SourceEnvironment:         "dev",
@@ -107,32 +107,53 @@ func copyBinding() Binding {
 }
 
 // copyApplyRequest builds the API-008 request for one copy apply presenting
-// one receipt token. Per ADR-0011 section 2 the exact receipt token is
-// hashed into the canonical envelope under "receipt", so changing receipts
-// changes the payload hash.
+// one receipt token. Per ADR-0016 the apply carries its canonical
+// copy-apply-v1 request body AND the X-I18N-Receipt token, and both are
+// hashed into the envelope (the receipt under "receipt"): apply flows hash
+// their canonical bodies with HashBodyEnvelopeWithReceipt, never as no-body
+// (coordinator ruling R-M, recorded in ADR-0053), so changing the receipt or
+// the body changes the payload hash.
 func copyApplyRequest(t *testing.T, key, token string) idempotency.Request {
 	t.Helper()
 	scope := idempotency.Scope{
 		Subject:          "user:u1",
-		Operation:        OperationApplyCopy,
+		Operation:        OperationApplyPreviousCopy,
 		ApplicationScope: "application:acme",
 	}
-	hash, err := idempotency.HashEnvelope(idempotency.Envelope{
-		Operation:        scope.Operation,
-		ApplicationScope: scope.ApplicationScope,
-		Target: idempotency.Target{
-			Method: "POST",
-			// The registered OpenAPI route template (ruling 1: the
-			// registry wins) — copy-previous:apply.
-			Route:  "/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:apply",
-			Path:   map[string]string{"applicationSlug": "acme", "environmentSlug": "prod"},
-			Query:  map[string][]string{},
-		},
-		Body:    idempotency.NoBody(),
-		Receipt: token,
+	// The canonical copy-apply-v1.schema.json request body: schemaVersion,
+	// kind, and the original revision/hash bindings. Its values mirror
+	// copyBinding() so the simulated apply presents a coherent request.
+	rawBody, err := canonical.Marshal(map[string]any{
+		"schemaVersion":         1,
+		"kind":                  "copy-apply",
+		"sourceContentRevision": "7",
+		"targetContentRevision": "42",
+		"structureRevision":     "5",
+		"changeSetHash":         "sha256:" + strings.Repeat("a", 64),
 	})
 	if err != nil {
-		t.Fatalf("HashEnvelope: %v", err)
+		t.Fatalf("canonical.Marshal: %v", err)
+	}
+	bodyHash, err := idempotency.HashCanonicalJSONBody(rawBody)
+	if err != nil {
+		t.Fatalf("HashCanonicalJSONBody: %v", err)
+	}
+	hash, err := idempotency.HashBodyEnvelopeWithReceipt(
+		scope.Operation,
+		scope.ApplicationScope,
+		"POST",
+		"/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:apply",
+		map[string]string{"applicationSlug": "acme", "environmentSlug": "prod"},
+		map[string][]string{},
+		idempotency.Body{
+			MediaType:     idempotency.MediaTypeCanonicalJSON,
+			SchemaVersion: 1,
+			PayloadSHA256: bodyHash,
+		},
+		token,
+	)
+	if err != nil {
+		t.Fatalf("HashBodyEnvelopeWithReceipt: %v", err)
 	}
 	request, err := idempotency.NewRequest(scope, key, hash)
 	if err != nil {
@@ -180,7 +201,7 @@ func makeApplyHandler(f *integrationFixture, token string, executions *int64) id
 			return idempotency.Outcome{}, err
 		}
 		current := Validation{
-			Operation:                 OperationApplyCopy,
+			Operation:                 OperationApplyPreviousCopy,
 			ApplicationSlug:           "acme",
 			TargetEnvironment:         "prod",
 			SourceEnvironment:         "dev",
@@ -306,9 +327,20 @@ func TestCompletedReplayPrecedesReceiptStaleChecks(t *testing.T) {
 }
 
 // TestConcurrentRetriesSingleFlightWithReceipt proves concurrent same-key
-// retries single-flight on both backends: exactly one execution validates
-// and consumes the receipt, every other caller waits and replays the
-// original result.
+// retries single-flight on both backends with INDEPENDENT idempotency
+// service instances per caller (coordinator rulings R-B and R-K(1), recorded
+// in ADR-0053): the durable record — not a process-local in-flight map —
+// elects the leader, and every other caller WAITS on the durable record with
+// a bounded poll and then replays the original status and summary.
+//
+// The test is deterministic: the leader starts first and signals from inside
+// its handler (so the durable running record is committed before any waiter
+// starts — on SQLite an immediate write transaction would otherwise make a
+// racing waiter's leader-election insert block on the writer lock), every
+// waiter's poll timer is armed on the shared manual clock
+// (WaitForSleepers — no wall-clock polling), and one clock advance wakes all
+// waiters after the leader's commit. All collects are bounded selects; there
+// is no unbounded Wait.
 func TestConcurrentRetriesSingleFlightWithReceipt(t *testing.T) {
 	t.Parallel()
 	forEachBackend(t, func(t *testing.T, handle *contract.Handle) {
@@ -324,51 +356,117 @@ func TestConcurrentRetriesSingleFlightWithReceipt(t *testing.T) {
 		request := copyApplyRequest(t, key, token)
 
 		const callers = 8
+		// One INDEPENDENT idempotency service per caller: no shared
+		// in-flight map, so the durable record coordinates everything
+		// (R-B/R-K(1)).
+		newService := func() *idempotency.Service {
+			svc, err := idempotency.NewService(handle.DB, handle.Backend, idempotency.DefaultPolicy(),
+				idempotency.WithServiceClock(fixture.clock.Now),
+				idempotency.WithServiceSleep(fixture.clock.Sleep))
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			return svc
+		}
+
 		release := make(chan struct{})
+		entered := make(chan struct{}, callers)
 		var executions int64
-		var replays int64
-		var failures int64
 		apply := makeApplyHandler(fixture, token, &executions)
-		// The leader blocks before doing any work so every other caller
-		// piles up as a single-flight waiter; the execution counter inside
-		// apply proves exactly one execution runs.
+		// The election winner blocks inside its handler until the test
+		// releases it; exactly one caller ever reaches the handler.
 		handler := func(txCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
+			entered <- struct{}{}
 			<-release
 			return apply(txCtx, tx)
 		}
-		var wg sync.WaitGroup
-		wg.Add(callers)
-		for i := 0; i < callers; i++ {
-			go func() {
-				defer wg.Done()
-				result, err := fixture.idem.DoTx(bg, request, handler)
-				if err != nil {
-					atomic.AddInt64(&failures, 1)
-					t.Errorf("DoTx: %v", err)
-					return
-				}
-				if result.Replayed {
-					atomic.AddInt64(&replays, 1)
-				}
-			}()
+
+		type outcome struct {
+			result idempotency.Result
+			err    error
 		}
-		deadline := time.Now().Add(15 * time.Second)
-		for fixture.idem.WaiterCount() < callers-1 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
+		results := make(chan outcome, callers)
+		run := func(svc *idempotency.Service) {
+			result, err := svc.DoTx(bg, request, handler)
+			results <- outcome{result: result, err: err}
 		}
-		if got := fixture.idem.WaiterCount(); got != callers-1 {
-			t.Errorf("waiters = %d, want %d", got, callers-1)
+
+		// The leader starts FIRST; its handler signal proves the durable
+		// running record is committed before any waiter begins.
+		go run(newService())
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("leader did not reach its handler within 10s")
 		}
+
+		// The waiters start only now: their first read already sees the
+		// committed running record, so none of them attempts a leader-
+		// election insert (which on SQLite would block on the leader's
+		// immediate write transaction).
+		for i := 1; i < callers; i++ {
+			go run(newService())
+		}
+		// Every waiter must now be blocked in the durable-record wait with
+		// its poll timer armed on the shared manual clock. Bounded,
+		// channel-driven wait — no sleep polling.
+		waitCtx, cancel := context.WithTimeout(bg, 10*time.Second)
+		defer cancel()
+		if err := fixture.clock.WaitForSleepers(waitCtx, callers-1); err != nil {
+			t.Fatalf("waiters did not arm their durable-poll timers: %v", err)
+		}
+
+		// Release the leader: it commits the receipt consumption, the
+		// revision advance, and the completed record in ONE transaction.
 		close(release)
-		wg.Wait()
+		var first outcome
+		select {
+		case first = <-results:
+		case <-time.After(10 * time.Second):
+			t.Fatal("leader did not finish within 10s")
+		}
+		if first.err != nil {
+			t.Fatalf("leader DoTx: %v", first.err)
+		}
+		if first.result.Replayed || first.result.Status != 200 {
+			t.Fatalf("leader result = %+v, want first-execution 200", first.result)
+		}
+
+		// Every waiter's poll timer was armed at the same frozen clock
+		// instant, so ONE advance past the poll base interval wakes them
+		// all; each re-polls, observes the committed completed record, and
+		// replays the original status and summary (R-B wait-then-replay).
+		fixture.clock.Advance(time.Second)
+		replays := 0
+		for i := 0; i < callers-1; i++ {
+			select {
+			case got := <-results:
+				if got.err != nil {
+					t.Errorf("waiter DoTx: %v", got.err)
+					continue
+				}
+				if !got.result.Replayed {
+					t.Errorf("waiter result = %+v, want replay", got.result)
+					continue
+				}
+				if got.result.Status != first.result.Status || string(got.result.Summary) != string(first.result.Summary) {
+					t.Errorf("waiter replay = status %d summary %s, want the original %d %s",
+						got.result.Status, got.result.Summary, first.result.Status, first.result.Summary)
+					continue
+				}
+				replays++
+			case <-time.After(10 * time.Second):
+				t.Fatal("waiter did not replay within 10s of the clock advance")
+			}
+		}
 		if executions != 1 {
 			t.Errorf("executions = %d, want exactly 1", executions)
 		}
 		if replays != callers-1 {
 			t.Errorf("replays = %d, want %d", replays, callers-1)
 		}
-		if failures != 0 {
-			t.Errorf("failures = %d", failures)
+		if n := fixture.clock.SleeperCount(); n != 0 {
+			t.Errorf("sleepers left behind = %d, want 0 (no waiter left blocked)", n)
 		}
 		// The receipt was consumed exactly once, by the single execution.
 		record, err := fixture.receipts.Lookup(bg, token)

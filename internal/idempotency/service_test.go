@@ -957,12 +957,22 @@ func TestFollowExistingRunningRecordReRead_MAJOR2(t *testing.T) {
 	})
 }
 
-// TestFollowExistingOrphanedRunningRecord_MAJOR2 proves the MAJOR-2 fix does
-// NOT mask genuinely orphaned running records: a still-Running record with no
-// local owner and no concurrent completion must still return 503
-// recovery_required (a crashed previous run is never automatically
-// re-executed, ADR-0019 section 2).
-func TestFollowExistingOrphanedRunningRecord_MAJOR2(t *testing.T) {
+// TestFollowExistingOrphanedRunningRecord_RB proves the coordinator ruling
+// R-B semantics for a durable running record with no local in-flight owner
+// (recorded in ADR-0053): the caller WAITS on the durable record with a
+// bounded poll instead of immediately returning 503
+// idempotency_recovery_required — the owner may be executing on another
+// service instance. A wait that exceeds the configured single-flight bound
+// returns 503 idempotency_wait_timeout (Retry-After: 1); 503
+// idempotency_recovery_required is returned only when the record is DURABLY
+// in the recovery_required state (ADR-0019 section 2: recovery never
+// automatically returns to running). The handler never executes on either
+// path.
+//
+// This test replaces the former orphaned-run verdict (immediate 503
+// recovery_required for any running record with no local owner), which
+// ruling R-B overturned; the change is recorded here truthfully.
+func TestFollowExistingOrphanedRunningRecord_RB(t *testing.T) {
 	t.Parallel()
 	forEachBackend(t, func(t *testing.T, handle *contract.Handle) {
 		fixture := newTestFixture(t, handle)
@@ -991,28 +1001,65 @@ func TestFollowExistingOrphanedRunningRecord_MAJOR2(t *testing.T) {
 			t.Fatal("InsertRunning lost the leader election")
 		}
 
-		// Read the running record. No completion happens — this record is
-		// genuinely orphaned (the leader crashed).
-		stale, err := fixture.store.Get(ctx, scope, key)
+		request, err := NewRequest(scope, key, payloadHash)
 		if err != nil {
-			t.Fatalf("Get: %v", err)
+			t.Fatalf("NewRequest: %v", err)
 		}
-		if stale == nil || stale.State != StateRunning {
-			t.Fatalf("record = %+v, want StateRunning", stale)
+		executed := false
+		handler := func(ctx context.Context) (Outcome, error) {
+			executed = true
+			return okOutcome("never"), nil
 		}
 
-		request := Request{Scope: scope, KeyText: key, PayloadHash: payloadHash}
-		_, done, err := fixture.service.followExisting(ctx, request, keyULID, stale, fixture.clock.Now())
-		if !done {
-			t.Fatal("followExisting done = false, want true")
+		// The orphaned running record (no local owner, no concurrent
+		// completion): the caller WAITS on the durable record. Drive the
+		// wait deterministically — the poll timer arms on the manual clock.
+		waitDone := make(chan error, 1)
+		go func() {
+			_, err := fixture.service.Do(ctx, request, handler)
+			waitDone <- err
+		}()
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := fixture.clock.WaitForSleepers(waitCtx, 1); err != nil {
+			t.Fatalf("durable wait did not arm its poll timer: %v", err)
 		}
+		// Advance past the configured single-flight wait bound: the bounded
+		// wait expires with 503 idempotency_wait_timeout, NOT 503
+		// idempotency_recovery_required.
+		fixture.clock.Advance(fixture.service.Policy().SingleFlightWait + time.Second)
+		err = <-waitDone
 		var contractErr *Error
-		if !errors.As(err, &contractErr) || contractErr.Status != http.StatusServiceUnavailable ||
-			contractErr.Code != "idempotency_recovery_required" {
-			t.Errorf("followExisting error = %v, want 503 idempotency_recovery_required", err)
+		if !errors.As(err, &contractErr) || contractErr.Status == 0 || contractErr.Code != "idempotency_wait_timeout" {
+			t.Fatalf("wait error = %v, want 503 idempotency_wait_timeout", err)
+		}
+		if contractErr.Status != 503 || contractErr.RetryAfterSeconds != WaitTimeoutRetryAfterSeconds {
+			t.Errorf("wait error = %d retry-after %d, want 503 Retry-After %d",
+				contractErr.Status, contractErr.RetryAfterSeconds, WaitTimeoutRetryAfterSeconds)
+		}
+		if !errors.Is(err, ErrWaitTimeout) {
+			t.Errorf("wait error = %v, want ErrWaitTimeout", err)
+		}
+		if executed {
+			t.Error("handler executed while waiting on an orphaned running record")
+		}
+
+		// Once the record is DURABLY recovery_required (a crashed owner or
+		// uncertain lease recorded per the ADR-0019 recovery rules), the
+		// same call returns 503 idempotency_recovery_required immediately —
+		// no wait, no automatic return to running, no re-execution.
+		if err := fixture.store.MarkRecoveryRequired(ctx, scope, key); err != nil {
+			t.Fatalf("MarkRecoveryRequired: %v", err)
+		}
+		_, err = fixture.service.Do(ctx, request, handler)
+		if !errors.As(err, &contractErr) || contractErr.Code != "idempotency_recovery_required" {
+			t.Fatalf("recovery error = %v, want 503 idempotency_recovery_required", err)
 		}
 		if !errors.Is(err, ErrRecoveryRequired) {
-			t.Errorf("followExisting error = %v, want ErrRecoveryRequired", err)
+			t.Errorf("recovery error = %v, want ErrRecoveryRequired", err)
+		}
+		if executed {
+			t.Error("handler executed on a recovery_required record")
 		}
 	})
 }
