@@ -72,6 +72,7 @@ import (
 	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/idempotency"
+	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/snapshotfile"
 )
 
@@ -157,6 +158,7 @@ type Service struct {
 	environments              *domain.EnvironmentStore
 	engine                    *authz.Engine
 	idem                      *idempotency.Service
+	receipts                  *receipts.Service
 	audit                     AuditRecorder
 	snapshotFiles             *snapshotfile.Manager
 	bulkUpsertMaxValues       int
@@ -189,6 +191,11 @@ type Config struct {
 	Engine *authz.Engine
 	// Idempotency is the P2-001 shared API-008 primitive.
 	Idempotency *idempotency.Service
+	// Receipts is the P4-003 opaque preview-receipt primitive (DFF-004,
+	// DOM-011). Nil means preview receipts are not configured; the diff
+	// presentation reads (P4-002) never need it, and PreviewDiff reports a
+	// coded internal error when it is absent.
+	Receipts *receipts.Service
 	// Audit is the audit contract recorder; nil keeps the no-op recorder.
 	// Replays never re-emit; only a committed first execution emits.
 	Audit AuditRecorder
@@ -274,6 +281,7 @@ func NewService(cfg Config) (*Service, error) {
 		environments:              cfg.Environments,
 		engine:                    cfg.Engine,
 		idem:                      cfg.Idempotency,
+		receipts:                  cfg.Receipts,
 		audit:                     audit,
 		snapshotFiles:             snapshotFiles,
 		bulkUpsertMaxValues:       bulkUpsertMaxValues,
