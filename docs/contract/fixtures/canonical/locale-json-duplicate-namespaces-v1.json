@@ -1,0 +1,14 @@
+{
+  "en": {
+    "other": {
+      "a": "other-a",
+      "a.b": "other-literal-dot",
+      "shared": "other-shared"
+    },
+    "web": {
+      "a": "web-a",
+      "a.b": "web-literal-dot",
+      "shared": "web-shared"
+    }
+  }
+}

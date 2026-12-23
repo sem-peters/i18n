@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/desired-state-ndjson-key-v1.schema.json",
+  "title": "Complete exact-replace desired-state NDJSON key record v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "namespace", "key", "values"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "desired-state-ndjson-key"},
+    "namespace": {"$ref": "common-v1.schema.json#/$defs/slug"},
+    "key": {"$ref": "common-v1.schema.json#/$defs/translationKey"},
+    "values": {
+      "$ref": "common-v1.schema.json#/$defs/values",
+      "description": "Exactly the header locale set; null is missing, empty string is present empty, and an all-null key remains present."
+    }
+  }
+}

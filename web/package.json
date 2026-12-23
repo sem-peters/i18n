@@ -1,0 +1,37 @@
+{
+  "name": "@i18n/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "packageManager": "npm@11.21.3",
+  "engines": {
+    "node": "24.24.0",
+    "npm": "11.21.3"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:embedded": "npm run build && node spa/build-embedded.mjs",
+    "format": "prettier --write . ../scripts/build/web-licenses.mjs ../scripts/build/release-matrix.json ../scripts/build/summary/schema.json ../scripts/build/README.md",
+    "format:check": "prettier --check . ../scripts/build/web-licenses.mjs ../scripts/build/release-matrix.json ../scripts/build/summary/schema.json ../scripts/build/README.md",
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "licenses": "node ../scripts/build/web-licenses.mjs"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}

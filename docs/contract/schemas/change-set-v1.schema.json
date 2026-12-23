@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/change-set-v1.schema.json",
+  "title": "Exact-replace canonical change set v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "operation", "target", "base", "keys"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "exact-replace-change-set"},
+    "operation": {"const": "applyExactReplace"},
+    "target": {"$ref": "common-v1.schema.json#/$defs/target"},
+    "base": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["targetContentRevision", "structureRevision", "desiredPayloadHash"],
+      "properties": {
+        "targetContentRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+        "structureRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+        "desiredPayloadHash": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+      }
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["namespace", "key", "keyChange", "values"],
+        "properties": {
+          "namespace": {"$ref": "common-v1.schema.json#/$defs/slug"},
+          "key": {"$ref": "common-v1.schema.json#/$defs/translationKey"},
+          "keyChange": {"type": "string", "enum": ["created", "modified", "deleted"]},
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["locale", "before", "after"],
+              "properties": {
+                "locale": {"$ref": "common-v1.schema.json#/$defs/locale"},
+                "before": {"$ref": "common-v1.schema.json#/$defs/value"},
+                "after": {"$ref": "common-v1.schema.json#/$defs/value"}
+              },
+              "description": "Changed cells sorted by locale; the array may be empty only for an all-null key creation/deletion. keyChange distinguishes an absent key from an all-null present key."
+            }
+          }
+        }
+      },
+      "description": "Changed keys only, sorted by namespace then key. changeSetHash is SHA-256 over this complete CJSONv1 object."
+    }
+  }
+}

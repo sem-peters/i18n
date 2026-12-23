@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "kind": "logout-replay-record",
+  "operation": "localLogout",
+  "sessionKeyId": "session-key-01",
+  "sessionIdHash": "sha256:47f8f0cfbbf87cdec77b215ff525889ea6eda8bb376b8b4a2eb0bf7edce86483",
+  "revocationReason": "self_logout",
+  "idempotencyKey": "01KDVDNA000000000000000000",
+  "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "csrfTokenHash": "sha256:0f007385b6f9d4b7eeb2748605afe1a984a0a3bfa3f014d09e2a784ce9e5cd1a",
+  "originalStatus": 200,
+  "completedAt": "2026-01-01T00:00:00.000Z",
+  "expiresAt": "2027-02-05T00:00:00.000Z"
+}

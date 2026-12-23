@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "kind": "exact-replace-apply-contract-cases",
+  "beforeFile": "before-v1.json",
+  "desiredFile": "desired-v1.json",
+  "afterFile": "after-v1.json",
+  "changeSetFile": "change-set-v1.json",
+  "receiptFile": "receipt-v1.json",
+  "expectedChangeCounts": {"createdKeys": 1, "createdValues": 3, "deletedKeys": 1, "deletedValues": 4, "missingValues": 6, "modifiedKeys": 3, "modifiedValues": 2},
+  "modelDefaults": {
+    "currentStateFile": "before-v1.json",
+    "desiredStateFile": "desired-v1.json",
+    "currentContentRevision": "42",
+    "currentStructureRevision": "7",
+    "receiptTargetContentRevision": "42",
+    "receiptStructureRevision": "7",
+    "receiptExpired": false,
+    "idempotencyExpired": false,
+    "desiredPayloadHashMatches": true,
+    "changeSetHashMatches": true,
+    "targetRead": true,
+    "targetWrite": true,
+    "idempotencyState": "none",
+    "idempotencyPayloadHashMatches": true,
+    "originalStatus": 200,
+    "stagingAvailable": true,
+    "failureInjection": "none"
+  },
+  "cases": [
+    {
+      "name": "successful_apply_create_modify_delete_missing_empty_and_omitted_key",
+      "expected": {"httpStatus": 200, "executionStarts": 1, "writeAttempts": 1, "committedWrites": 1, "outboxEvents": 1, "replayed": false, "afterFile": "after-v1.json", "assertions": ["delete.me is absent", "new-key is present", "all-missing is present with every value null", "a.literal de is empty string and fr is null", "modify.me de is empty string and fr is null"]}
+    },
+    {
+      "name": "omitted_namespace_validation_rolls_back",
+      "desiredStateFile": "desired-omitted-namespace-invalid-v1.json",
+      "expected": {"httpStatus": 400, "code": "desired_state_incomplete", "executionStarts": 1, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "omitted_locale_validation_rolls_back",
+      "desiredStateFile": "desired-omitted-locale-invalid-v1.json",
+      "expected": {"httpStatus": 400, "code": "desired_state_incomplete", "executionStarts": 1, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "unknown_field_is_rejected_before_execution",
+      "desiredStateFile": "desired-unknown-field-invalid-v1.json",
+      "expected": {"httpStatus": 400, "code": "unknown_field", "executionStarts": 0, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "duplicate_ndjson_key_is_rejected_before_execution",
+      "desiredStateFile": "desired-duplicate-key-invalid-v1.ndjson",
+      "expected": {"httpStatus": 400, "code": "duplicate_key", "executionStarts": 0, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "stale_target_content_revision_rolls_back",
+      "currentContentRevision": "43",
+      "expected": {"httpStatus": 409, "code": "revision_conflict", "executionStarts": 1, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "stale_application_structure_revision_rolls_back",
+      "currentStructureRevision": "8",
+      "expected": {"httpStatus": 409, "code": "receipt_stale", "executionStarts": 1, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "desired_payload_hash_mismatch_rolls_back",
+      "desiredPayloadHashMatches": false,
+      "expected": {"httpStatus": 409, "code": "receipt_hash_mismatch", "executionStarts": 1, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "change_set_hash_mismatch_rolls_back",
+      "changeSetHashMatches": false,
+      "expected": {"httpStatus": 409, "code": "receipt_hash_mismatch", "executionStarts": 1, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "missing_target_write_permission_is_denied_before_execution",
+      "targetWrite": false,
+      "expected": {"httpStatus": 403, "code": "permission_denied", "executionStarts": 0, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "missing_target_read_permission_is_denied_before_execution",
+      "targetRead": false,
+      "expected": {"httpStatus": 403, "code": "permission_denied", "executionStarts": 0, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "new_apply_with_expired_receipt_is_409_even_while_metadata_is_retained",
+      "receiptExpired": true,
+      "expected": {"httpStatus": 409, "code": "receipt_expired", "executionStarts": 1, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "same_key_payload_replays_after_own_commit_and_receipt_staging_cleanup",
+      "currentStateFile": "after-v1.json",
+      "currentContentRevision": "43",
+      "receiptExpired": true,
+      "stagingAvailable": false,
+      "idempotencyState": "completed",
+      "expected": {"httpStatus": 200, "executionStarts": 0, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": true, "afterFile": "after-v1.json"}
+    },
+    {
+      "name": "same_key_different_payload_is_409_without_reexecution",
+      "currentStateFile": "after-v1.json",
+      "currentContentRevision": "43",
+      "idempotencyState": "completed",
+      "idempotencyPayloadHashMatches": false,
+      "expected": {"httpStatus": 409, "code": "idempotency_payload_mismatch", "executionStarts": 0, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "after-v1.json"}
+    },
+    {
+      "name": "expired_key_is_410_and_never_reexecutes",
+      "idempotencyState": "expired",
+      "idempotencyExpired": true,
+      "expected": {"httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writeAttempts": 0, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    },
+    {
+      "name": "injected_write_failure_rolls_back_content_and_outbox",
+      "failureInjection": "write",
+      "expected": {"httpStatus": 503, "code": "database_unavailable", "executionStarts": 1, "writeAttempts": 1, "committedWrites": 0, "outboxEvents": 0, "replayed": false, "afterFile": "before-v1.json"}
+    }
+  ],
+  "sequentialReplayCase": {
+    "name": "two_identical_sequential_applies_commit_once_and_emit_one_event",
+    "callers": 2,
+    "expected": {"httpStatuses": [200, 200], "executionStarts": 1, "writeAttempts": 1, "committedWrites": 1, "outboxEvents": 1, "replayedByCaller": [false, true], "afterFile": "after-v1.json"}
+  }
+}

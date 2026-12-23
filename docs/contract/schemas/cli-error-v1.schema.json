@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/cli-error-v1.schema.json",
+  "title": "i18nctl CLI stderr error envelope v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "error"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "cli-error"},
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "code", "message", "requestId", "retryable", "details"],
+      "properties": {
+        "status": {
+          "description": "0 for a client-local failure with no HTTP response (usage, transport, client-internal); 100-599 for a relayed server error-v1 status.",
+          "anyOf": [
+            {"const": 0},
+            {"type": "integer", "minimum": 100, "maximum": 599}
+          ]
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{1,63}$",
+          "description": "A server registry code (docs/contract/error-codes-v1.json) for relayed failures, or a CLI-local code registered there with scope \"cli-local\": invalid_argument, network_error, invalid_response, cli_internal_error."
+        },
+        "message": {"type": "string", "minLength": 1, "maxLength": 512},
+        "requestId": {
+          "description": "The server request-correlation ULID for relayed failures; the empty string for client-local failures (no server request exists).",
+          "anyOf": [
+            {"const": ""},
+            {"$ref": "common-v1.schema.json#/$defs/ulid"}
+          ]
+        },
+        "retryable": {"type": "boolean"},
+        "retryAfterSeconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+        "replayed": {
+          "type": "boolean",
+          "description": "True when the failure is an API-008 idempotent replay of a recorded outcome (Idempotency-Replayed: true). Omitted when false. This marker is a CLI-output concern and is intentionally absent from the server error-v1 wire shape."
+        },
+        "details": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field", "reason", "message"],
+            "properties": {
+              "field": {"type": "string", "maxLength": 512},
+              "reason": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,63}$"},
+              "message": {"type": "string", "minLength": 1, "maxLength": 512}
+            }
+          }
+        }
+      }
+    }
+  },
+  "description": "Closed CLI stderr error envelope emitted by i18nctl (ADR-0039 round 1, MAJOR-6). It is deliberately distinct from the server error-v1 wire shape (kind \"error\"): CLI-local failures have no HTTP response (status 0, empty requestId) and use CLI-local codes, and replayed API-008 failures carry the replayed marker. Server-relayed failures keep their server status, code, and requestId so agents correlate them with server logs. The deterministic process exit code is derived from status/code by the client and is not part of this document."
+}

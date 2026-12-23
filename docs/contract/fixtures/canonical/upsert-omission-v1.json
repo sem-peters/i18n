@@ -1,0 +1,1 @@
+{"expectedStructureRevision":"7","items":[{"baseRevisions":{"de":"2","fr":"0"},"key":"a.literal","namespace":"web","values":{"de":null,"fr":""}},{"baseRevisions":{"en":"0"},"key":"new.key","namespace":"web","values":{"en":"New"}}],"kind":"upsert","schemaVersion":1,"target":{"application":"acme","environment":"prod"}}

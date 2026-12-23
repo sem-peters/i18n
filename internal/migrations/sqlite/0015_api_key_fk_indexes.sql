@@ -1,0 +1,42 @@
+-- Migration 0015: supporting indexes for the API-key foreign keys
+-- (P2-004 review round 1, perf M2).
+--
+-- All timings and ratios quoted below are ONE development environment's
+-- measurements, recorded to justify the index's shape, not guaranteed
+-- figures (P2-002 R2, perf minor 1). Absolute and relative numbers vary with
+-- data size, hardware, and backend version; the standing benchmarks
+-- (internal/domain/apikeys_benchmark_test.go) are the durable performance
+-- evidence.
+--
+-- Migration 0014 created application_api_key_grants with the primary key
+-- (application_id, api_key_id, scope) and application_api_key_role_assignments
+-- with the primary key (application_id, api_key_id, role_slug). Both primary
+-- keys lead with application_id, so NEITHER serves the api_key_id-scoped
+-- access path: deleting one API key cascades to its child rows through the
+-- api_key_id foreign key, and the ON DELETE CASCADE lookup matches child rows
+-- by api_key_id alone. With no index leading with api_key_id, that cascade
+-- seq-scans every child row of the application (EXPLAIN-verified in that
+-- environment: per-key cascade 508us -> 116us with this index, ~4.4x;
+-- whole-application delete 133ms -> 12ms, ~11x). This is the exact defect
+-- class migration 0013 fixed for application_role_assignments.
+--
+-- Each index leads with the FK child column the key-scoped cascade uses
+-- (api_key_id) and then continues through the remaining primary-key columns,
+-- following the migration 0011/0013 convention: leading with api_key_id
+-- serves the key-delete cascade, and all columns together serve full-identity
+-- child lookups as a pure index condition, so the index never competes with
+-- the primary key for those. The application-delete cascade (application_id
+-- alone) remains served by the primary key's leading column.
+--
+-- Defense-in-depth gap (P2-004 round-1, coherence minor 3): both child tables
+-- reference application_api_keys (id) alone, not the composite
+-- (application_id, api_key_id), so the database cannot itself reject a child
+-- row whose application_id disagrees with its parent key's application_id.
+-- The domain store always writes matching pairs and the primary key includes
+-- application_id, so the gap is not exploitable through the store; a
+-- composite FOREIGN KEY would be the backstop. SQLite cannot ADD CONSTRAINT
+-- to an existing table, so the composite FK is documented here rather than
+-- enforced, and the store-level invariant is the operative guarantee.
+
+CREATE INDEX application_api_key_grants_key ON application_api_key_grants (api_key_id, application_id, scope);
+CREATE INDEX application_api_key_role_assignments_key ON application_api_key_role_assignments (api_key_id, application_id, role_slug);

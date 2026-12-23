@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/device-verification-request-v1.schema.json",
+  "title": "Device verification decision request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "userCode", "decision"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "device-verification"},
+    "userCode": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$"
+    },
+    "decision": {"type": "string", "enum": ["approve", "deny"]}
+  },
+  "description": "Canonical browser approval input. The caller must have a current SPA session and X-I18N-CSRF; the user code is never accepted as a substitute for user authentication."
+}

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "result-expired-mapping",
+  "mappingFile": "../../field-mappings-v1.json",
+  "canonicalField": "resultExpired",
+  "logicalField": "result_expired",
+  "humanLabel": "result_expired=true",
+  "responses": [
+    {
+      "name": "matching-api008-job-replay",
+      "file": "../idempotency/job-result-expired-replay-v1.json",
+      "expectedCanonicalValue": true
+    }
+  ],
+  "adr": "ADR-0018 section 1"
+}

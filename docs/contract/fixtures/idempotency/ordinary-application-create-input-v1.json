@@ -1,0 +1,12 @@
+{
+  "languages": [
+    {
+      "custom": false,
+      "displayName": "English",
+      "locale": "en"
+    }
+  ],
+  "sourceLocale": "en",
+  "displayName": "Acme",
+  "applicationSlug": "acme"
+}

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/device-code-v1.schema.json",
+  "title": "OAuth device authorization success response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["device_code", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "interval"],
+  "properties": {
+    "device_code": {
+      "type": "string",
+      "pattern": "^dc1_[A-Za-z0-9_-]{43}$",
+      "description": "Opaque 256-bit device credential; only a keyed hash is stored."
+    },
+    "user_code": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$",
+      "description": "Twelve Crockford Base32 characters in three groups, providing 60 bits of user-entry entropy."
+    },
+    "verification_uri": {"type": "string", "format": "uri"},
+    "verification_uri_complete": {
+      "type": "string",
+      "format": "uri",
+      "description": "Verification URI with the user code in the standard user_code query parameter; treat as secret-sensitive in logs."
+    },
+    "expires_in": {"type": "integer", "const": 900},
+    "interval": {"type": "integer", "const": 5},
+    "scope": {"type": "string", "enum": ["openid"]}
+  },
+  "x-secret-properties": ["device_code", "user_code", "verification_uri_complete"],
+  "description": "RFC 8628 wire response. The fixed v1 lifetime is 900 seconds and initial polling interval is 5 seconds. These snake_case names are intentional OAuth wire names, not canonical CJSONv1 property names. Never log or replay the secret properties."
+}

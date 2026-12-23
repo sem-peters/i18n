@@ -1,0 +1,305 @@
+:root {
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+  color: #172033;
+  background: #ffffff;
+  line-height: 1.5;
+}
+
+body {
+  margin: 0;
+}
+
+header,
+main,
+footer {
+  width: min(70rem, calc(100% - 2rem));
+  margin-inline: auto;
+}
+
+header {
+  padding-block: 1.5rem;
+  border-bottom: 1px solid #b8c0cc;
+}
+
+main {
+  min-height: 60vh;
+  padding-block: 2rem;
+}
+
+footer {
+  padding-block: 1rem;
+  border-top: 1px solid #b8c0cc;
+}
+
+nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: #064a9c;
+  text-underline-offset: 0.2em;
+}
+
+a:focus,
+main:focus,
+h1:focus {
+  outline: 3px solid #8a3b00;
+  outline-offset: 4px;
+}
+
+/* WCAG 2.2 AA 2.4.7: every interactive control keeps a visible focus
+   indicator, including buttons, inputs, selects, and the focused conflict
+   alert container. */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex='-1']:focus-visible {
+  outline: 3px solid #8a3b00;
+  outline-offset: 2px;
+}
+
+.conflict-alert:focus {
+  outline: 3px solid #8a3b00;
+  outline-offset: 4px;
+}
+
+a[aria-current='page'] {
+  font-weight: 700;
+  text-decoration-thickness: 0.2em;
+}
+
+.skip-link {
+  position: absolute;
+  top: -5rem;
+  left: 1rem;
+  z-index: 1;
+  padding: 0.75rem;
+  background: #ffffff;
+}
+
+.skip-link:focus {
+  top: 1rem;
+}
+
+.page-title {
+  margin-top: 0;
+}
+
+.content-fixture {
+  max-width: 45rem;
+  padding: 1rem;
+  border: 1px solid #b8c0cc;
+}
+
+/* Translation grid and structure tables. */
+.translation-table,
+.structure-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-block: 1rem;
+}
+
+.translation-table th,
+.translation-table td,
+.structure-table th,
+.structure-table td {
+  border: 1px solid #b8c0cc;
+  padding: 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.translation-table caption,
+.structure-table caption {
+  font-weight: 700;
+  text-align: left;
+  padding-block: 0.5rem;
+}
+
+/* Missing/empty indicators carry explicit text (never color-only,
+   WCAG 2.2 AA 1.4.1); the styling is a secondary reinforcement. */
+.cell-indicator {
+  display: inline-block;
+  padding-inline: 0.4rem;
+  border: 1px solid currentcolor;
+  border-radius: 0.25rem;
+  font-style: italic;
+}
+
+.cell-missing {
+  color: #7a2e00;
+}
+
+.cell-empty {
+  color: #174a7c;
+}
+
+.cell-value {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* MAJOR-5: a cell excluded by the active value-state filter is explicitly
+   marked as text (never a blank cell) and offers no Edit action. The muted
+   styling reinforces, but never replaces, the "Filtered out" text. */
+.cell-filtered {
+  color: #5f6368;
+  font-style: italic;
+}
+
+/* R2/R3: the grid region wraps the scroll container, the pagination status,
+   and the empty/error states so focus tracking and the page-level rescue
+   cover all of them and survive the table unmounting (R3 FIX-1). */
+.table-scroll {
+  overflow-x: auto;
+}
+
+.grid-region {
+  display: block;
+}
+
+/* R3: the KEY column (row identity) is pinned inside the horizontal scroll
+   container — header and body cells, opaque background so scrolled content
+   never shows through. The source column keeps its "(source)" label and its
+   guaranteed presence in the column set (MAJOR-5). */
+.column-key {
+  position: sticky;
+  left: 0;
+  background: #ffffff;
+  z-index: 1;
+}
+
+/* R3 FIX-2: the stale-grid pending announcement shown while a server-side
+   filter reload is in flight over previous data. */
+.grid-pending {
+  margin: 0.5rem 0;
+  font-style: italic;
+  color: #3c4043;
+}
+
+/* R3 FIX-1: the empty-result message is a focusable status target for the
+   page-level rescue when the table unmounts. */
+.grid-empty {
+  margin: 0.5rem 0;
+  font-style: italic;
+  color: #3c4043;
+}
+
+.grid-empty:focus {
+  outline: 3px solid #8a3b00;
+  outline-offset: 4px;
+}
+
+/* R2: the row-pagination status keeps its live region and its button as
+   siblings — an interactive control never lives inside a live region. */
+.row-page-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  color: #3c4043;
+}
+
+.row-page-status p {
+  margin: 0;
+}
+
+.row-page-status-text:focus {
+  outline: 3px solid #8a3b00;
+  outline-offset: 4px;
+}
+
+/* R2 FIX-6: the in-flight saving status takes focus while the input is
+   disabled, so focus never drops to the body during a write. */
+.editor-saving {
+  margin: 0.25rem 0;
+  font-style: italic;
+  color: #3c4043;
+}
+
+.editor-saving:focus {
+  outline: 3px solid #8a3b00;
+  outline-offset: 4px;
+}
+
+/* R2 FIX-3: the filter pause explanation shown while an edit is active. */
+.filter-disabled-note {
+  flex-basis: 100%;
+  margin: 0;
+  font-style: italic;
+  color: #3c4043;
+}
+
+.edit-button {
+  margin-inline-start: 0.5rem;
+}
+
+.cell-editor input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* The conflict alert is announced (role="alert") and focusable; its border
+   and icon reinforce, but never replace, the text. */
+.conflict-alert {
+  border: 2px solid #7a2e00;
+  border-radius: 0.25rem;
+  padding: 1rem;
+  margin-block: 1rem;
+  background: #fff8f0;
+}
+
+.conflict-title {
+  margin-top: 0;
+}
+
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.status-message {
+  padding: 0.5rem;
+  border: 1px solid #2e5e1e;
+  border-radius: 0.25rem;
+}
+
+.form-error {
+  color: #7a1f1f;
+  font-weight: 600;
+}
+
+.load-retry {
+  margin: 0.5rem 0;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: end;
+  padding-block: 0.5rem;
+}
+
+.filter-bar p {
+  margin: 0;
+}
+
+.login-form {
+  max-width: 28rem;
+}
+
+.login-form label {
+  display: inline-block;
+  min-width: 6rem;
+}

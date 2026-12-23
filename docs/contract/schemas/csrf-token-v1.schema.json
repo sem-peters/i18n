@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/csrf-token-v1.schema.json",
+  "title": "Session-bound SPA CSRF token v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "token", "expiresAt"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "csrf-token"},
+    "token": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$",
+      "description": "256 random bits encoded as 43 unpadded base64url characters. Only a server-side session-bound hash is stored; the SPA keeps the raw token in memory only."
+    },
+    "expiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"}
+  },
+  "description": "Returned by getCsrfToken for the current opaque server-side session. Rotation is 24 hours. Browser mutations send the raw token in X-I18N-CSRF with same-origin validation; API-key bearer authentication does not use this flow."
+}

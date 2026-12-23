@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/access-token-v1.schema.json",
+  "title": "Decoded CLI RS256 access token v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["header", "claims"],
+  "properties": {
+    "header": {"$ref": "#/$defs/header"},
+    "claims": {"$ref": "#/$defs/claims"}
+  },
+  "$defs": {
+    "header": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "kid", "typ"],
+      "properties": {
+        "alg": {"const": "RS256"},
+        "kid": {"$ref": "common-v1.schema.json#/$defs/ulid"},
+        "typ": {"const": "JWT"}
+      }
+    },
+    "claims": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["iss", "aud", "sub", "sid", "iat", "nbf", "exp", "jti"],
+      "properties": {
+        "iss": {"type": "string", "format": "uri"},
+        "aud": {"type": "string", "format": "uri"},
+        "sub": {"type": "string", "minLength": 1, "maxLength": 128},
+        "sid": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "iat": {"type": "integer", "minimum": 0},
+        "nbf": {"type": "integer", "minimum": 0},
+        "exp": {"type": "integer", "minimum": 1},
+        "jti": {"$ref": "common-v1.schema.json#/$defs/ulid"}
+      },
+      "description": "Required identity/session claims only. iss and aud are the canonical installation URL; sid identifies the server-side CLI family, and jti is a ULID. Grants and authorization scopes are loaded current on every request and are never embedded as stale claims."
+    }
+  },
+  "description": "Decoded representation used by contract fixtures, not a token serialization. RS256 with 3,072-bit RSA keys, 15-minute default lifetime, ULID kid/jti, and seven-day verification overlap are governed by ADR-0018 and ADR-0021. none and every unexpected algorithm are rejected."
+}

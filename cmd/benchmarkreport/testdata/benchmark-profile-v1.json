@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 1,
+  "kind": "benchmark-profile",
+  "profileVersion": "2026-12-22",
+  "revision": {
+    "supersedes": "2026-12-21",
+    "reviewStatus": "arithmetic-reviewed-coordination-confirmed",
+    "compatibility": "Runner/adapter ordinal allocation changes only. Dataset shape, seed, distributions, 95/4/1 load mix, and every performance target remain unchanged. Downstream migration must use the 1000-request superblock and operationOrdinals before producing evidence.",
+    "arithmeticCorrection": "Coordinator correction confirmed: each subject receives 95 namespace reads, 4 metadata reads, and 1 write per superblock; each superblock totals 950/40/10. Over 3600 superblocks, each subject receives 342000 namespace reads, 14400 metadata reads, and 3600 writes (360000 total), while overall totals are 3420000 namespace reads, 144000 metadata reads, and 36000 writes (3600000 total). Earlier 34200/1440 values are withdrawn.",
+    "migrationOwners": {
+      "ADR": "Record the superblock, normative first-1000 order/digest, global write-ordinal rule, and corrected total arithmetic in ADR-0015/ADR-0020 coordination when available; do not reactivate globalRequestOrdinal % 100 operation selection or the withdrawn 34200/1440 values.",
+      "runner": "Preserve subjectAssignment=globalRequestOrdinal%10, assign operations by subjectRequestOrdinal, use operationOrdinals for targets, and publish actual attempted/completed coverage separately.",
+      "adapter": "Consume canonicalNamespaceReadOrdinal, metadataReadOrdinal, and writeOrdinal; never infer operation or subject from globalRequestOrdinal%100.",
+      "dataset": "No shape, seed, locale, key, or value-distribution migration is authorized by this revision. Reconcile the generator to ADR-0015 separately before acceptance evidence."
+    }
+  },
+  "seed": "i18n-reference-v1|2026-12-21|0x5eedc0de",
+  "shape": {
+    "applications": 25,
+    "environmentsPerApplication": 4,
+    "namespacesPerApplication": 50,
+    "keysPerNamespacePerEnvironment": 200,
+    "localesPerApplication": 20,
+    "logicalKeysPerApplicationAcrossEnvironments": 10000,
+    "valuesPerEnvironment": 200000,
+    "valuesTotal": 20000000,
+    "valuesPerNamespaceRead": 4000,
+    "allValuesPresentAndNonEmpty": true
+  },
+  "naming": {
+    "applicationPattern": "app%02d",
+    "applicationRange": [0, 24],
+    "environmentsInOrder": ["development", "staging", "qa", "production"],
+    "namespacePattern": "ns%03d",
+    "namespaceRange": [0, 49],
+    "keyIndexRangePerNamespace": [0, 199]
+  },
+  "localesInOrder": ["en", "de", "fr", "es", "it", "pt-BR", "nl", "pl", "sv", "da", "fi", "nb", "cs", "tr", "ar", "he", "hi", "ja", "ko", "zh-CN"],
+  "sourceLocale": "en",
+  "targetLocaleCount": 19,
+  "generator": {
+    "hash": "sha256",
+    "integerByteOrder": "big-endian",
+    "valueDigestInput": "<seed>|app=<app:02d>|env=<environmentIndex:01d>|ns=<namespaceIndex:03d>|key=<keyIndex:03d>|locale=<localeIndex:02d>",
+    "keyDigestInput": "<seed>|key|app=<app:02d>|ns=<namespaceIndex:03d>|key=<keyIndex:03d>",
+    "logicalKeyOrdinal": "namespaceIndex * 200 + keyIndex",
+    "initialValueRevision": "1",
+    "valueAlphabet": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._{}/-",
+    "keyPrefixAlphabet": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    "valueFill": "Repeat valueAlphabet from digest[3] modulo alphabet length until the selected exact UTF-8 byte length is reached.",
+    "keySuffix": "k<lowercase-base36-logicalKeyOrdinal>",
+    "keyFill": "Prefix with keyPrefixAlphabet repeated from digest[7] modulo alphabet length until prefix length equals selected key length minus suffix length; concatenate prefix and keySuffix."
+  },
+  "valueLengthDistribution": [
+    {"digestBucketMin": 0, "digestBucketMax": 59, "sharePercent": 60, "lengthMin": 32, "lengthMax": 63, "offsetBytes": [1, 2], "modulus": 32},
+    {"digestBucketMin": 60, "digestBucketMax": 84, "sharePercent": 25, "lengthMin": 64, "lengthMax": 127, "offsetBytes": [1, 2], "modulus": 64},
+    {"digestBucketMin": 85, "digestBucketMax": 94, "sharePercent": 10, "lengthMin": 128, "lengthMax": 255, "offsetBytes": [1, 2], "modulus": 128},
+    {"digestBucketMin": 95, "digestBucketMax": 98, "sharePercent": 4, "lengthMin": 256, "lengthMax": 511, "offsetBytes": [1, 2], "modulus": 256},
+    {"digestBucketMin": 99, "digestBucketMax": 99, "sharePercent": 1, "lengthMin": 512, "lengthMax": 1023, "offsetBytes": [1, 2], "modulus": 512}
+  ],
+  "keyLengthDistribution": [
+    {"digestBucketMin": 0, "digestBucketMax": 69, "sharePercent": 70, "lengthMin": 8, "lengthMax": 15, "offsetBytes": [5, 6], "modulus": 8},
+    {"digestBucketMin": 70, "digestBucketMax": 89, "sharePercent": 20, "lengthMin": 16, "lengthMax": 31, "offsetBytes": [5, 6], "modulus": 16},
+    {"digestBucketMin": 90, "digestBucketMax": 97, "sharePercent": 8, "lengthMin": 32, "lengthMax": 63, "offsetBytes": [5, 6], "modulus": 32},
+    {"digestBucketMin": 98, "digestBucketMax": 99, "sharePercent": 2, "lengthMin": 64, "lengthMax": 96, "offsetBytes": [5, 6], "modulus": 33}
+  ],
+  "sustainedLoad": {
+    "durationSeconds": 3600,
+    "requestsPerOneSecondInterval": 1000,
+    "intervalOffsetMs": 1,
+    "model": "open-loop",
+    "clientThinkTimeMs": 0,
+    "virtualClients": 512,
+    "maximumOutstandingPerClient": 1,
+    "clientTimeoutMs": 10000,
+    "canonicalNamespaceReadPercent": 95,
+    "metadataReadPercent": 4,
+    "singleValueWritePercent": 1,
+    "superblock": {
+      "requestCount": 1000,
+      "subjectCount": 10,
+      "requestsPerSubject": 100,
+      "ordinalFormulas": {
+        "superblockOrdinal": "floor(globalRequestOrdinal / 1000)",
+        "ordinalInSuperblock": "globalRequestOrdinal % 1000",
+        "subject": "globalRequestOrdinal % 10",
+        "subjectRequestOrdinal": "floor((globalRequestOrdinal % 1000) / 10)"
+      },
+      "operationBySubjectRequestOrdinal": {
+        "canonicalNamespaceRead": [0, 94],
+        "metadataRead": [95, 98],
+        "singleValueWrite": [99, 99]
+      },
+      "deterministicOrder": "Within each superblock, iterate subjectRequestOrdinal 0..99 and then subject 0..9 at ordinalInSuperblock=subjectRequestOrdinal*10+subject. Operation depends on subjectRequestOrdinal, never globalRequestOrdinal%100.",
+      "normativeFirst1000": {
+        "orderRule": "For subjectRequestOrdinal k=0..99 and subject s=0..9, emit globalRequestOrdinal=k*10+s. Operation is canonicalNamespaceRead for k=0..94, metadataRead for k=95..98, and singleValueWrite for k=99. This order is normative; a digest alone is not an allocation rule.",
+        "serialization": "UTF-8 lines globalRequestOrdinal,subject,operation with no spaces and exactly one LF after every line, including line 999. Operations are the exact strings canonicalNamespaceRead, metadataRead, singleValueWrite. Lines are emitted in the orderRule sequence for globalRequestOrdinal 0..999.",
+        "lineCount": 1000,
+        "byteCount": 28430,
+        "sha256": "sha256:2a6603c448f0b9da4b647c41bd4998b421f2f862b13607fb4ead90d913da9cfc"
+      },
+      "totalsPerSuperblock": {"canonicalNamespaceReads": 950, "metadataReads": 40, "singleValueWrites": 10},
+      "totalsPerSubjectPerSuperblock": {"canonicalNamespaceReads": 95, "metadataReads": 4, "singleValueWrites": 1}
+    },
+    "operationOrdinals": {
+      "canonicalNamespaceReadOrdinal": "superblockOrdinal * 950 + subjectRequestOrdinal * 10 + subject, for subjectRequestOrdinal 0..94",
+      "metadataReadOrdinal": "superblockOrdinal * 40 + (subjectRequestOrdinal - 95) * 10 + subject, for subjectRequestOrdinal 95..98",
+      "writeOrdinal": "superblockOrdinal * 10 + subject, for subjectRequestOrdinal 99",
+      "globalWriteOrdinalRule": "For every write, globalRequestOrdinal=superblockOrdinal*1000+990+subject and writeOrdinal=superblockOrdinal*10+subject=floor(globalRequestOrdinal/1000)*10+(globalRequestOrdinal%10). Across 3600 superblocks, writeOrdinal is exactly 0..35999 with no gaps or repeats; subject=writeOrdinal%10 and perSubjectWriteOrdinal=floor(writeOrdinal/10) is 0..3599 for each subject.",
+      "perSubjectOrdinal": "floor(operationOrdinal / 10); subject is operationOrdinal % 10"
+    },
+    "offeredTotals": {
+      "superblockCount": 3600,
+      "totalRequests": 3600000,
+      "totalRequestsPerSubject": 360000,
+      "canonicalNamespaceReads": {"total": 3420000, "perSubject": 342000},
+      "metadataReads": {"total": 144000, "perSubject": 14400},
+      "singleValueWrites": {"total": 36000, "perSubject": 3600},
+      "ordinalRanges": {
+        "canonicalNamespaceReadOrdinal": [0, 3419999],
+        "metadataReadOrdinal": [0, 143999],
+        "writeOrdinal": [0, 35999]
+      },
+      "arithmetic": "3600 superblocks × (950 reads + 40 metadata + 10 writes) = 3600000 requests; each subject receives 95/4/1 per superblock."
+    },
+    "apiKeySubjects": 10,
+    "subjectAssignment": "globalRequestOrdinal % 10",
+    "webSocketClients": 100,
+    "webSocketsPerSubject": 10,
+    "readTargetAssignment": "Round-robin canonicalNamespaceReadOrdinal from operationOrdinals across application, environment, and namespace coordinates.",
+    "metadataTargetAssignment": "Round-robin metadataReadOrdinal from operationOrdinals across application and environment coordinates.",
+    "writeTargetAssignment": {
+      "offeredWriteCount": 36000,
+      "writeOrdinalRange": [0, 35999],
+      "coordinateCount": 20000000,
+      "nonLocaleCoordinateCount": 1000000,
+      "localeIndex": "writeOrdinal % 20",
+      "nonLocaleOrdinal": "(floor(writeOrdinal / 20) * 7919) % 1000000",
+      "nonLocaleDecode": "Decode nonLocaleOrdinal in mixed-radix order: applicationIndex = ordinal % 25; ordinal = floor(ordinal / 25); environmentIndex = ordinal % 4; ordinal = floor(ordinal / 4); namespaceIndex = ordinal % 50; ordinal = floor(ordinal / 50); keyIndex = ordinal % 200. The locale index selects localesInOrder.",
+      "stepCoprimeRule": "gcd(7919, 1000000) = 1; each block of 20 ordinals uses one distinct non-locale coordinate and each locale is selected once per block.",
+      "repeatRule": "The mapping domain spans all 20000000 application/environment/namespace/key/locale coordinates and emits no repeated target during the offered 36000-write run. This is mapping arithmetic, not full dataset coverage or execution evidence.",
+      "offeredLocaleCoverage": "Each of the 20 locales occurs exactly 1800 times in writeOrdinal order 0..35999."
+    },
+    "writeCoveragePublication": {
+      "offeredArithmetic": {"uniqueTargetCount": 36000, "distinctLocaleCount": 20, "writesPerLocale": 1800},
+      "executionReportRequired": true,
+      "executionReportStatus": "separate-runner-evidence-not-embedded-here",
+      "executionReportFields": ["offeredWriteCount", "completedWriteCount", "uniqueAttemptedCoordinateCount", "uniqueCompletedCoordinateCount", "repeatAttemptCount", "localeAttemptCounts", "localeCompletedCounts", "subjectAttemptCounts", "subjectCompletedCounts", "canonicalNamespaceReadOrdinalCoverage", "metadataReadOrdinalCoverage", "writeOrdinalCoverage", "applicationCounts", "environmentCounts", "namespaceCounts", "keyCounts", "coordinateHash"],
+      "rule": "Publish actual attempted and completed coordinate/locale coverage separately from this deterministic offered-mapping arithmetic; never present the 36000 writes as full 20-million-coordinate coverage."
+    },
+    "writeBaseValueRevision": "1",
+    "writeValueTemplate": "benchmark-write-<writeOrdinal>",
+    "serverReadTiming": "Header parse completion through final response byte handed to the kernel; excludes client think time and network download."
+  },
+  "warmup": {
+    "sustainedDisposableMinutes": 5,
+    "coldExportRuns": 10,
+    "coldExportProcedure": "Restart service and database and empty application caches before every measured run; no warm-up.",
+    "largeOperationDisposableWarmups": 3,
+    "largeOperationMeasuredRuns": 10,
+    "largeOperationReset": "Restore the identical initial desired state before every measured run."
+  },
+  "memory": {
+    "cgroup": "combined application and database memory.current; excludes operating system",
+    "loadSamplingSeconds": 1,
+    "loadP95MaxBytes": 3221225472,
+    "loadAbsoluteMaxBytes": 3758096384,
+    "idleDelayMinutes": 30,
+    "idleSamplingSeconds": 60,
+    "idleSampleCount": 15,
+    "idleMeanMaxBytes": 1073741824
+  },
+  "percentile": {
+    "method": "nearest-rank",
+    "rankFormula": "ceil(p * N)",
+    "tenRunP95SortedRank": 10,
+    "includeErrorsAndTimeouts": true
+  },
+  "databaseCompaction": {
+    "timing": "After apply wall/write-lock measurements and before size comparison only.",
+    "freshComparison": "Equivalent freshly loaded desired-state database with identical migrations, indexes, and data; apply the same backend procedure.",
+    "maximumRatio": 1.25,
+    "sqlite": {
+      "commandsInOrder": ["PRAGMA wal_checkpoint(TRUNCATE)", "VACUUM", "ANALYZE", "PRAGMA optimize"],
+      "connectionRule": "Quiesce and close application connections; close cleanly after commands.",
+      "bytesIncluded": ["main database", "-wal", "-journal"],
+      "bytesExcluded": ["-shm", "backups", "temporary staging files"]
+    },
+    "postgresql": {
+      "commandsInOrder": ["VACUUM (FULL, ANALYZE) every user table including TOAST-backed tables", "CHECKPOINT"],
+      "transactionRule": "Quiesce writers and run vacuum outside a transaction.",
+      "sizeFunction": "pg_database_size(targetDatabase)"
+    }
+  },
+  "realtimeCompaction": {
+    "rule": "Remove only a durable prefix, persist earliest replayable sequence/high-water mark, and force atomic snapshot resynchronization for unavailable positions.",
+    "mustNotCompact": ["idempotency", "job summaries", "receipts", "audit"]
+  }
+}

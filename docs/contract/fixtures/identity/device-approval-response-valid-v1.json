@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "kind": "device-approval",
+  "clientId": "i18nctl",
+  "decision": "approve",
+  "state": "approved",
+  "scope": "openid",
+  "expiresAt": "2026-01-01T00:15:00.000Z",
+  "interval": 5,
+  "verificationUri": "https://i18n.example.test/v1/auth/oidc/device-codes:verify",
+  "secretRedacted": true
+}

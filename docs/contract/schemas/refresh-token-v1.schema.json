@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/refresh-token-v1.schema.json",
+  "title": "Non-secret CLI refresh family metadata v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "familyId", "sid", "state", "createdAt", "expiresAt", "generation", "secretRedacted"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "refresh-token-metadata"},
+    "familyId": {"$ref": "common-v1.schema.json#/$defs/ulid"},
+    "sid": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "state": {"type": "string", "enum": ["active", "rotated", "revoked", "expired"]},
+    "createdAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+    "expiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+    "generation": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "secretRedacted": {"const": true}
+  },
+  "description": "Public/status-safe metadata only. The opaque rt1_ credential and its keyed hash are not properties of this schema. Rotation increments generation without extending expiresAt; rotated, revoked, and expired are terminal for the presented credential."
+}

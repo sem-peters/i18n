@@ -1,0 +1,6 @@
+{
+  "client_id": "i18nctl",
+  "scope": "openid",
+  "code_challenge": "wsNdZaf3VpLTsEDmR5gPk2C6xYVWxKb0xcaG3O6kX10",
+  "code_challenge_method": "S256"
+}

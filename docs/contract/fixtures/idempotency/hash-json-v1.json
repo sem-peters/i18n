@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "kind": "idempotency-hash-vector",
+  "bodyFile": "../exact-replace/desired-v1.json",
+  "bodyMediaType": "application/vnd.i18n.canonical+json",
+  "envelope": {
+    "schemaVersion": 1,
+    "kind": "idempotency-request",
+    "hashAlgorithm": "cjson-v1-sha256",
+    "operation": "applyExactReplace",
+    "applicationScope": "application:acme",
+    "receipt": "r1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "target": {
+      "method": "POST",
+      "route": "/v1/applications/{applicationSlug}/environments/{environmentSlug}/exact-replace:apply",
+      "path": {"applicationSlug": "acme", "environmentSlug": "prod"},
+      "query": {}
+    },
+    "body": {
+      "mediaType": "application/vnd.i18n.canonical+json",
+      "schemaVersion": 1,
+      "payloadSha256": "sha256:d32e8a291518fd11c1fae85d056b214c092bbe5344ce5964eb5cc868e9feabb7"
+    }
+  },
+  "expectedBodySha256": "sha256:d32e8a291518fd11c1fae85d056b214c092bbe5344ce5964eb5cc868e9feabb7",
+  "expectedPayloadHash": "sha256:e954dbec7d5556dd77c806b9020037092510573b180f7f497767db16bcf76766"
+}

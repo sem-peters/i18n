@@ -1,0 +1,3458 @@
+{
+  "schemaVersion": 1,
+  "kind": "deletion-fixture-ddl-v1",
+  "harnessOnly": true,
+  "source": "internal/migrations (P1-002 production DDL)",
+  "prohibitedTables": [
+    "environment_languages",
+    "environment_namespaces"
+  ],
+  "backends": {
+    "postgres": {
+      "tables": [
+        {
+          "name": "users",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "email",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "is_instance_administrator",
+              "type": "BOOLEAN",
+              "notNull": true
+            },
+            {
+              "name": "disabled",
+              "type": "BOOLEAN",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "email"
+            ]
+          ]
+        },
+        {
+          "name": "sessions",
+          "columns": [
+            {
+              "name": "id_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "family_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "last_seen_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "idle_expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "absolute_expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "rotated_to_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "revocation_reason",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "revoked_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "id_hash"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "rotated_to_hash"
+              ],
+              "referencesTable": "sessions",
+              "referencesColumns": [
+                "id_hash"
+              ],
+              "onDelete": ""
+            }
+          ]
+        },
+        {
+          "name": "audit_keys",
+          "columns": [
+            {
+              "name": "key_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "retired_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "key_id"
+          ]
+        },
+        {
+          "name": "audit_events",
+          "columns": [
+            {
+              "name": "sequence",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "occurred_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "schema_version",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "kind",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "actor_type",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "actor_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope_type",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "action",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "request_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "correlation_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "idempotency_key",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "content_revision",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "structure_revision",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "change_counts",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "previous_event_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "event_hmac",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "sequence"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "key_id"
+              ],
+              "referencesTable": "audit_keys",
+              "referencesColumns": [
+                "key_id"
+              ],
+              "onDelete": ""
+            }
+          ]
+        },
+        {
+          "name": "audit_checkpoints",
+          "columns": [
+            {
+              "name": "sequence",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "first_retained_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "last_compacted_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "last_compacted_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "previous_checkpoint_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "checkpoint_hmac",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "sequence"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "key_id"
+              ],
+              "referencesTable": "audit_keys",
+              "referencesColumns": [
+                "key_id"
+              ],
+              "onDelete": ""
+            }
+          ]
+        },
+        {
+          "name": "applications",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "slug"
+            ]
+          ]
+        },
+        {
+          "name": "application_memberships",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "user_id"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_roles",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_role_assignments",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "role_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "user_id",
+            "role_slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "role_slug"
+              ],
+              "referencesTable": "application_roles",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_grants",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "user_id",
+            "scope"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_revisions",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "structure_revision",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "realtime_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_languages",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "locale",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "position",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "is_default_source",
+              "type": "BOOLEAN",
+              "notNull": true
+            },
+            {
+              "name": "catalog_entry",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "google_translate_code",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "locale"
+          ],
+          "unique": [
+            [
+              "application_id",
+              "position"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_namespaces",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "environments",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "position",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "content_revision",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "slug"
+          ],
+          "unique": [
+            [
+              "application_id",
+              "position"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "local_credentials",
+          "columns": [
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "password_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "user_id"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "session_csrf_tokens",
+          "columns": [
+            {
+              "name": "session_id_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "token_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "session_id_hash"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "session_id_hash"
+              ],
+              "referencesTable": "sessions",
+              "referencesColumns": [
+                "id_hash"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "oidc_identities",
+          "columns": [
+            {
+              "name": "issuer",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "subject",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "issuer",
+            "subject"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "oidc_flow_states",
+          "columns": [
+            {
+              "name": "state_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "nonce_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "browser_binding_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "return_to",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "state_hash"
+          ]
+        },
+        {
+          "name": "bootstrap_state",
+          "columns": [
+            {
+              "name": "id",
+              "type": "INTEGER",
+              "notNull": false
+            },
+            {
+              "name": "completed_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ]
+        },
+        {
+          "name": "bootstrap_credentials",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "credential_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "consumed_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "credential_hash"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "instance_secrets",
+          "columns": [
+            {
+              "name": "name",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "material",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "name"
+          ]
+        },
+        {
+          "name": "idempotency_records",
+          "columns": [
+            {
+              "name": "subject",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "operation",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "application_scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "idempotency_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "payload_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "original_status",
+              "type": "INTEGER",
+              "notNull": false
+            },
+            {
+              "name": "summary",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "failure_code",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "failure_retryable",
+              "type": "BOOLEAN",
+              "notNull": true
+            },
+            {
+              "name": "failure_retry_after_seconds",
+              "type": "INTEGER",
+              "notNull": false
+            },
+            {
+              "name": "secret_redacted",
+              "type": "BOOLEAN",
+              "notNull": true
+            },
+            {
+              "name": "receipt_redacted",
+              "type": "BOOLEAN",
+              "notNull": true
+            },
+            {
+              "name": "job_created_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "completed_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "subject",
+            "operation",
+            "application_scope",
+            "idempotency_key"
+          ]
+        },
+        {
+          "name": "logout_replay_records",
+          "columns": [
+            {
+              "name": "subject",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "operation",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "application_scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "idempotency_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "session_key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "session_id_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "revocation_reason",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "csrf_token_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "original_status",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "completed_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "subject",
+            "operation",
+            "application_scope",
+            "idempotency_key"
+          ]
+        },
+        {
+          "name": "translation_keys",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "environment_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "namespace_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "translation_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "environment_slug",
+            "namespace_slug",
+            "translation_key"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "environment_slug"
+              ],
+              "referencesTable": "environments",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "namespace_slug"
+              ],
+              "referencesTable": "application_namespaces",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "translation_values",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "environment_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "namespace_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "translation_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "locale",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "value",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "version",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "environment_slug",
+            "namespace_slug",
+            "translation_key",
+            "locale"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "environment_slug",
+                "namespace_slug",
+                "translation_key"
+              ],
+              "referencesTable": "translation_keys",
+              "referencesColumns": [
+                "application_id",
+                "environment_slug",
+                "namespace_slug",
+                "translation_key"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "locale"
+              ],
+              "referencesTable": "application_languages",
+              "referencesColumns": [
+                "application_id",
+                "locale"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "translation_namespace_revisions",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "environment_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "namespace_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "content_revision",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "environment_slug",
+            "namespace_slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "environment_slug"
+              ],
+              "referencesTable": "environments",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "namespace_slug"
+              ],
+              "referencesTable": "application_namespaces",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_role_grants",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "role_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "role_slug",
+            "scope"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "role_slug"
+              ],
+              "referencesTable": "application_roles",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_api_keys",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_prefix",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_by",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "last_used_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "rotated_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "previous_key_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "previous_valid_until",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "key_hash"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_api_key_grants",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "api_key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "api_key_id",
+            "scope"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "api_key_id"
+              ],
+              "referencesTable": "application_api_keys",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_api_key_role_assignments",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "api_key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "role_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "api_key_id",
+            "role_slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "api_key_id"
+              ],
+              "referencesTable": "application_api_keys",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "role_slug"
+              ],
+              "referencesTable": "application_roles",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        }
+      ]
+    },
+    "sqlite": {
+      "tables": [
+        {
+          "name": "users",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "email",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "is_instance_administrator",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "disabled",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "email"
+            ]
+          ]
+        },
+        {
+          "name": "sessions",
+          "columns": [
+            {
+              "name": "id_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "family_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "last_seen_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "idle_expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "absolute_expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "rotated_to_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "revocation_reason",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "revoked_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "id_hash"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "rotated_to_hash"
+              ],
+              "referencesTable": "sessions",
+              "referencesColumns": [
+                "id_hash"
+              ],
+              "onDelete": ""
+            }
+          ]
+        },
+        {
+          "name": "audit_keys",
+          "columns": [
+            {
+              "name": "key_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "retired_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "key_id"
+          ]
+        },
+        {
+          "name": "audit_events",
+          "columns": [
+            {
+              "name": "sequence",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "occurred_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "schema_version",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "kind",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "actor_type",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "actor_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope_type",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "action",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "request_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "correlation_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "idempotency_key",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "content_revision",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "structure_revision",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "change_counts",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "previous_event_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "event_hmac",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "sequence"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "key_id"
+              ],
+              "referencesTable": "audit_keys",
+              "referencesColumns": [
+                "key_id"
+              ],
+              "onDelete": ""
+            }
+          ]
+        },
+        {
+          "name": "audit_checkpoints",
+          "columns": [
+            {
+              "name": "sequence",
+              "type": "BIGINT",
+              "notNull": false
+            },
+            {
+              "name": "first_retained_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "last_compacted_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "last_compacted_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "previous_checkpoint_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "checkpoint_hmac",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "sequence"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "key_id"
+              ],
+              "referencesTable": "audit_keys",
+              "referencesColumns": [
+                "key_id"
+              ],
+              "onDelete": ""
+            }
+          ]
+        },
+        {
+          "name": "applications",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "slug"
+            ]
+          ]
+        },
+        {
+          "name": "application_memberships",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "user_id"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_roles",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_role_assignments",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "role_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "user_id",
+            "role_slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "role_slug"
+              ],
+              "referencesTable": "application_roles",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_grants",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "user_id",
+            "scope"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_revisions",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "structure_revision",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "realtime_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_languages",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "locale",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "position",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "is_default_source",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "catalog_entry",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "google_translate_code",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "locale"
+          ],
+          "unique": [
+            [
+              "application_id",
+              "position"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_namespaces",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "environments",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "display_name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "position",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "content_revision",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "slug"
+          ],
+          "unique": [
+            [
+              "application_id",
+              "position"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "local_credentials",
+          "columns": [
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "password_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "user_id"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "session_csrf_tokens",
+          "columns": [
+            {
+              "name": "session_id_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "token_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "session_id_hash"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "session_id_hash"
+              ],
+              "referencesTable": "sessions",
+              "referencesColumns": [
+                "id_hash"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "oidc_identities",
+          "columns": [
+            {
+              "name": "issuer",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "subject",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "issuer",
+            "subject"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "oidc_flow_states",
+          "columns": [
+            {
+              "name": "state_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "nonce_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "browser_binding_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "return_to",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "state_hash"
+          ]
+        },
+        {
+          "name": "bootstrap_state",
+          "columns": [
+            {
+              "name": "id",
+              "type": "INTEGER",
+              "notNull": false
+            },
+            {
+              "name": "completed_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ]
+        },
+        {
+          "name": "bootstrap_credentials",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "user_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "credential_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "consumed_at",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "credential_hash"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "user_id"
+              ],
+              "referencesTable": "users",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "instance_secrets",
+          "columns": [
+            {
+              "name": "name",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "material",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "name"
+          ]
+        },
+        {
+          "name": "idempotency_records",
+          "columns": [
+            {
+              "name": "subject",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "operation",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "application_scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "idempotency_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "payload_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "original_status",
+              "type": "INTEGER",
+              "notNull": false
+            },
+            {
+              "name": "summary",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "failure_code",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "failure_retryable",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "failure_retry_after_seconds",
+              "type": "INTEGER",
+              "notNull": false
+            },
+            {
+              "name": "secret_redacted",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "receipt_redacted",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "job_created_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "completed_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "subject",
+            "operation",
+            "application_scope",
+            "idempotency_key"
+          ]
+        },
+        {
+          "name": "logout_replay_records",
+          "columns": [
+            {
+              "name": "subject",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "operation",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "application_scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "idempotency_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "session_key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "session_id_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "revocation_reason",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "csrf_token_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "original_status",
+              "type": "INTEGER",
+              "notNull": true
+            },
+            {
+              "name": "completed_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "subject",
+            "operation",
+            "application_scope",
+            "idempotency_key"
+          ]
+        },
+        {
+          "name": "translation_keys",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "environment_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "namespace_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "translation_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "environment_slug",
+            "namespace_slug",
+            "translation_key"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "environment_slug"
+              ],
+              "referencesTable": "environments",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "namespace_slug"
+              ],
+              "referencesTable": "application_namespaces",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "translation_values",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "environment_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "namespace_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "translation_key",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "locale",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "value",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "version",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "environment_slug",
+            "namespace_slug",
+            "translation_key",
+            "locale"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "environment_slug",
+                "namespace_slug",
+                "translation_key"
+              ],
+              "referencesTable": "translation_keys",
+              "referencesColumns": [
+                "application_id",
+                "environment_slug",
+                "namespace_slug",
+                "translation_key"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "locale"
+              ],
+              "referencesTable": "application_languages",
+              "referencesColumns": [
+                "application_id",
+                "locale"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "translation_namespace_revisions",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "environment_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "namespace_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "content_revision",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "environment_slug",
+            "namespace_slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "environment_slug"
+              ],
+              "referencesTable": "environments",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "namespace_slug"
+              ],
+              "referencesTable": "application_namespaces",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_role_grants",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "role_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "role_slug",
+            "scope"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "role_slug"
+              ],
+              "referencesTable": "application_roles",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_api_keys",
+          "columns": [
+            {
+              "name": "id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "name",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_prefix",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "key_hash",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "state",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_by",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "expires_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "last_used_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "rotated_at",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "previous_key_hash",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "previous_valid_until",
+              "type": "TEXT",
+              "notNull": false
+            }
+          ],
+          "primaryKey": [
+            "id"
+          ],
+          "unique": [
+            [
+              "key_hash"
+            ]
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_api_key_grants",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "api_key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "scope",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "api_key_id",
+            "scope"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "api_key_id"
+              ],
+              "referencesTable": "application_api_keys",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        },
+        {
+          "name": "application_api_key_role_assignments",
+          "columns": [
+            {
+              "name": "application_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "api_key_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "role_slug",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "created_at",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "application_id",
+            "api_key_id",
+            "role_slug"
+          ],
+          "foreignKeys": [
+            {
+              "columns": [
+                "application_id"
+              ],
+              "referencesTable": "applications",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "api_key_id"
+              ],
+              "referencesTable": "application_api_keys",
+              "referencesColumns": [
+                "id"
+              ],
+              "onDelete": "CASCADE"
+            },
+            {
+              "columns": [
+                "application_id",
+                "role_slug"
+              ],
+              "referencesTable": "application_roles",
+              "referencesColumns": [
+                "application_id",
+                "slug"
+              ],
+              "onDelete": "CASCADE"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

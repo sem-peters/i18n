@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/jwks-v1.schema.json",
+  "title": "Public CLI JWT verification keys v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "keys"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "jwks"},
+    "keys": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kty", "use", "alg", "kid", "n", "e"],
+        "properties": {
+          "kty": {"const": "RSA"},
+          "use": {"const": "sig"},
+          "alg": {"const": "RS256"},
+          "kid": {"$ref": "common-v1.schema.json#/$defs/ulid"},
+          "n": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{512}$",
+            "description": "Base64url unsigned modulus for a 3072-bit RSA key (384 bytes, 512 unpadded characters)."
+          },
+          "e": {"const": "AQAB"}
+        }
+      }
+    }
+  },
+  "description": "Public JWKS values only. RS256 CLI access tokens use 3072-bit RSA keys and ULID kid values. Signing-key rotation has a seven-day verification overlap; private keys and key hashes are never returned."
+}

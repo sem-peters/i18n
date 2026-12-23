@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/mutation-result-v1.schema.json",
+  "title": "i18n first-execution mutation result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "operation", "result", "idempotency", "resultExpired"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "mutation-result"},
+    "operation": {"$ref": "common-v1.schema.json#/$defs/operationId"},
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceType"],
+      "properties": {
+        "resourceType": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}$"},
+        "resourceId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "state": {"type": "string", "minLength": 1, "maxLength": 32},
+        "changeCounts": {"$ref": "common-v1.schema.json#/$defs/changeCounts"},
+        "revisionVector": {"$ref": "common-v1.schema.json#/$defs/revisionVector"},
+        "secret": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Only an endpoint-specific first execution may return a newly generated secret once. It is never stored in the replay summary."
+        },
+        "secretRedacted": {"type": "boolean"},
+        "receipt": {"type": "string", "pattern": "^r1_[A-Za-z0-9_-]{43}$"},
+        "receiptExpiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+        "desiredPayloadHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+        "changeSetHash": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+      }
+    },
+    "idempotency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["idempotencyKey", "payloadHash", "replayed", "completedAt", "expiresAt"],
+      "properties": {
+        "idempotencyKey": {"$ref": "common-v1.schema.json#/$defs/ulid"},
+        "payloadHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+        "replayed": {"const": false},
+        "completedAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+        "expiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+        "jobResultExpiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"}
+      }
+    },
+    "resultExpired": {"const": false}
+  }
+}

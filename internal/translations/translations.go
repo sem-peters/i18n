@@ -1,0 +1,454 @@
+// Package translations implements the translation CRUD and structured-filter
+// application service of implementation plan P2-007 (requirements DOM-007,
+// DOM-010, DOM-012, API-008).
+//
+// # Scope
+//
+// The service is the authorization- and idempotency-aware layer directly
+// above the P2-006 storage primitives. It composes, by constructor
+// injection:
+//
+//   - the P2-006 domain.TranslationStore (key/value storage semantics,
+//     DOM-007/008/009/011/013), which it never redefines;
+//   - the P2-001 authz.Engine (the AUTH-003 scope matrix), which decides
+//     every read (content.read) and write (content.write);
+//   - the P2-001 idempotency.Service (the shared API-008 primitive), which
+//     wraps every public mutation with ULID single-flight, original-status
+//     replay, payload-mismatch 409, and expiry 410;
+//   - an AuditRecorder contract port (the translation.* action contracts),
+//     following the identity package's P1-003 pattern. Durable mutation
+//     auditing through the P1-005 AuditAppender is delivered by the audit
+//     package's TranslationBridge (P2-012, ADR-0037); the P2-014 composition
+//     root will inject it at the wiring seam below, not here (no production
+//     composition root mounts this service yet).
+//
+// The service owns:
+//
+//   - Environment-local create/read/update/delete of key presence and
+//     values (DOM-007): every command is scoped to one application, one
+//     environment, and one namespace; key presence and values are
+//     environment-local, so the same key text in another environment or
+//     namespace is independent.
+//   - The integrated translation-aware environment-local DELETE acceptance
+//     (DOM-010): DeleteKey removes environment-local key presence together
+//     with its values through the P2-006 storage primitive, under P2-001
+//     authorization, with audit evidence. Application, environment,
+//     namespace, and language cascade activation remains P7-006 and is
+//     deliberately NOT implemented here.
+//   - Structured search only (DOM-012): ListCells supports environment,
+//     namespace, locale, missing/empty state, exact-key, and key-prefix
+//     filters with deterministic cursor pagination. There is no arbitrary
+//     value substring or full-text search in v1.
+//   - API-008 on every public mutation: each mutation builds the ADR-0011
+//     canonical payload hash over the target (path identity) and body and
+//     executes through idempotency.Service.DoTx, so the domain mutation and
+//     the completed idempotency record commit in one transaction.
+//
+// # Layering (ADR-0002)
+//
+// The package depends on internal/domain, internal/authz,
+// internal/idempotency, internal/canonical, and the driver-neutral
+// internal/storage/contract. It imports no concrete database adapter and no
+// HTTP package; the canonical REST endpoints that mount this service are
+// P2-009 scope. It defines its own audit contract port and never imports
+// internal/audit (the dependency runs one-directionally from audit to this
+// package, exactly like audit/identity.go).
+//
+// # Error model
+//
+// Every failure is an *Error carrying an HTTP status mapping and a stable
+// machine-readable code (ADR-0026), so the future HTTP layer (P2-009) and
+// the conformance suite assert on the same surface. Authorization is
+// evaluated BEFORE the idempotency primitive on every call (ADR-0011
+// section 3 processing order), so a revocation denies a replay immediately
+// and authorization failures are never recorded as idempotency outcomes.
+package translations
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/sempeters/i18n/internal/authz"
+	"github.com/sempeters/i18n/internal/domain"
+	"github.com/sempeters/i18n/internal/idempotency"
+	"github.com/sempeters/i18n/internal/snapshotfile"
+)
+
+// Stable machine-readable error codes (ADR-0026). The HTTP layer maps these
+// onto the contract error schema in P2-009; the conformance suite asserts
+// them directly.
+const (
+	CodePermissionDenied         = "permission_denied"
+	CodeApplicationNotFound      = "application_not_found"
+	CodeEnvironmentNotFound      = "environment_not_found"
+	CodeNamespaceNotFound        = "namespace_not_found"
+	CodeLanguageNotFound         = "language_not_found"
+	CodeTranslationKeyNotFound   = "translation_key_not_found"
+	CodeInvalidArgument          = "invalid_argument"
+	CodeInvalidTranslationKey    = "invalid_translation_key"
+	CodeInvalidTranslationValue  = "invalid_translation_value"
+	CodeTranslationValueTooLarge = "translation_value_too_large"
+	CodeValueVersionConflict     = "value_version_conflict"
+	CodeBulkUpsertLimitExceeded  = "bulk_limit_exceeded"
+	CodeInternalError            = "internal_error"
+)
+
+// Error is one service-level failure: an HTTP status mapping, a stable
+// machine-readable code, and the wrapped cause.
+type Error struct {
+	Status int
+	Code   string
+	Err    error
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("HTTP %d %s: %v", e.Status, e.Code, e.Err)
+}
+
+// Unwrap returns the wrapped cause.
+func (e *Error) Unwrap() error { return e.Err }
+
+func newError(status int, code string, err error) *Error {
+	return &Error{Status: status, Code: code, Err: err}
+}
+
+// errPermissionDenied builds the 403 default-deny answer. The reason is the
+// engine's machine-readable, non-secret decision reason.
+func errPermissionDenied(action authz.Action, reason string) *Error {
+	return newError(403, CodePermissionDenied,
+		fmt.Errorf("action %q denied (%s)", action, reason))
+}
+
+// Actor is the authenticated principal driving one call. Subject is the
+// authz engine subject; its String() form ("user:<id>" / "api-key:<id>") is
+// exactly the API-008 idempotency subject and the audit actor identity, so
+// the three consumers can never disagree about who acted.
+type Actor struct {
+	Subject authz.Subject
+}
+
+// Validate checks the actor subject shape.
+func (a Actor) Validate() error {
+	if err := a.Subject.Validate(); err != nil {
+		return newError(400, CodeInvalidArgument, fmt.Errorf("actor: %w", err))
+	}
+	return nil
+}
+
+// Service is the translation application service. The zero value is not
+// usable; construct one with NewService.
+type Service struct {
+	db                        domain.DB // pool handle; reads and read-only snapshots
+	rebind                    domain.Rebinder
+	storeOpts                 []domain.StoreOption
+	applications              *domain.ApplicationStore
+	languages                 *domain.LanguageStore
+	namespaces                *domain.NamespaceStore
+	environments              *domain.EnvironmentStore
+	engine                    *authz.Engine
+	idem                      *idempotency.Service
+	audit                     AuditRecorder
+	snapshotFiles             *snapshotfile.Manager
+	bulkUpsertMaxValues       int
+	bulkUpsertMaxDecodedBytes int64
+}
+
+// Config carries the service's injected dependencies as a named struct
+// (round-1 ux-m8: the constructor previously took eight positional
+// parameters, which invited misordered wiring at the composition root).
+type Config struct {
+	// DB is the pool handle (a *sql.DB or *contract.Handle) used for reads and
+	// for the read-only snapshots ListCells takes.
+	DB domain.DB
+	// Rebind is the backend placeholder rebinder.
+	Rebind domain.Rebinder
+	// StoreOptions are the domain store options (clock, ID generator) reused
+	// when a mutation builds a transaction-bound store inside the idempotency
+	// DoTx handler.
+	StoreOptions []domain.StoreOption
+	// Applications resolves public application slugs to internal IDs.
+	Applications *domain.ApplicationStore
+	// Languages reads the application's ordered locale list (grid dimension).
+	Languages *domain.LanguageStore
+	// Namespaces reads the application's namespace set (grid dimension).
+	Namespaces *domain.NamespaceStore
+	// Environments checks environment existence for deterministic filter-target
+	// classification (coherence M2).
+	Environments *domain.EnvironmentStore
+	// Engine is the P2-001 authorization engine.
+	Engine *authz.Engine
+	// Idempotency is the P2-001 shared API-008 primitive.
+	Idempotency *idempotency.Service
+	// Audit is the audit contract recorder; nil keeps the no-op recorder.
+	// Replays never re-emit; only a committed first execution emits.
+	Audit AuditRecorder
+	// SnapshotFiles is the P3-002 bounded, access-controlled temporary-file
+	// manager used by ExportSnapshotFile to materialize disk-backed export
+	// snapshots (API-003, SEC-004). Nil selects snapshotfile.DefaultManager()
+	// (the OS temp directory with DefaultBounds), so existing composition roots
+	// gain disk-backed exports without wiring; tests and the production root
+	// inject an explicit manager to control the directory and bounds.
+	SnapshotFiles *snapshotfile.Manager
+	// BulkUpsertMaxValues is the P3-008 configurable cap on one bulk upsert
+	// batch's value count (SEC-004). Zero selects domain.MaxBulkUpsertValues
+	// (the DOM-013 normative ceiling). A configured value above the ceiling is
+	// clamped to the ceiling — configuration may lower the limit to shed load
+	// earlier but never weaken the normative bound.
+	BulkUpsertMaxValues int
+	// BulkUpsertMaxDecodedBytes is the P3-008 configurable cap on one bulk
+	// upsert batch's decoded size in bytes (SEC-004). Zero selects
+	// domain.MaxBulkUpsertDecodedBytes (the DOM-013 normative ceiling). A
+	// configured value above the ceiling is clamped to the ceiling.
+	BulkUpsertMaxDecodedBytes int64
+}
+
+// NewService builds the translation service over the injected Config. It
+// returns an error on nil required dependencies, which are programmer errors
+// surfaced at the composition root.
+func NewService(cfg Config) (*Service, error) {
+	if cfg.DB == nil {
+		return nil, fmt.Errorf("translations: NewService requires a database handle")
+	}
+	if cfg.Rebind == nil {
+		return nil, fmt.Errorf("translations: NewService requires a rebinder")
+	}
+	if cfg.Applications == nil {
+		return nil, fmt.Errorf("translations: NewService requires an application store")
+	}
+	if cfg.Languages == nil {
+		return nil, fmt.Errorf("translations: NewService requires a language store")
+	}
+	if cfg.Namespaces == nil {
+		return nil, fmt.Errorf("translations: NewService requires a namespace store")
+	}
+	if cfg.Environments == nil {
+		return nil, fmt.Errorf("translations: NewService requires an environment store")
+	}
+	if cfg.Engine == nil {
+		return nil, fmt.Errorf("translations: NewService requires an authorization engine")
+	}
+	if cfg.Idempotency == nil {
+		return nil, fmt.Errorf("translations: NewService requires an idempotency service")
+	}
+	audit := cfg.Audit
+	if audit == nil {
+		audit = NoopAuditRecorder
+	}
+	snapshotFiles := cfg.SnapshotFiles
+	if snapshotFiles == nil {
+		var err error
+		snapshotFiles, err = snapshotfile.DefaultManager()
+		if err != nil {
+			return nil, fmt.Errorf("translations: NewService default snapshot file manager: %w", err)
+		}
+	}
+	// P3-008: clamp the configurable bulk upsert limits to the DOM-013
+	// normative ceilings. Zero selects the ceiling; a value above the ceiling
+	// is clamped down (configuration may lower the limit to shed load earlier
+	// but never weaken the normative bound).
+	bulkUpsertMaxValues := cfg.BulkUpsertMaxValues
+	if bulkUpsertMaxValues <= 0 || bulkUpsertMaxValues > domain.MaxBulkUpsertValues {
+		bulkUpsertMaxValues = domain.MaxBulkUpsertValues
+	}
+	bulkUpsertMaxDecodedBytes := cfg.BulkUpsertMaxDecodedBytes
+	if bulkUpsertMaxDecodedBytes <= 0 || bulkUpsertMaxDecodedBytes > domain.MaxBulkUpsertDecodedBytes {
+		bulkUpsertMaxDecodedBytes = domain.MaxBulkUpsertDecodedBytes
+	}
+	return &Service{
+		db:                        cfg.DB,
+		rebind:                    cfg.Rebind,
+		storeOpts:                 cfg.StoreOptions,
+		applications:              cfg.Applications,
+		languages:                 cfg.Languages,
+		namespaces:                cfg.Namespaces,
+		environments:              cfg.Environments,
+		engine:                    cfg.Engine,
+		idem:                      cfg.Idempotency,
+		audit:                     audit,
+		snapshotFiles:             snapshotFiles,
+		bulkUpsertMaxValues:       bulkUpsertMaxValues,
+		bulkUpsertMaxDecodedBytes: bulkUpsertMaxDecodedBytes,
+	}, nil
+}
+
+// storeOn builds a translation store over the given handle. For the pool
+// handle this is a read store; inside an idempotency DoTx handler the handle
+// is the ambient *sql.Tx, so the domain mutation joins the idempotency
+// transaction (the domain ambient-transaction pattern) and commits atomically
+// with the completed idempotency record.
+func (s *Service) storeOn(db domain.DBTX) *domain.TranslationStore {
+	return domain.NewTranslationStore(db, s.rebind, s.storeOpts...)
+}
+
+// resolveApplication maps the public application slug to the stored
+// application (whose ID the domain stores and the authz engine key on). A
+// missing application reports CodeApplicationNotFound.
+//
+// P2-009 round-1 F5: the HTTP layer resolves the application once per request
+// (reqscope.ResolveApplication, which applies the fixed 404 for unknown slugs
+// and the cross-application API-key bind at resolution time) and carries the
+// resolved application through the request context (WithResolvedApplication).
+// When the carried application's slug matches this call's slug, the duplicate
+// BySlug read is skipped — the carrier IS the same request's resolution, so
+// the service observes exactly what the gate authorized. The slug equality
+// check keeps the seam honest: an absent or mismatched carrier falls back to
+// the authoritative store read, so every non-HTTP caller (tests, future
+// composition roots) keeps the original behavior unchanged.
+func (s *Service) resolveApplication(ctx context.Context, slug string) (domain.Application, error) {
+	if err := domain.ValidateSlug(slug); err != nil {
+		return domain.Application{}, newError(400, CodeInvalidArgument, fmt.Errorf("application slug: %w", err))
+	}
+	if application, ok := resolvedApplicationFromContext(ctx); ok && application.Slug == slug {
+		return application, nil
+	}
+	application, err := s.applications.BySlug(ctx, slug)
+	if err != nil {
+		if errors.Is(err, domain.ErrApplicationNotFound) {
+			return domain.Application{}, newError(404, CodeApplicationNotFound, fmt.Errorf("application %q", slug))
+		}
+		return domain.Application{}, newError(500, CodeInternalError, fmt.Errorf("resolve application %q: %w", slug, err))
+	}
+	return application, nil
+}
+
+// resolvedApplicationContextKey is the unexported context key type for the
+// resolved-application carrier (P2-009 round-1 F5). Unexported so no package
+// outside internal/translations can forge or misread the carrier; the HTTP
+// layer sets it through WithResolvedApplication only after reqscope's
+// ResolveApplication succeeded.
+type resolvedApplicationContextKey struct{}
+
+// WithResolvedApplication returns a context carrying the application the
+// HTTP layer already resolved for this request, so the service skips the
+// duplicate BySlug read (P2-009 round-1 F5). The service verifies the
+// carrier's slug against each command's slug before trusting it.
+func WithResolvedApplication(ctx context.Context, application domain.Application) context.Context {
+	return context.WithValue(ctx, resolvedApplicationContextKey{}, application)
+}
+
+// resolvedApplicationFromContext reads the carried application, if any.
+func resolvedApplicationFromContext(ctx context.Context) (domain.Application, bool) {
+	application, ok := ctx.Value(resolvedApplicationContextKey{}).(domain.Application)
+	return application, ok
+}
+
+// authorize runs one engine decision and maps a default-deny to the 403
+// service error. Infrastructure failures surface as 500.
+func (s *Service) authorize(ctx context.Context, actor Actor, action authz.Action, applicationID, environment, namespace string) error {
+	decision, err := s.engine.Authorize(ctx, authz.Request{
+		Subject:       actor.Subject,
+		Action:        action,
+		ApplicationID: applicationID,
+		Environment:   environment,
+		Namespace:     namespace,
+	})
+	if err != nil {
+		return newError(500, CodeInternalError, fmt.Errorf("authorize %q: %w", action, err))
+	}
+	if !decision.Allowed {
+		return errPermissionDenied(action, decision.Reason)
+	}
+	return nil
+}
+
+// classifyDomainError maps a domain store failure onto the service error
+// surface. It reports known=true for the expected business-rule sentinels
+// (which a mutation records as a known-failure idempotency outcome) and
+// known=false for infrastructure failures (which roll the transaction back
+// and follow idempotency recovery rather than being recorded).
+//
+// # The known=true set is exactly the no-content-write sentinels (round-1 F2)
+//
+// A known=true sentinel is recorded as a known-failure idempotency outcome
+// with a nil handler error, which COMMITS the ambient DoTx transaction. That
+// is only honest when the failing store call made no content or revision
+// write — no translation-table write and no revision advance. (Precision
+// note, P2-008 R1: the revision-row lock is a no-op UPDATE of
+// application_revisions that physically rewrites the lock row while changing
+// no data; the invariant is about content and revisions, not physical row
+// rewrites.) Every sentinel mapped known=true here is raised by the domain
+// store BEFORE any content write at every call site this package uses:
+//
+//   - the not-found sentinels come from lockApplicationRevisionRowTx (the
+//     first statement) or the requireEnvironmentRow/requireNamespaceRow/
+//     requireLanguageRow/readKey guards, all of which precede any insert or
+//     delete;
+//   - the invalid-* sentinels are input validation, which this package also
+//     repeats before DoTx, so they are doubly unreachable inside a handler;
+//   - ErrValueVersionConflict has been known=true since P2-008: the domain
+//     putValue now reads the value row and completes the compare-and-swap
+//     base-version check BEFORE ensureKeyTx (the only statement that can
+//     insert), so every conflict branch makes no content or revision write by
+//     construction — pinned by domain
+//     TestTranslationCompareAndSwapConflictIsWriteFree inside a committing
+//     ambient transaction on both backends. (P2-007 round-1 F2 deliberately
+//     left it known=false because the P2-006 statement order could raise it
+//     after ensureKeyTx inserted a key-presence row; ADR-0032 records the
+//     reorder that lifted that
+//     restriction.)
+func classifyDomainError(err error) (status int, code string, known bool) {
+	switch {
+	case errors.Is(err, domain.ErrApplicationNotFound):
+		return 404, CodeApplicationNotFound, true
+	case errors.Is(err, domain.ErrEnvironmentNotFound):
+		return 404, CodeEnvironmentNotFound, true
+	case errors.Is(err, domain.ErrNamespaceNotFound):
+		return 404, CodeNamespaceNotFound, true
+	case errors.Is(err, domain.ErrLanguageNotFound):
+		return 404, CodeLanguageNotFound, true
+	case errors.Is(err, domain.ErrTranslationKeyNotFound):
+		return 404, CodeTranslationKeyNotFound, true
+	case errors.Is(err, domain.ErrValueVersionConflict):
+		return 409, CodeValueVersionConflict, true
+	case errors.Is(err, domain.ErrInvalidTranslationKey):
+		return 400, CodeInvalidTranslationKey, true
+	case errors.Is(err, domain.ErrInvalidTranslationValue):
+		return 400, CodeInvalidTranslationValue, true
+	case errors.Is(err, domain.ErrTranslationValueTooLarge):
+		// P2-009 round-1 (ux minor 8): known=false. The registry maps this
+		// sentinel to 413 value_too_large, and 413 is NOT in the OpenAPI
+		// x-api008-replay-contract recordableStatuses — recording it would
+		// produce a replay envelope the contract forbids. The sentinel is
+		// unreachable inside a mutate handler anyway (the service re-validates
+		// the value bytes before DoTx), so if it ever fired here it must roll
+		// back as a non-recorded rejection, never record a 400/413 outcome.
+		return 400, CodeTranslationValueTooLarge, false
+	case errors.Is(err, domain.ErrBulkUpsertLimitExceeded):
+		// P3-005: same posture as ErrTranslationValueTooLarge — the registry
+		// maps this sentinel to 413 bulk_limit_exceeded, which is not in the
+		// recordable statuses, so known=false. The service pre-validates the
+		// batch before DoTx, making this unreachable inside a handler; if it
+		// ever fired it must roll back, never record.
+		return 400, CodeBulkUpsertLimitExceeded, false
+	case errors.Is(err, domain.ErrInvalidSlug),
+		errors.Is(err, domain.ErrInvalidLocale),
+		errors.Is(err, domain.ErrInvalidDescriptor),
+		errors.Is(err, domain.ErrInvalidBaseVersion):
+		return 400, CodeInvalidArgument, true
+	case errors.Is(err, domain.ErrStorageUnavailable):
+		// P2-009 round-1 F4: infrastructure failure with a truthful 503
+		// status at the service level (ADR-0026 D2). known=false either way —
+		// the transaction rolls back and follows idempotency recovery — and
+		// the HTTP layer maps the wrapped sentinel chain to 503
+		// database_unavailable with Retry-After (it checks the sentinels
+		// before the service-code mapping for exactly this case).
+		return 503, CodeInternalError, false
+	default:
+		// Every infrastructure failure: not a recorded outcome, so the
+		// transaction rolls back and follows idempotency recovery.
+		return 500, CodeInternalError, false
+	}
+}
+
+// mapIdempotencyError converts an idempotency primitive failure onto the
+// service error surface, preserving its HTTP status and machine-readable code
+// (409 idempotency_payload_mismatch, 410 idempotency_key_expired, 400
+// invalid_idempotency_key, 503 idempotency_recovery_required/wait_timeout).
+func mapIdempotencyError(err error) error {
+	var idemErr *idempotency.Error
+	if errors.As(err, &idemErr) {
+		return newError(idemErr.Status, idemErr.Code, err)
+	}
+	return newError(500, CodeInternalError, err)
+}

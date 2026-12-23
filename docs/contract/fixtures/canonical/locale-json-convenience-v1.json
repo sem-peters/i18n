@@ -1,0 +1,18 @@
+{
+  "de": {
+    "web": {
+      "a.literal": ""
+    }
+  },
+  "en": {
+    "web": {
+      "a.literal": "Hello",
+      "unicode": "Hello 🌍\r\n"
+    }
+  },
+  "fr": {
+    "web": {
+      "unicode": ""
+    }
+  }
+}

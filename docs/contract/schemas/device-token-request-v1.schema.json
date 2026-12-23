@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/device-token-request-v1.schema.json",
+  "title": "OAuth device token polling request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["grant_type", "device_code", "client_id", "code_verifier"],
+  "properties": {
+    "grant_type": {"const": "urn:ietf:params:oauth:grant-type:device_code"},
+    "device_code": {"type": "string", "pattern": "^dc1_[A-Za-z0-9_-]{43}$"},
+    "client_id": {"const": "i18nctl"},
+    "code_verifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$",
+      "description": "Unpadded base64url encoding of 64 CSPRNG bytes; the server verifies its S256 challenge before revealing state."
+    }
+  },
+  "description": "Parsed application/x-www-form-urlencoded RFC 8628 token request with the native CLI S256 binding. This is OAuth wire format, not CJSONv1; no client_secret or Idempotency-Key is accepted."
+}

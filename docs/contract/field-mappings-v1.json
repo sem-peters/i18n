@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "kind": "field-mappings",
+  "fields": [
+    {
+      "logicalName": "result_expired",
+      "canonicalName": "resultExpired",
+      "canonicalJson": "resultExpired",
+      "canonicalNdjson": "resultExpired",
+      "openapi": "resultExpired",
+      "generatedSpaTypes": "resultExpired",
+      "stableCliJson": "resultExpired",
+      "stableCliNdjson": "resultExpired",
+      "cliHumanPresentation": "result_expired=true|result_expired=false",
+      "specificationProse": "result_expired=true",
+      "snakeCaseAliasAccepted": false,
+      "dualSpellingResponseAllowed": false
+    }
+  ],
+  "conventions": {
+    "errorCodes": "snake_case remains unchanged; job_result_expired is an error code, not a property alias"
+  },
+  "adr": "ADR-0018 section 1"
+}

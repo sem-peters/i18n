@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "kind": "recovery-contract",
+  "adr": "ADR-0019 sections 2–4",
+  "idempotency": {
+    "states": ["running", "completed", "recovery_required", "aborted"],
+    "transitions": [
+      {"from": "running", "to": "completed", "when": "durable outcome is recorded"},
+      {"from": "running", "to": "recovery_required", "when": "owner crash or uncertain lease"},
+      {"from": "recovery_required", "to": "completed", "when": "durable evidence proves the original outcome"},
+      {"from": "recovery_required", "to": "aborted", "when": "reconciliation proves no outcome can be reconstructed"}
+    ],
+    "terminalStates": ["completed", "aborted"],
+    "forbiddenTransitions": ["recovery_required→running", "aborted→running", "completed→running"],
+    "ownership": {
+      "bootEpochRequired": true,
+      "ownerEpochRequired": true,
+      "rule": "Only the current boot epoch's fenced owner may finish owned work. A stale owner cannot complete or mutate the record. Crash/uncertain lease moves running to recovery_required; reconciliation never automatically returns to running."
+    },
+    "reconciliation": {
+      "allowedEvidence": ["database_transaction", "durable_job_id_and_state", "outbox"],
+      "timeoutIsEvidenceOfSuccess": false,
+      "insufficientEvidenceState": "recovery_required",
+      "providerRule": "Persist job ID before provider calls; attach to that job and make no new provider call until its state is known."
+    },
+    "retryRule": "Same hash waits/replays; different hash returns 409. recovery_required returns 503 idempotency_recovery_required. aborted replays its bounded recorded failure; intentional rerun requires a fresh ULID.",
+    "replaySchema": "schemas/idempotent-replay-v1.schema.json"
+  },
+  "outbox": {
+    "states": ["pending", "published", "compacted"],
+    "rule": "Content and outbox insert commit together; wakeup follows commit. Compaction removes only a durable prefix and records earliestReplayableSequence/highWaterMark. An older requested position forces atomic snapshot resynchronization, never a silent gap.",
+    "noopRule": "A successful copy/exact-replace apply emits one environment-replaced event even when noop is true; ordinary identical single-value writes emit no content event. This is a contract rule, not database/outbox proof."
+  },
+  "relatedModels": {
+    "TR-005": "Bound-job reconciliation attaches to durable job state and aborts on bound revision/provider-policy changes; no Phase 6 implementation is claimed.",
+    "TR-009": "Cancellation/apply races follow durable job state; no cancellation or provider-call implementation is claimed."
+  },
+  "implementationOwnership": {
+    "owner": "Server/idempotency implementation owner",
+    "tasks": ["P2-001", "P7-005"],
+    "status": "contract-only; durable implementation and dual-database crash evidence remain later work"
+  }
+}

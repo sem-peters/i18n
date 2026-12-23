@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "kind": "idempotency-hash-vector",
+  "bodyFile": "ordinary-application-create-input-v1.json",
+  "bodyMediaType": "application/json",
+  "envelope": {
+    "schemaVersion": 1,
+    "kind": "idempotency-request",
+    "hashAlgorithm": "cjson-v1-sha256",
+    "operation": "createApplication",
+    "applicationScope": "instance",
+    "target": {
+      "method": "POST",
+      "route": "/v1/applications",
+      "path": {},
+      "query": {}
+    },
+    "body": {
+      "mediaType": "application/json",
+      "contentSchema": "https://github.com/sempeters/i18n/api/openapi/v1/openapi.json#/components/schemas/ApplicationCreate",
+      "schemaVersion": 1,
+      "payloadSha256": "sha256:6dd53b47de1e1c7d6ffc51c852bc5ed6ee1c3aa48a794313a710217e30bb831e"
+    }
+  },
+  "expectedBodySha256": "sha256:6dd53b47de1e1c7d6ffc51c852bc5ed6ee1c3aa48a794313a710217e30bb831e",
+  "expectedPayloadHash": "sha256:7c3664f2446e195cabb7e20bbb0992e0a2886d524a3fd3b7f4ed229292047993"
+}

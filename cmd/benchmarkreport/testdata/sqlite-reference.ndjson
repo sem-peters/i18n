@@ -1,0 +1,2 @@
+{"backend":"sqlite","operation":"namespace_read","duration_nanos":125,"value_count":4000}
+{"backend":"sqlite","operation":"metadata_read","duration_nanos":75,"value_count":1}

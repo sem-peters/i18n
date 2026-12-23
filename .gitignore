@@ -1,0 +1,43 @@
+# Local build and tool output
+/.tmp/
+/bin/
+/dist/
+/server
+/i18n-server
+*.exe
+*.test
+*.out
+*.pid
+server.pid
+
+# Go coverage and profiling
+coverage.out
+*.pprof
+
+# Web dependencies and generated assets
+/web/node_modules/
+/web/e2e/node_modules/
+/web/dist/
+/web/.license-report.json
+/web/*.tsbuildinfo
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+/i18n.yaml
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+*.swp
+
+# Compiled binaries and local runtime artifacts
+/i18nctl
+/securitysuite
+/conformance.test
+/data/
+/node_modules/
+/pwd

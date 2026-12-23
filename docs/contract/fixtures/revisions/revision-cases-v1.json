@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "kind": "revision-contract-cases",
+  "status": "superseded-expectations-not-acceptance-evidence",
+  "blocker": {
+    "adr": "ADR-0019 section 5 controls; ADR-0017 ETag v2 is withdrawn and non-normative",
+    "reason": "The old same-ETag/304 reorder expectations are superseded. Exact-byte algorithm v1 hashes actual representation bytes including embedded structureRevision, so reorder may change representationSha256 and ETag and an old validator receives 200 with the new coherent body. The new current validator may receive 304. Only the response-model inputs are reused; old expected hashes/statuses and all ETag v2/projected incarnation fixtures are not acceptance evidence."
+  },
+  "base": {
+    "exportStructureInput": {
+      "schemaVersion": 1,
+      "kind": "export-structure",
+      "locales": ["en", "fr", "de"],
+      "namespaces": ["empty", "web"]
+    },
+    "representationFile": "../canonical/snapshot-missing-empty-v1.json",
+    "target": {"application": "acme", "environment": "prod", "namespace": null},
+    "format": "canonical-json",
+    "exportSchemaVersion": 1,
+    "contentRevision": "42",
+    "structureRevision": "7",
+    "contentEncoding": "identity"
+  },
+  "expectedBase": {
+    "exportStructureHash": "sha256:43a67d4edce3aefa5e3703e0e82a4624693ecf7126a717a99ac8ae03420ecc7d",
+    "representationSha256": "sha256:ce0bd4387b162edbd4b4e3424451ca47eeb28ba9ae396437dc78e1d1fc482e1f",
+    "strongEtag": "\"v1-a623ff0f5e4790bc783b466be519091ac864533d6890bb492eba679ec19b98da\"",
+    "weakEtag": "W/\"v1-a623ff0f5e4790bc783b466be519091ac864533d6890bb492eba679ec19b98da\""
+  },
+  "cases": [
+    {
+      "name": "gzip_uses_corresponding_weak_etag_and_vary",
+      "overrides": {"contentEncoding": "gzip"},
+      "expected": {"exportStructureHashSameAsBase": true, "representationSha256SameAsBase": true, "weakEtagSameAsBase": true, "strongEtagEmitted": false, "vary": "Accept-Encoding", "weakConditionalMatch": true}
+    },
+    {
+      "name": "environment_only_reorder_changes_structure_header_but_not_content_etag",
+      "overrides": {"structureRevision": "8"},
+      "expected": {"exportStructureHashSameAsBase": true, "representationSha256SameAsBase": true, "strongEtagSameAsBase": true, "weakEtagSameAsBase": true, "structureRevisionHeader": "8"}
+    },
+    {
+      "name": "ordered_language_change_changes_export_structure_and_etag",
+      "overrides": {"exportStructureInput": {"locales": ["fr", "en", "de"]}},
+      "expected": {"exportStructureHashSameAsBase": false, "strongEtagSameAsBase": false}
+    },
+    {
+      "name": "namespace_set_change_changes_export_structure_and_etag",
+      "overrides": {"exportStructureInput": {"namespaces": ["empty", "web", "z-extra"]}},
+      "expected": {"exportStructureHashSameAsBase": false, "strongEtagSameAsBase": false}
+    },
+    {
+      "name": "ndjson_format_changes_representation_and_etag",
+      "overrides": {"format": "canonical-ndjson", "representationFile": "../canonical/snapshot-missing-empty-v1.ndjson"},
+      "expected": {"exportStructureHashSameAsBase": true, "representationSha256SameAsBase": false, "strongEtagSameAsBase": false}
+    },
+    {
+      "name": "requested_scope_is_etag_bound_synthetic_algorithm_case",
+      "overrides": {"target": {"namespace": "web"}},
+      "expected": {"strongEtagSameAsBase": false}
+    },
+    {
+      "name": "content_revision_is_etag_bound",
+      "overrides": {"contentRevision": "43"},
+      "expected": {"strongEtagSameAsBase": false}
+    },
+    {
+      "name": "export_schema_version_is_etag_bound_synthetic_future_case",
+      "overrides": {"exportSchemaVersion": 2},
+      "expected": {"strongEtagSameAsBase": false}
+    }
+  ],
+  "conditionalCases": [
+    {"name": "identity_strong_tag_gets_304", "ifNoneMatch": "$baseStrongEtag", "expectedStatus": 304, "expectedStructureRevision": "7", "expectedPayload": false},
+    {"name": "identity_weak_tag_uses_http_weak_comparison_and_gets_304", "ifNoneMatch": "$baseWeakEtag", "expectedStatus": 304, "expectedStructureRevision": "7", "expectedPayload": false},
+    {"name": "gzip_strong_tag_matches_weakly_and_gets_304", "contentEncoding": "gzip", "ifNoneMatch": "$baseStrongEtag", "expectedStatus": 304, "expectedStructureRevision": "7", "expectedPayload": false},
+    {"name": "gzip_weak_tag_gets_304", "contentEncoding": "gzip", "ifNoneMatch": "$baseWeakEtag", "expectedStatus": 304, "expectedStructureRevision": "7", "expectedPayload": false},
+    {"name": "different_tag_gets_200", "ifNoneMatch": "\"v1-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"", "expectedStatus": 200, "expectedStructureRevision": "7", "expectedPayload": true},
+    {"name": "environment_reorder_gets_304_with_new_structure_header", "structureRevision": "8", "ifNoneMatch": "$baseStrongEtag", "expectedStatus": 304, "expectedStructureRevision": "8", "expectedPayload": false}
+  ]
+}

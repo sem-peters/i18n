@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/copy-apply-v1.schema.json",
+  "title": "Reviewed immediate-predecessor copy apply v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "sourceContentRevision",
+    "targetContentRevision",
+    "structureRevision",
+    "changeSetHash"
+  ],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "copy-apply"},
+    "sourceContentRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+    "targetContentRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+    "structureRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+    "changeSetHash": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+  },
+  "description": "Canonical copy-apply content with required schemaVersion/kind and its original revision/hash bindings. X-I18N-Receipt is separate and hashed in the API-008 envelope. If-Match is not accepted. Incarnation/ABA bindings are held pending the approved revision-domain table and phase/DEP placement; this schema is not acceptance evidence for those held items."
+}

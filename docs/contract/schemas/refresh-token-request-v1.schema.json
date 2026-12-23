@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/refresh-token-request-v1.schema.json",
+  "title": "OAuth refresh token request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["grant_type", "refresh_token", "client_id"],
+  "properties": {
+    "grant_type": {"const": "refresh_token"},
+    "refresh_token": {"type": "string", "pattern": "^rt1_[A-Za-z0-9_-]{43}$"},
+    "client_id": {"const": "i18nctl"}
+  },
+  "description": "Parsed application/x-www-form-urlencoded OAuth refresh grant for a first-party CLI token family. Refresh tokens are opaque, never JWTs, and no client_secret or Idempotency-Key is accepted."
+}

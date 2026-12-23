@@ -1,0 +1,21 @@
+extends:
+  - "spectral:oas"
+rules:
+  contract-only-status:
+    description: "The skeleton must not imply that endpoints are implemented."
+    severity: error
+    given: $
+    then:
+      field: x-implementation-status
+      function: pattern
+      functionOptions:
+        match: "^contract-only$"
+  operation-id-lower-camel:
+    description: "OperationIds are stable lowerCamelCase API-008 scope components."
+    severity: error
+    given: "$.paths[*][get,post,put,patch,delete]"
+    then:
+      field: operationId
+      function: pattern
+      functionOptions:
+        match: "^[a-z][A-Za-z0-9]*$"

@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/cli-output-v1.schema.json",
+  "title": "Stable CLI-local output documents v1 (profile and mutation-replay)",
+  "description": "Closed registry for the CLI-local success documents that are NOT server contract resources and NOT token output (cli-token-output-v1) and NOT errors (cli-error-v1). These kinds are emitted by cmd/i18nctl itself (P2-011, ADR-0039): profile management renders cli-profile-list/cli-profile-current/cli-profile-removed, and a replayed mutation renders cli-mutation-replay so agents can distinguish a replay from a first execution without parsing headers. Each kind is a closed object discriminated by the kind const; no secret ever appears (profiles carry non-secret metadata only, and a replay result is the bounded non-secret mutation summary per API-008).",
+  "oneOf": [
+    {"$ref": "#/$defs/profileList"},
+    {"$ref": "#/$defs/profileCurrent"},
+    {"$ref": "#/$defs/profileRemoved"},
+    {"$ref": "#/$defs/mutationReplay"}
+  ],
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "serverUrl", "authMethod", "storageBackend"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 64},
+        "serverUrl": {"type": "string", "minLength": 1},
+        "authMethod": {"type": "string", "enum": ["local", "oidc-device", "api-key"]},
+        "storageBackend": {"type": "string", "enum": ["os-keyring", "file-0600", "environment"]},
+        "envVar": {"type": "string", "minLength": 1}
+      },
+      "description": "One named profile's non-secret metadata. envVar names the environment variable that carries the secret when storageBackend is environment; it never holds the secret itself."
+    },
+    "profileList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "current", "profiles"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-profile-list"},
+        "current": {"type": "string"},
+        "profiles": {"type": "array", "items": {"$ref": "#/$defs/profile"}}
+      }
+    },
+    "profileCurrent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "current"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-profile-current"},
+        "current": {"type": "string", "minLength": 1, "maxLength": 64}
+      }
+    },
+    "profileRemoved": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "profileName"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-profile-removed"},
+        "profileName": {"type": "string", "minLength": 1, "maxLength": 64}
+      }
+    },
+    "mutationReplay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "replayed", "result"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-mutation-replay"},
+        "replayed": {"const": true},
+        "result": {
+          "type": "object",
+          "description": "The bounded, non-secret replayed mutation summary (mutation-result-v1 or idempotent-replay-v1 shape per API-008); a replay never returns a reusable secret."
+        }
+      }
+    }
+  }
+}

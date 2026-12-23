@@ -1,0 +1,17 @@
+{
+  "name": "@i18n/web-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "packageManager": "npm@11.21.3",
+  "engines": {
+    "node": "24.24.0",
+    "npm": "11.21.3"
+  },
+  "description": "Playwright driver for the SPA end-to-end verification suites (P2-010). Installed and run by scripts/e2e/spa_*.sh; not part of the production bundle.",
+  "dependencies": {
+    "axe-core": "4.10.3",
+    "playwright": "1.66.1"
+  }
+}

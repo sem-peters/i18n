@@ -1,0 +1,17 @@
+{
+  "header": {
+    "alg": "RS256",
+    "kid": "01KDVDNA000000000000000000",
+    "typ": "JWT"
+  },
+  "claims": {
+    "iss": "https://i18n.example.test",
+    "aud": "https://i18n.example.test",
+    "sub": "user-01",
+    "sid": "cli-family-01",
+    "iat": 1767225600,
+    "nbf": 1767225600,
+    "exp": 1767226500,
+    "jti": "01KDVDNA000000000000000002"
+  }
+}

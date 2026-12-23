@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "kind": "jwks-validation-contract-cases",
+  "syntheticVectorsOnly": true,
+  "issuer": "https://i18n.example.test",
+  "audience": "https://i18n.example.test",
+  "baseTimeMs": 1767225600000,
+  "rotationOverlapMs": 604800000,
+  "jwks": {
+    "schemaVersion": 1,
+    "kind": "jwks",
+    "keys": [
+      {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "01KDVDNA000000000000000000", "n": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "e": "AQAB"},
+      {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "01KDVDNA000000000000000001", "n": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "e": "AQAB"}
+    ]
+  },
+  "baseHeader": {"alg": "RS256", "kid": "01KDVDNA000000000000000000"},
+  "baseClaims": {
+    "iss": "https://i18n.example.test",
+    "aud": "https://i18n.example.test",
+    "sub": "user-01",
+    "sid": "session-key-01",
+    "iat": 1767225600,
+    "nbf": 1767225600,
+    "exp": 1767226500,
+    "jti": "01KDVDNA000000000000000002"
+  },
+  "cases": [
+    {"name": "jwt_valid_current_key", "nowOffsetMs": 1000, "expected": {"valid": true}},
+    {"name": "jwt_none_algorithm_rejected", "header": {"alg": "none"}, "nowOffsetMs": 1000, "expected": {"valid": false, "code": "invalid_algorithm"}},
+    {"name": "jwt_unexpected_algorithm_rejected", "header": {"alg": "HS256"}, "nowOffsetMs": 1000, "expected": {"valid": false, "code": "invalid_algorithm"}},
+    {"name": "jwt_wrong_kid_rejected", "header": {"kid": "01KDVDNA000000000000000009"}, "nowOffsetMs": 1000, "expected": {"valid": false, "code": "unknown_kid"}},
+    {"name": "jwt_wrong_issuer_rejected", "claims": {"iss": "https://evil.example.test"}, "nowOffsetMs": 1000, "expected": {"valid": false, "code": "invalid_issuer"}},
+    {"name": "jwt_wrong_audience_rejected", "claims": {"aud": "https://evil.example.test"}, "nowOffsetMs": 1000, "expected": {"valid": false, "code": "invalid_audience"}},
+    {"name": "jwt_expiry_rejected", "claims": {"exp": 1767225599}, "nowOffsetMs": 1000, "expected": {"valid": false, "code": "token_expired"}},
+    {"name": "jwt_missing_jti_rejected", "omitClaims": ["jti"], "nowOffsetMs": 1000, "expected": {"valid": false, "code": "invalid_claims"}},
+    {"name": "jwt_old_key_valid_during_rotation_overlap", "header": {"kid": "01KDVDNA000000000000000001"}, "claims": {"exp": 1767830401}, "nowOffsetMs": 604799999, "expected": {"valid": true}},
+    {"name": "jwt_old_key_rejected_at_rotation_overlap_end", "header": {"kid": "01KDVDNA000000000000000001"}, "claims": {"exp": 1767830401}, "nowOffsetMs": 604800000, "expected": {"valid": false, "code": "key_expired"}}
+  ]
+}

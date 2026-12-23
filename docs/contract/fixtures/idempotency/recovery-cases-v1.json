@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "kind": "recovery-contract-cases",
+  "contractFile": "../../recovery-v1.json",
+  "cases": [
+    {"name": "running_same_hash_waits_without_second_execution", "state": "running", "event": "retry", "payloadMismatch": false, "ownerEpoch": "boot-a", "currentBootEpoch": "boot-a", "expected": {"state": "running", "decision": "wait", "executionStarts": 0, "providerCalls": 0}},
+    {"name": "running_different_hash_is_409", "state": "running", "event": "retry", "payloadMismatch": true, "ownerEpoch": "boot-a", "currentBootEpoch": "boot-a", "expected": {"state": "running", "decision": "http_error", "status": 409, "code": "idempotency_payload_mismatch", "executionStarts": 0, "providerCalls": 0}},
+    {"name": "running_durable_outcome_completes", "state": "running", "event": "durable_outcome", "originalStatus": 409, "ownerEpoch": "boot-a", "currentBootEpoch": "boot-a", "expected": {"state": "completed", "decision": "recorded", "status": 409, "executionStarts": 0, "providerCalls": 0}},
+    {"name": "owner_crash_requires_recovery", "state": "running", "event": "owner_crash", "ownerEpoch": "boot-a", "currentBootEpoch": "boot-b", "expected": {"state": "recovery_required", "decision": "http_error", "status": 503, "code": "idempotency_recovery_required", "executionStarts": 0, "providerCalls": 0}},
+    {"name": "stale_owner_cannot_complete_after_boot_fencing", "state": "running", "event": "durable_outcome", "originalStatus": 200, "ownerEpoch": "boot-a", "currentBootEpoch": "boot-b", "expected": {"state": "recovery_required", "decision": "http_error", "status": 503, "code": "idempotency_recovery_required", "executionStarts": 0, "providerCalls": 0}},
+    {"name": "recovery_retry_never_returns_to_running", "state": "recovery_required", "event": "retry", "ownerEpoch": "boot-b", "currentBootEpoch": "boot-b", "expected": {"state": "recovery_required", "decision": "http_error", "status": 503, "code": "idempotency_recovery_required", "executionStarts": 0, "providerCalls": 0}},
+    {"name": "durable_job_evidence_completes_without_new_provider_call", "state": "recovery_required", "event": "reconcile", "evidence": "durable_job_id_and_state", "evidenceProvesOutcome": true, "originalStatus": 202, "ownerEpoch": "boot-b", "currentBootEpoch": "boot-b", "expected": {"state": "completed", "decision": "replay", "status": 202, "executionStarts": 0, "providerCalls": 0}},
+    {"name": "insufficient_evidence_remains_recovery_required", "state": "recovery_required", "event": "reconcile", "evidence": "timeout", "evidenceProvesOutcome": false, "ownerEpoch": "boot-b", "currentBootEpoch": "boot-b", "expected": {"state": "recovery_required", "decision": "http_error", "status": 503, "code": "idempotency_recovery_required", "executionStarts": 0, "providerCalls": 0}},
+    {"name": "proven_unrecoverable_outcome_aborts_and_replays_failure", "state": "recovery_required", "event": "reconcile", "evidence": "database_transaction", "evidenceProvesNoOutcome": true, "originalStatus": 500, "ownerEpoch": "boot-b", "currentBootEpoch": "boot-b", "expected": {"state": "aborted", "decision": "replay", "status": 500, "executionStarts": 0, "providerCalls": 0}},
+    {"name": "aborted_same_key_never_reexecutes", "state": "aborted", "event": "retry", "originalStatus": 500, "ownerEpoch": "boot-b", "currentBootEpoch": "boot-b", "expected": {"state": "aborted", "decision": "replay", "status": 500, "executionStarts": 0, "providerCalls": 0}}
+  ],
+  "outboxCases": [
+    {"name": "pending_survives_restart_for_relay", "state": "pending", "event": "restart", "expected": {"state": "pending", "delivery": "relay_after_commit"}},
+    {"name": "published_prefix_compacts_with_high_water_mark", "state": "published", "event": "compact", "earliestReplayableSequence": 41, "expected": {"state": "compacted", "earliestReplayableSequence": 41}},
+    {"name": "older_position_forces_snapshot_resync", "state": "compacted", "event": "read", "requestedSequence": 40, "earliestReplayableSequence": 41, "expected": {"state": "compacted", "delivery": "atomic_snapshot_resync"}},
+    {"name": "current_position_replays_without_gap", "state": "compacted", "event": "read", "requestedSequence": 41, "earliestReplayableSequence": 41, "expected": {"state": "compacted", "delivery": "replay"}}
+  ]
+}

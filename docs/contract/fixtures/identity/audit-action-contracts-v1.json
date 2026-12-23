@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "kind": "audit-action-contracts",
+  "note": "P1-003 defines the identity/login audit action contracts and P1-004 the OIDC-link and OIDC-login action contracts through the recorder hook; P1-005 owns the identity.bootstrap.* actions and the durable AuditAppender that emits all of them (ADR-0018 section 6). Actions owned by other tasks are listed for completeness and must not be emitted by code outside their owning task.",
+  "actions": [
+    {
+      "action": "identity.login.succeeded",
+      "owner": "P1-003",
+      "emission": "contract-only",
+      "description": "A local email/password login succeeded and a session was created. Metadata: method=local_password. Never contains the password, raw session ID, or token hashes."
+    },
+    {
+      "action": "identity.login.failed",
+      "owner": "P1-003",
+      "emission": "contract-only",
+      "description": "A local login failed. Metadata reason is one of credential_lookup_failed, password_mismatch, user_disabled; unknown account, wrong password, and disabled user stay indistinguishable at the HTTP boundary."
+    },
+    {
+      "action": "identity.session.rotated",
+      "owner": "P1-003",
+      "emission": "contract-only",
+      "description": "A session ID rotated to a successor in the same family. Metadata: reason=scheduled_rotation."
+    },
+    {
+      "action": "identity.session.revoked",
+      "owner": "P1-003",
+      "emission": "contract-only",
+      "description": "A session, family, or user session set was revoked. Metadata: reason (self_logout, admin_disable, security_revocation, rotation_family_reuse, password_change, recovery) and scope (single, family, user)."
+    },
+    {
+      "action": "identity.oidc.linked",
+      "owner": "P1-004",
+      "emission": "contract-only",
+      "description": "An external OIDC identity (issuer, subject) was linked to an existing user. Metadata: issuer and subject (the mapping tuple, an identifier rather than a credential). Emitted only when a link row is actually created; idempotent re-links record nothing. Durable emission is P1-005 scope."
+    },
+    {
+      "action": "identity.oidc.login.succeeded",
+      "owner": "P1-004",
+      "emission": "contract-only",
+      "description": "An OIDC browser login succeeded: the external identity mapped to an existing user and a session was created. Metadata: method=oidc, issuer. Never contains the code, state, nonce, PKCE verifier, or any token."
+    },
+    {
+      "action": "identity.oidc.login.failed",
+      "owner": "P1-004",
+      "emission": "contract-only",
+      "description": "An OIDC login failed. Metadata reason is one of state_mismatch, state_expired, binding_mismatch, token_exchange_rejected, provider_unavailable, id_token_invalid, nonce_mismatch, identity_not_linked, user_disabled, provider_error, provider_access_denied; credential-facing failures stay indistinguishable at the HTTP boundary."
+    },
+    {
+      "action": "identity.bootstrap.completed",
+      "owner": "P1-005",
+      "emission": "durable",
+      "description": "Offline bootstrap completed: an operator with deployment and database access created the initial local or OIDC instance administrator. Metadata: method (local_password or oidc). Emitted atomically with the bootstrap transaction before success is returned (ADR-0018 section 6)."
+    },
+    {
+      "action": "identity.bootstrap.recovery_rotated",
+      "owner": "P1-005",
+      "emission": "durable",
+      "description": "Recovery state rotated: a one-time recovery credential was consumed, replaced, or revoked and the relevant sessions were revoked. Metadata: reason (consumed, rotated, revoked). Emitted atomically with the recovery transaction."
+    }
+  ]
+}

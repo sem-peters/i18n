@@ -1,0 +1,135 @@
+# i18n server configuration example.
+#
+# Copy to ./i18n.yaml (git-ignored) or pass --config /path/to/file.yaml.
+# Every key is optional; uncomment only what you need. Environment variables
+# override YAML values: the environment name is the key path in UPPER_SNAKE_CASE
+# joined by double underscores under I18N_ (for example http.addr becomes
+# I18N_HTTP__ADDR). Durations and counts are unsigned integer seconds.
+# Full reference: docs/configuration.md
+
+http:
+  # Listen address. The default 127.0.0.1:8080 needs no configuration.
+  # A non-loopback address requires an explicit mode below (SEC-003).
+  # addr: "127.0.0.1:8080"
+
+  # Deployment mode: https | loopback-http | non-loopback-http.
+  # Derived when unset: TLS material selects https, a loopback address selects
+  # loopback-http, and a non-loopback address without TLS is a startup error
+  # until you choose non-loopback-http explicitly (which disables interactive
+  # cookie/SPA and CLI user/OIDC login).
+  # mode: loopback-http
+
+  # readHeaderTimeoutSeconds: 10
+  # readBodyTimeoutSeconds: 30
+  # idleTimeoutSeconds: 120
+  # gracefulShutdownTimeoutSeconds: 30
+
+  # TLS material for https mode. minVersion must be "1.2" or "1.3" (SEC-003).
+  # tls:
+  #   certFile: /run/secrets/i18n/tls.crt
+  #   keyFile: /run/secrets/i18n/tls.key
+  #   minVersion: "1.2"
+
+database:
+  # Exactly "sqlite" (default) or "postgres".
+  driver: sqlite
+  # SQLite only; rejected when driver is postgres.
+  path: ./data/i18n.db
+  # PostgreSQL requires a DSN or a DSN secret file; SQLite rejects both.
+  # dsn: "postgresql://user:password@db.example/i18n"
+  # dsnFile: /run/secrets/i18n/database-dsn   # mode 0600, not a symlink, <= 64 KiB
+  # Connection pool settings; maxOpenConns/maxIdleConns 0 defers to the
+  # storage adapter default. Duration limits default to 1800s/600s; set
+  # an explicit 0 to disable a limit.
+  # maxOpenConns: 0
+  # maxIdleConns: 0
+  # connMaxLifetimeSeconds: 1800
+  # connMaxIdleTimeSeconds: 600
+  # Bounds database open plus the production migration chain at startup.
+  # startupTimeoutSeconds: 30
+
+auth:
+  session:
+    # idleTimeoutSeconds: 604800        # 7 days
+    # absoluteTimeoutSeconds: 2592000   # 30 days
+    # rotationIntervalSeconds: 86400    # 24 hours
+  loginRateLimit:
+    # perIpPerMinute: 30
+    # perIpBurst: 10
+    # perAccountPerMinute: 10
+    # perAccountBurst: 5
+  # Browser OIDC sign-in (P1-004). Disabled by default; enabling requires
+  # every field below and a deployment mode with interactive authentication.
+  # providerUrl and redirectUri must be absolute https URLs (plain http is
+  # accepted only for loopback hosts in loopback-http development mode).
+  # oidc:
+  #   enabled: true
+  #   providerUrl: https://idp.example.com
+  #   clientId: i18n-server
+  #   # Prefer the secret-file form; the scalar form is also accepted.
+  #   clientSecretFile: /etc/i18n/secrets/oidc-client-secret
+  #   redirectUri: https://i18n.example.com/v1/auth/oidc/callback
+
+retention:
+  # idempotencySeconds >= jobResultSeconds is mandatory; equality is valid.
+  # Minimums are enforced; there is no maximum (ADR-0019).
+  # idempotencySeconds: 34560000    # 400 days (minimum)
+  # jobResultSeconds: 2592000       # 30 days (minimum)
+  # realtimeReplaySeconds: 604800   # 7 days (minimum)
+  # auditSeconds: 34560000          # 400 days (minimum)
+  # Preview-receipt validity is fixed at 900 seconds and not configurable.
+
+provider:
+  google:
+    # Google Translate credentials. Use exactly one form per level; both are
+    # secrets and are always printed as "[REDACTED]".
+    # credentialsJson: '{"type":"service_account",...}'
+    # credentialsFile: /run/secrets/i18n/google-credentials.json
+    # Per-application overrides (YAML only; precedence resolution is P6-001):
+    # applications:
+    #   my-app:
+    #     credentialsFile: /run/secrets/i18n/google-my-app.json
+
+# P3-008 bulk overload controls (SEC-004, PERF-002). Every limit must be
+# positive; the defaults permit PERF-002's sustained mixed load. Operators may
+# lower any limit to shed load more aggressively but may not disable the
+# controls entirely.
+overload:
+  # Export overload controls.
+  export:
+    # maxConcurrent bounds concurrent export materializations; a saturated
+    # semaphore answers 503 overloaded with Retry-After.
+    # maxConcurrent: 64
+    # Per-subject export token bucket; exhaustion answers 429 rate_limited
+    # with Retry-After.
+    # perSubjectPerSecond: 100
+    # perSubjectBurst: 200
+    # timeoutSeconds bounds one export handler invocation.
+    # timeoutSeconds: 600
+  # Bulk upsert (write) overload controls.
+  write:
+    # maxBodyBytes bounds the raw request body on the wire (413 beyond it).
+    # maxBodyBytes: 67108864        # 64 MiB
+    # maxDecodedBytes bounds the parsed batch's decoded size (must not exceed
+    # maxBodyBytes).
+    # maxDecodedBytes: 33554432     # 32 MiB
+    # maxValues bounds the batch's value count.
+    # maxValues: 10000
+    # Per-subject write token bucket; exhaustion answers 429 rate_limited
+    # with Retry-After.
+    # perSubjectPerSecond: 10
+    # perSubjectBurst: 20
+    # timeoutSeconds bounds one bulk upsert handler invocation.
+    # timeoutSeconds: 600
+  # Snapshot temporary-storage bounds (P3-002 Bounds plumbing).
+  snapshot:
+    # maxFileBytes caps one snapshot file (413 beyond it).
+    # maxFileBytes: 268435456       # 256 MiB
+    # maxTotalBytes caps aggregate live snapshot bytes (503 beyond it; must
+    # be >= maxFileBytes).
+    # maxTotalBytes: 2147483648     # 2 GiB
+    # maxOpenFiles caps concurrently live snapshot files (503 beyond it).
+    # maxOpenFiles: 64
+  # Retry-After hint (seconds) emitted on 429 rate_limited and 503 overloaded
+  # responses.
+  # retryAfterSeconds: 30

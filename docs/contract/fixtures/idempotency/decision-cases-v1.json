@@ -1,0 +1,101 @@
+{
+  "schemaVersion": 1,
+  "kind": "idempotency-decision-cases",
+  "hashes": {
+    "original": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "changed": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "records": [
+    {"subject": "user:u1", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "state": "completed", "originalStatus": 200},
+    {"subject": "user:u1", "operation": "applyExactReplace", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "state": "running", "originalStatus": 200},
+    {"subject": "user:u1", "operation": "startTranslationJob", "applicationScope": "application:acme", "idempotencyKey": "01MADGRF000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "state": "running", "uncertain": true, "originalStatus": 202},
+    {"subject": "user:u1", "operation": "bulkUpsert", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "state": "completed", "originalStatus": 409},
+    {"subject": "user:u1", "operation": "createApplication", "applicationScope": "instance", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "state": "completed", "originalStatus": 201}
+  ],
+  "cases": [
+    {
+      "name": "completed_same_tuple_and_hash_replays_before_stale_checks",
+      "request": {"subject": "user:u1", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000, "currentRevisionMatches": false},
+      "expected": {"decision": "replay", "httpStatus": 200, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "completed_same_tuple_with_changed_hash_is_409",
+      "request": {"subject": "user:u1", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "nowOffsetMs": 1000},
+      "expected": {"decision": "http_error", "httpStatus": 409, "code": "idempotency_payload_mismatch", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "same_ulid_and_operation_in_another_subject_scope_executes_independently",
+      "request": {"subject": "user:u2", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+      "expected": {"decision": "execute", "httpStatus": 200, "executionStarts": 1, "writes": 1, "providerCalls": 0}
+    },
+    {
+      "name": "same_ulid_and_subject_with_another_operation_executes_independently",
+      "request": {"subject": "user:u1", "operation": "deleteTranslation", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+      "expected": {"decision": "execute", "httpStatus": 200, "executionStarts": 1, "writes": 1, "providerCalls": 0}
+    },
+    {
+      "name": "same_ulid_subject_and_operation_in_another_application_executes_independently",
+      "request": {"subject": "user:u1", "operation": "putTranslation", "applicationScope": "application:other", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+      "expected": {"decision": "execute", "httpStatus": 200, "executionStarts": 1, "writes": 1, "providerCalls": 0}
+    },
+    {
+      "name": "instance_scope_isolated_by_subject",
+      "request": {"subject": "user:admin2", "operation": "createApplication", "applicationScope": "instance", "idempotencyKey": "01MAAYBR000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000, "successStatus": 201},
+      "expected": {"decision": "execute", "httpStatus": 201, "executionStarts": 1, "writes": 1, "providerCalls": 0}
+    },
+    {
+      "name": "matching_running_request_waits_for_original_outcome",
+      "request": {"subject": "user:u1", "operation": "applyExactReplace", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+      "expected": {"decision": "wait", "eventualHttpStatus": 200, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "running_payload_mismatch_is_409_without_joining",
+      "request": {"subject": "user:u1", "operation": "applyExactReplace", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000001", "payloadHash": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "nowOffsetMs": 1000},
+      "expected": {"decision": "http_error", "httpStatus": 409, "code": "idempotency_payload_mismatch", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "single_flight_wait_timeout_never_starts_a_second_execution",
+      "request": {"subject": "user:u1", "operation": "applyExactReplace", "applicationScope": "application:acme", "idempotencyKey": "01MAAYBR000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000, "ownerCompletes": false, "waitSeconds": 30},
+      "expected": {"decision": "http_error", "httpStatus": 503, "code": "idempotency_wait_timeout", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "uncertain_running_crash_requires_recovery_not_automatic_reexecution",
+      "request": {"subject": "user:u1", "operation": "startTranslationJob", "applicationScope": "application:acme", "idempotencyKey": "01MADGRF000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+      "expected": {"decision": "http_error", "httpStatus": 503, "code": "idempotency_recovery_required", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "completed_original_failure_status_is_replayed",
+      "request": {"subject": "user:u1", "operation": "bulkUpsert", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000000", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+      "expected": {"decision": "replay", "httpStatus": 409, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    }
+  ],
+  "sequentialCases": [
+    {
+      "name": "three_identical_sequential_callers_execute_once_then_replay",
+      "requests": [
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000}
+      ],
+      "expected": {"executionStarts": 1, "writes": 1, "providerCalls": 0, "httpStatuses": [200, 200, 200], "replayed": [false, true, true]}
+    },
+    {
+      "name": "sequential_mismatch_gets_409_while_matching_callers_share_one_execution",
+      "requests": [
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "nowOffsetMs": 1000},
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:acme", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000}
+      ],
+      "expected": {"executionStarts": 1, "writes": 1, "providerCalls": 0, "httpStatuses": [200, 409, 200], "replayed": [false, false, true]}
+    },
+    {
+      "name": "same_ulid_in_three_application_scopes_has_three_independent_executions",
+      "requests": [
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:a", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:b", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000},
+        {"subject": "user:u7", "operation": "putTranslation", "applicationScope": "application:c", "idempotencyKey": "01KDVDNA000000000000000001", "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "nowOffsetMs": 1000}
+      ],
+      "expected": {"executionStarts": 3, "writes": 3, "providerCalls": 0, "httpStatuses": [200, 200, 200], "replayed": [false, false, false]}
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "kind": "cli-token-status",
+  "profileName": "work",
+  "authMethod": "oidc-device",
+  "storageBackend": "os-keyring",
+  "state": "authenticated",
+  "authenticated": true,
+  "accessTokenExpiresAt": "2026-01-01T00:15:00.000Z",
+  "refreshTokenExpiresAt": "2026-01-31T00:00:00.000Z",
+  "secretRedacted": true
+}

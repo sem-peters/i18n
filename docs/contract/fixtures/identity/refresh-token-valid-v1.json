@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "refresh-token-metadata",
+  "familyId": "01KDVDNA000000000000000003",
+  "sid": "cli-family-01",
+  "state": "active",
+  "createdAt": "2026-01-01T00:00:00.000Z",
+  "expiresAt": "2026-01-31T00:00:00.000Z",
+  "generation": 0,
+  "secretRedacted": true
+}

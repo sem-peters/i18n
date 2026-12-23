@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/device-code-request-v1.schema.json",
+  "title": "OAuth device authorization request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["client_id", "code_challenge", "code_challenge_method"],
+  "properties": {
+    "client_id": {"const": "i18nctl"},
+    "scope": {"type": "string", "enum": ["openid"]},
+    "code_challenge": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$",
+      "description": "Unpadded base64url SHA-256 challenge for the native CLI public client."
+    },
+    "code_challenge_method": {"const": "S256"}
+  },
+  "description": "Parsed application/x-www-form-urlencoded RFC 8628 device authorization request with the RFC 7636 S256 profile. This is OAuth wire format, not CJSONv1. client_secret and unknown fields are forbidden."
+}

@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "kind": "csrf-token",
+  "token": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "expiresAt": "2026-01-02T00:00:00.000Z"
+}

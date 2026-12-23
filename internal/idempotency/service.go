@@ -1,0 +1,529 @@
+package idempotency
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/sempeters/i18n/internal/canonical"
+	"github.com/sempeters/i18n/internal/storage/contract"
+)
+
+// closedSummaryFields is the closed non-secret result-summary field set of
+// idempotent-replay-v1.schema.json. Summaries outside this set are rejected:
+// the schema intentionally has no secret, token, credential, request-payload,
+// response-payload, or translation-value property.
+var closedSummaryFields = map[string]struct{}{
+	"resourceType":       {},
+	"resourceId":         {},
+	"state":              {},
+	"changeCounts":       {},
+	"revisionVector":     {},
+	"secretRedacted":     {},
+	"receiptRedacted":    {},
+	"receiptExpiresAt":   {},
+	"desiredPayloadHash": {},
+	"changeSetHash":      {},
+}
+
+// Service coordinates idempotent execution: durable leader election through
+// the scoped record primary key, in-memory single-flight waiters, and
+// bounded non-secret replay. The zero value is not usable; construct one
+// with NewService.
+//
+// The durable record is authoritative; the in-memory in-flight map is only a
+// waiter optimization (ADR-0011 section 3). On the supported single-node v1
+// topology (ARC-001) a durable running record with no local in-flight owner
+// is a crashed previous run and returns 503 idempotency_recovery_required —
+// never an automatic re-execution.
+type Service struct {
+	store   *Store
+	db      DB
+	backend contract.Backend
+	policy  Policy
+	now     func() time.Time
+	sleep   func(ctx context.Context, delay time.Duration) error
+
+	mu       sync.Mutex
+	inflight map[string]*inflightCall
+	waiters  int
+}
+
+// inflightCall is one locally executing leader call. Waiters block on done;
+// the leader closes it only after the outcome is durable.
+type inflightCall struct {
+	done chan struct{}
+}
+
+// ServiceOption customizes a Service.
+type ServiceOption func(*Service)
+
+// WithServiceClock overrides the wall-clock time source used for expiry and
+// timestamps (tests).
+func WithServiceClock(now func() time.Time) ServiceOption {
+	return func(s *Service) {
+		if now != nil {
+			s.now = now
+		}
+	}
+}
+
+// WithServiceSleep overrides the single-flight wait timer (tests). Production
+// uses a monotonic real timer; expiry decisions always use the wall clock
+// above, never this timer.
+func WithServiceSleep(sleep func(ctx context.Context, delay time.Duration) error) ServiceOption {
+	return func(s *Service) {
+		if sleep != nil {
+			s.sleep = sleep
+		}
+	}
+}
+
+// NewService builds the coordination service over db for backend. A zero
+// policy selects DefaultPolicy; an invalid explicit policy is rejected here,
+// before any listener opens.
+func NewService(db DB, backend contract.Backend, policy Policy, options ...ServiceOption) (*Service, error) {
+	if db == nil {
+		return nil, fmt.Errorf("idempotency: service requires a database handle")
+	}
+	if policy == (Policy{}) {
+		policy = DefaultPolicy()
+	}
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	s := &Service{
+		db:       db,
+		backend:  backend,
+		policy:   policy,
+		now:      realClock,
+		sleep:    realSleep,
+		inflight: make(map[string]*inflightCall),
+	}
+	for _, option := range options {
+		option(s)
+	}
+	s.store = NewStore(db, backend, WithClock(s.now))
+	return s, nil
+}
+
+// Policy returns the service's validated retention and wait configuration.
+func (s *Service) Policy() Policy { return s.policy }
+
+// Store returns the durable record store.
+func (s *Service) Store() *Store { return s.store }
+
+// WaiterCount reports the number of currently blocked single-flight waiters.
+// It is instrumentation for conformance tests; production callers do not need
+// it.
+func (s *Service) WaiterCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waiters
+}
+
+// inFlightKey renders the process-local coordination key for one scoped ULID.
+func inFlightKey(scope Scope, keyText string) string {
+	return scope.Subject + "\x00" + scope.Operation + "\x00" + scope.ApplicationScope + "\x00" + keyText
+}
+
+// Do executes one idempotent mutation whose domain outcome is already durable
+// (or needs no domain transaction). See the package documentation and ADR-0011
+// section 3 for the normative processing order implemented here.
+func (s *Service) Do(ctx context.Context, request Request, handler Handler) (Result, error) {
+	if handler == nil {
+		return Result{}, fmt.Errorf("idempotency: nil handler")
+	}
+	return s.execute(ctx, request, func(txCtx context.Context, tx *sql.Tx) (Outcome, error) {
+		return handler(txCtx)
+	}, false)
+}
+
+// DoTx executes one idempotent mutation inside a domain transaction; the
+// completed record commits in the SAME transaction, so a successful database
+// mutation and its completed outcome are atomic (ADR-0011 section 4).
+func (s *Service) DoTx(ctx context.Context, request Request, handler TxHandler) (Result, error) {
+	if handler == nil {
+		return Result{}, fmt.Errorf("idempotency: nil handler")
+	}
+	return s.execute(ctx, request, handler, true)
+}
+
+// execute implements the shared ADR-0011 section 3 processing order for Do
+// and DoTx. when transactional is false the handler runs without a domain
+// transaction and the completed outcome persists in an idempotency-only
+// transaction afterwards.
+func (s *Service) execute(ctx context.Context, request Request, handler TxHandler, transactional bool) (Result, error) {
+	if err := request.Scope.Validate(); err != nil {
+		return Result{}, err
+	}
+	key, err := ParseULID(request.KeyText)
+	if err != nil {
+		return Result{}, InvalidKeyError(err)
+	}
+	if !sha256Pattern.MatchString(request.PayloadHash) {
+		return Result{}, newError(400, "invalid_idempotency_payload", 0,
+			fmt.Errorf("%w: payload hash %q", ErrInvalidRequest, request.PayloadHash))
+	}
+
+	for {
+		now := s.now()
+		if err := validateFutureSkew(key, now); err != nil {
+			return Result{}, err
+		}
+		// ADR-0011 step 3: expiry derives from the ULID timestamp and is
+		// checked BEFORE record lookup, so it applies even when cleanup
+		// already removed the record and takes precedence over mismatch and
+		// every domain stale check.
+		expiry := s.policy.ExpiryAt(key)
+		if !now.Before(expiry) {
+			return Result{}, errExpired(key, expiry)
+		}
+
+		record, err := s.store.Get(ctx, request.Scope, request.KeyText)
+		if err != nil {
+			return Result{}, err
+		}
+		if record != nil {
+			result, done, err := s.followExisting(ctx, request, key, record, now)
+			if done {
+				return result, err
+			}
+			// done == false: the record is running with a local in-flight
+			// owner and the waiter was released; re-read and re-evaluate.
+			continue
+		}
+
+		// No durable record: elect one local leader through the in-flight
+		// map, then through the durable primary-key insert.
+		call, leader := s.registerInflight(request)
+		if !leader {
+			if err := s.waitForCall(ctx, call); err != nil {
+				return Result{}, err
+			}
+			continue
+		}
+		won, err := s.store.InsertRunning(ctx, &Record{
+			Scope:       request.Scope,
+			KeyText:     request.KeyText,
+			PayloadHash: request.PayloadHash,
+			State:       StateRunning,
+			CreatedAt:   now,
+			ExpiresAt:   expiry,
+		})
+		if err != nil {
+			s.finishInflight(request, call)
+			return Result{}, err
+		}
+		if !won {
+			// A concurrent insert won the durable election; re-read and
+			// follow the matching/mismatch rules (ADR-0011 step 4).
+			s.finishInflight(request, call)
+			continue
+		}
+		return s.runLeader(ctx, request, call, handler, transactional, expiry)
+	}
+}
+
+// followExisting applies the ADR-0011 step 4 rules to a durable record. It
+// returns done=false only when the caller should re-read after a single-flight
+// wait was released.
+func (s *Service) followExisting(ctx context.Context, request Request, key ULID, record *Record, now time.Time) (result Result, done bool, err error) {
+	if record.PayloadHash != request.PayloadHash {
+		return Result{}, true, errPayloadMismatch()
+	}
+	switch record.State {
+	case StateCompleted:
+		return s.replayResult(record, now), true, nil
+	case StateAborted:
+		// Terminal recorded failure: replay the recorded failure summary; an
+		// intentional rerun requires a fresh ULID (ADR-0019 section 2).
+		return s.replayResult(record, now), true, nil
+	case StateRecoveryRequired:
+		return Result{}, true, errRecoveryRequired(nil)
+	case StateRunning:
+		call, ok := s.lookupInflight(request)
+		if !ok {
+			// P2-001 review round 2, MAJOR-2: the record was read by execute
+			// BEFORE this in-flight check, and the two are not atomic. The
+			// local owner can commit the completed record and release its
+			// in-flight entry between the two reads — leaving this follower
+			// looking at a stale StateRunning snapshot with no owner, which
+			// would wrongly conclude "crashed previous run" and return 503
+			// recovery_required while the leader returned 200 and the completed
+			// record exists. Re-read the record once before declaring
+			// recovery_required: a completed record means the owner finished →
+			// serve the replay; a still-Running record with no owner is
+			// genuinely orphaned → recovery_required.
+			refreshed, rerr := s.store.Get(ctx, request.Scope, request.KeyText)
+			if rerr != nil {
+				return Result{}, true, rerr
+			}
+			if refreshed != nil && refreshed.PayloadHash == request.PayloadHash {
+				switch refreshed.State {
+				case StateCompleted, StateAborted:
+					return s.replayResult(refreshed, now), true, nil
+				case StateRecoveryRequired:
+					return Result{}, true, errRecoveryRequired(nil)
+				}
+				// Still running (or payload changed): fall through to the
+				// orphaned-run verdict below.
+				if refreshed.State != StateRunning {
+					return Result{}, true, storageError("follow existing record", fmt.Errorf("unknown state %q", refreshed.State))
+				}
+			}
+			// Durable running with no local owner: on the single-node v1
+			// topology this is a crashed or uncertain previous run.
+			return Result{}, true, errRecoveryRequired(nil)
+		}
+		if err := s.waitForCall(ctx, call); err != nil {
+			return Result{}, true, err
+		}
+		return Result{}, false, nil
+	default:
+		return Result{}, true, storageError("follow existing record", fmt.Errorf("unknown state %q", record.State))
+	}
+}
+
+// replayResult builds the bounded non-secret replay answer from a completed
+// (or aborted) record. Completed-record lookup happens before any domain
+// staleness check, so an own-commit retry replays without rewriting
+// (ADR-0011 sections 3-4).
+func (s *Service) replayResult(record *Record, now time.Time) Result {
+	result := Result{
+		Status:         record.OriginalStatus,
+		Summary:        []byte(record.Summary),
+		Replayed:       true,
+		PayloadHash:    record.PayloadHash,
+		SecretRedacted: record.SecretRedacted,
+		Record:         *record,
+	}
+	// TR-007 job-result expiry: at or after J but before I the same key
+	// returns the original job ID/state with resultExpired=true. The 410
+	// branch (now >= I) already took precedence in execute before lookup,
+	// including when I == J.
+	if record.JobCreatedAt != nil && !now.Before(record.JobCreatedAt.Add(s.policy.JobResultRetention)) {
+		result.ResultExpired = true
+	}
+	return result
+}
+
+// runLeader executes the first-time handler and persists the known outcome.
+// The in-flight entry is released only after the outcome is durable, so
+// waiters always observe the durable result. The expiry is passed from
+// execute so the returned Record is constructed directly — no post-completion
+// re-read round trip (P2-001 review round 1, perf m3).
+func (s *Service) runLeader(ctx context.Context, request Request, call *inflightCall, handler TxHandler, transactional bool, expiry time.Time) (Result, error) {
+	defer s.finishInflight(request, call)
+
+	var outcome Outcome
+	completedAt := s.now()
+	if transactional {
+		err := contract.WithTx(ctx, s.db, contract.TxOptions{}, func(txCtx context.Context, tx *sql.Tx) error {
+			var err error
+			outcome, err = handler(txCtx, tx)
+			if err != nil {
+				return err
+			}
+			if err := s.validateOutcome(outcome); err != nil {
+				return err
+			}
+			// The completed outcome commits in the SAME transaction as the
+			// domain mutation (ADR-0011 section 4).
+			completedAt = s.now()
+			return s.store.completeTx(txCtx, tx, request.Scope, request.KeyText, outcome, completedAt)
+		})
+		if err != nil {
+			// The domain transaction rolled back (or its commit outcome is
+			// unknown). Persist recovery_required in an idempotency-only
+			// transaction; the content changes are gone either way, and the
+			// record is never automatically re-executed.
+			_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+			return Result{}, errRecoveryRequired(err)
+		}
+	} else {
+		var err error
+		outcome, err = handler(ctx, nil)
+		if err != nil {
+			_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+			return Result{}, errRecoveryRequired(err)
+		}
+		if err := s.validateOutcome(outcome); err != nil {
+			_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+			return Result{}, errRecoveryRequired(err)
+		}
+		completedAt = s.now()
+		if err := s.store.Complete(ctx, request.Scope, request.KeyText, outcome, completedAt); err != nil {
+			// The outcome could not be persisted: the record stays running
+			// and follows recovery rather than automatic re-execution.
+			return Result{}, errRecoveryRequired(err)
+		}
+	}
+
+	// Construct the Record directly from the known outcome — the post-
+	// completion re-read was an extra DB round trip on every first execution
+	// (P2-001 review round 1, perf m3). All fields are known: the outcome was
+	// just persisted with completedAt, and expiry was computed in execute.
+	record := Record{
+		Scope:           request.Scope,
+		KeyText:         request.KeyText,
+		PayloadHash:     request.PayloadHash,
+		State:           StateCompleted,
+		OriginalStatus:  outcome.Status,
+		Summary:         string(outcome.Summary),
+		SecretRedacted:  outcome.SecretRedacted,
+		ReceiptRedacted: outcome.ReceiptRedacted,
+		JobCreatedAt:    outcome.JobCreatedAt,
+		CreatedAt:       completedAt,
+		CompletedAt:     &completedAt,
+		ExpiresAt:       expiry,
+	}
+	if outcome.Failure != nil {
+		record.FailureCode = outcome.Failure.Code
+		record.FailureRetryable = outcome.Failure.Retryable
+		record.FailureRetryAfter = outcome.Failure.RetryAfterSeconds
+	}
+	result := Result{
+		Status:         outcome.Status,
+		Summary:        append([]byte(nil), outcome.Summary...),
+		FirstResponse:  append([]byte(nil), outcome.FirstResponse...),
+		Replayed:       false,
+		PayloadHash:    request.PayloadHash,
+		SecretRedacted: outcome.SecretRedacted,
+		Record:         record,
+	}
+	return result, nil
+}
+
+// validateOutcome enforces the bounded non-secret summary contract before an
+// outcome is persisted: canonical JSON, the closed field set, the size bound,
+// failure metadata for status >= 400, and the redaction markers. Status and
+// failure-metadata violations use ErrInvalidOutcome; summary size/field-set
+// violations use ErrSummaryTooLarge (P2-001 review round 1, UX minor 4).
+func (s *Service) validateOutcome(outcome Outcome) error {
+	if outcome.Status < 100 || outcome.Status > 599 {
+		return fmt.Errorf("%w: status %d", ErrInvalidOutcome, outcome.Status)
+	}
+	if outcome.Status >= 400 && outcome.Failure == nil {
+		return fmt.Errorf("%w: status %d requires failure metadata", ErrInvalidOutcome, outcome.Status)
+	}
+	if outcome.Status < 400 && outcome.Failure != nil {
+		return fmt.Errorf("%w: status %d must not carry failure metadata", ErrInvalidOutcome, outcome.Status)
+	}
+	if len(outcome.Summary) > s.policy.MaxSummaryBytes {
+		return fmt.Errorf("%w: got %d bytes, limit %d", ErrSummaryTooLarge, len(outcome.Summary), s.policy.MaxSummaryBytes)
+	}
+	if len(outcome.Summary) > 0 {
+		if err := canonical.ValidateCanonicalBytes(outcome.Summary); err != nil {
+			return fmt.Errorf("%w: non-canonical summary: %v", ErrSummaryTooLarge, err)
+		}
+		var object map[string]any
+		if err := json.Unmarshal(outcome.Summary, &object); err != nil {
+			return fmt.Errorf("%w: summary is not a JSON object", ErrSummaryTooLarge)
+		}
+		if _, ok := object["resourceType"]; !ok {
+			return fmt.Errorf("%w: summary lacks resourceType", ErrSummaryTooLarge)
+		}
+		for name := range object {
+			if _, ok := closedSummaryFields[name]; !ok {
+				return fmt.Errorf("%w: summary field %q is outside the closed non-secret set", ErrSummaryTooLarge, name)
+			}
+		}
+		if outcome.SecretRedacted && object["secretRedacted"] != true {
+			return fmt.Errorf("%w: secretRedacted marker missing from summary", ErrSummaryTooLarge)
+		}
+		if outcome.ReceiptRedacted && object["receiptRedacted"] != true {
+			return fmt.Errorf("%w: receiptRedacted marker missing from summary", ErrSummaryTooLarge)
+		}
+	}
+	return nil
+}
+
+// registerInflight returns the in-flight call for the scoped key and whether
+// the caller became the local leader (no entry existed).
+func (s *Service) registerInflight(request Request) (call *inflightCall, leader bool) {
+	key := inFlightKey(request.Scope, request.KeyText)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.inflight[key]; ok {
+		return existing, false
+	}
+	call = &inflightCall{done: make(chan struct{})}
+	s.inflight[key] = call
+	return call, true
+}
+
+// lookupInflight returns the in-flight call for the scoped key when one
+// exists.
+func (s *Service) lookupInflight(request Request) (call *inflightCall, ok bool) {
+	key := inFlightKey(request.Scope, request.KeyText)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	call, ok = s.inflight[key]
+	return call, ok
+}
+
+// finishInflight removes the local leader entry and releases every waiter.
+// The outcome is durable before this runs.
+func (s *Service) finishInflight(request Request, call *inflightCall) {
+	key := inFlightKey(request.Scope, request.KeyText)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.inflight[key]; ok && current == call {
+		delete(s.inflight, key)
+		close(call.done)
+	}
+}
+
+// waitForCall blocks one single-flight waiter until the leader releases the
+// call, the configured wait elapses (503 idempotency_wait_timeout with
+// Retry-After: 1), or the caller's context ends. The wait uses the injected
+// sleep timer; expiry decisions never use it.
+func (s *Service) waitForCall(ctx context.Context, call *inflightCall) error {
+	s.mu.Lock()
+	s.waiters++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.waiters--
+		s.mu.Unlock()
+	}()
+
+	timerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timerResult := make(chan error, 1)
+	go func() { timerResult <- s.sleep(timerCtx, s.policy.SingleFlightWait) }()
+	timerPending := true
+	defer func() {
+		cancel()
+		if timerPending {
+			<-timerResult
+		}
+	}()
+
+	select {
+	case <-call.done:
+		return nil
+	case err := <-timerResult:
+		timerPending = false
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			return err
+		}
+		// The timer fired first: confirm the leader has not completed
+		// between the select and this check before declaring a timeout.
+		select {
+		case <-call.done:
+			return nil
+		default:
+		}
+		return errWaitTimeout()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

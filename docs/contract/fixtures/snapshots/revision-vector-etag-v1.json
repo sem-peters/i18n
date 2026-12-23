@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "kind": "snapshot-revision-vector-etag",
+  "representations": {
+    "environmentJson": {
+      "contentRevision": "5",
+      "structureRevision": "7",
+      "exportStructureHash": "sha256:0076347ed403b624a6fe8465409a52331ccf906d809c31ee508fe0de49b7e9c2",
+      "representationSha256": "sha256:bfc6808e0ec02c3f8d671ae981fad685f261a44dda7d7d1f2e0445916befbb7f",
+      "strongEtag": "\"v1-157db3adaf02c7ddbb112bcf38076971dfa7b9577fc30cdcaac71bdc41985b7d\"",
+      "weakEtag": "W/\"v1-157db3adaf02c7ddbb112bcf38076971dfa7b9577fc30cdcaac71bdc41985b7d\""
+    },
+    "environmentNdjson": {
+      "contentRevision": "5",
+      "structureRevision": "7",
+      "exportStructureHash": "sha256:0076347ed403b624a6fe8465409a52331ccf906d809c31ee508fe0de49b7e9c2",
+      "representationSha256": "sha256:de6a7b25e30b4c40ef615b61055ef52fedc5868faed58681063fe477b1719d3d",
+      "strongEtag": "\"v1-d535f690e72dcb6e87161d79656fb23f5a7574423d4449225119672a1703e02a\"",
+      "weakEtag": "W/\"v1-d535f690e72dcb6e87161d79656fb23f5a7574423d4449225119672a1703e02a\""
+    },
+    "namespaceJson": {
+      "contentRevision": "4",
+      "structureRevision": "7",
+      "exportStructureHash": "sha256:56af22e4d206391b3b12ff645d8eed465329252cdc5d215e2d0bb7d842811ac9",
+      "representationSha256": "sha256:55a865f6791ea25db012386aa3b8d59bd0a0c7593a691ef14c7a37227e000530",
+      "strongEtag": "\"v1-c3470b100b40816be92f32a226c571170b97853a1775cd58cc70bcb45fc08161\"",
+      "weakEtag": "W/\"v1-c3470b100b40816be92f32a226c571170b97853a1775cd58cc70bcb45fc08161\""
+    }
+  }
+}

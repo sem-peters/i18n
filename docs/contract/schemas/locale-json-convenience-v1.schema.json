@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/locale-json-convenience-v1.schema.json",
+  "title": "Namespace-safe convenience locale JSON export v1",
+  "type": "object",
+  "propertyNames": {"$ref": "common-v1.schema.json#/$defs/locale"},
+  "additionalProperties": {
+    "type": "object",
+    "propertyNames": {"$ref": "common-v1.schema.json#/$defs/slug"},
+    "additionalProperties": {
+      "type": "object",
+      "propertyNames": {"$ref": "common-v1.schema.json#/$defs/translationKey"},
+      "additionalProperties": {"type": "string"},
+      "description": "Literal translation-key map. Dots never expand into objects; a and a.b are distinct sibling keys. Nested objects and duplicate JSON names are invalid."
+    }
+  },
+  "description": "Export-only locale → namespace → literal key → string shape for environment and single-namespace exports. Missing values are omitted and empty strings remain present. The namespace dimension prevents duplicate-key collisions across namespaces. This shape is not round-trip-safe and is never accepted for machine import."
+}

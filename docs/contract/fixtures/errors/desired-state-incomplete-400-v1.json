@@ -1,0 +1,1 @@
+{"error":{"code":"desired_state_incomplete","details":[{"field":"namespaces[0]","message":"Every application namespace must be present.","reason":"namespace_required"}],"message":"The desired state is incomplete.","requestId":"01MADGRF000000000000000000","retryable":false,"status":400},"kind":"error","schemaVersion":1}

@@ -1,0 +1,381 @@
+{
+  "schemaVersion": 1,
+  "kind": "error-code-registry",
+  "errors": [
+    {
+      "code": "invalid_json",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Malformed JSON syntax or encoding."
+    },
+    {
+      "code": "invalid_canonical_json",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "JSON is valid but not the required canonical form or number profile."
+    },
+    {
+      "code": "invalid_ndjson",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Invalid NDJSON framing, record order, or final LF."
+    },
+    {
+      "code": "schema_version_unsupported",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The canonical schema version is absent or unsupported."
+    },
+    {
+      "code": "unknown_field",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A closed schema contains an unknown property."
+    },
+    {
+      "code": "duplicate_key",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Duplicate JSON object name, namespace, key, locale, or NDJSON record identity."
+    },
+    {
+      "code": "validation_failed",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Semantic request validation failed."
+    },
+    {
+      "code": "desired_state_incomplete",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Exact replace omitted a required namespace or locale."
+    },
+    {
+      "code": "invalid_idempotency_key",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Idempotency-Key is not a canonical uppercase ULID."
+    },
+    {
+      "code": "invalid_idempotency_subject",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The idempotency subject is not a valid user:<id> or api-key:<id> reference."
+    },
+    {
+      "code": "invalid_idempotency_scope",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The idempotency operation or application scope is not valid for this operation."
+    },
+    {
+      "code": "invalid_idempotency_payload",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The canonical request payload hash or envelope target is not valid for this operation."
+    },
+    {
+      "code": "idempotency_clock_skew",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "ULID timestamp exceeds the accepted future clock skew."
+    },
+    {
+      "code": "invalid_receipt",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Receipt token is malformed or fails authentication."
+    },
+    {
+      "code": "invalid_confirmation",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Deletion confirmation does not match the displayed impact."
+    },
+    {
+      "code": "locale_use_catalog_entry",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A custom language tag exactly equals a predefined catalog locale; add the catalog entry instead (ADR-0007)."
+    },
+    {
+      "code": "language_not_in_catalog",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A non-custom language locale is absent from the predefined catalog (ADR-0008)."
+    },
+    {
+      "code": "language_mapping_immutable",
+      "status": 400,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A language input or update attempts to supply the catalog-owned Google Translate mapping, which is immutable (ADR-0008)."
+    },
+    {
+      "code": "authentication_required",
+      "status": 401,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Authentication is required."
+    },
+    {
+      "code": "authentication_failed",
+      "status": 401,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Credentials or token validation failed."
+    },
+    {
+      "code": "token_expired",
+      "status": 401,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The presented token expired."
+    },
+    {
+      "code": "permission_denied",
+      "status": 403,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The subject lacks the required grant."
+    },
+    {
+      "code": "scope_exceeded",
+      "status": 403,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Any part of a direct request exceeds the subject's grants."
+    },
+    {
+      "code": "insecure_transport",
+      "status": 403,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The deployment mode forbids this authentication or credential flow."
+    },
+    {
+      "code": "resource_not_found",
+      "status": 404,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Resource is absent or intentionally hidden to avoid enumeration."
+    },
+    {
+      "code": "idempotency_payload_mismatch",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The scoped ULID was already used with a different canonical payload hash."
+    },
+    {
+      "code": "revision_conflict",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A value, content, or structure revision no longer matches."
+    },
+    {
+      "code": "receipt_stale",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Receipt-bound source, target, scope, or structure state changed."
+    },
+    {
+      "code": "receipt_expired",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A first-time apply presents a receipt older than fixed 15-minute validity."
+    },
+    {
+      "code": "receipt_hash_mismatch",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Desired-payload or change-set hash does not match the receipt."
+    },
+    {
+      "code": "resource_conflict",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The resource state conflicts with the requested operation."
+    },
+    {
+      "code": "job_cancellation_conflict",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Cancellation was requested after apply started."
+    },
+    {
+      "code": "catalog_version_conflict",
+      "status": 409,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The supplied catalog version does not match the application's immutable catalog-versioned mapping snapshot (ADR-0008)."
+    },
+    {
+      "code": "idempotency_key_expired",
+      "status": 410,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The ULID retention boundary passed; reexecution is forbidden."
+    },
+    {
+      "code": "job_result_expired",
+      "status": 410,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Direct job-result retention expired."
+    },
+    {
+      "code": "precondition_failed",
+      "status": 412,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "An HTTP ETag precondition failed."
+    },
+    {
+      "code": "payload_too_large",
+      "status": 413,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A request body or a server-side export snapshot exceeds its configured size limit."
+    },
+    {
+      "code": "value_too_large",
+      "status": 413,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "A translation value exceeds 1 MiB of UTF-8."
+    },
+    {
+      "code": "bulk_limit_exceeded",
+      "status": 413,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "Bulk upsert exceeds value-count or decoded-JSON limits."
+    },
+    {
+      "code": "unsupported_media_type",
+      "status": 415,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "The request media type or encoding is not accepted."
+    },
+    {
+      "code": "rate_limited",
+      "status": 429,
+      "retryable": true,
+      "retryAfterRequired": true,
+      "description": "An HTTP token bucket has insufficient tokens."
+    },
+    {
+      "code": "provider_rate_limited",
+      "status": 429,
+      "retryable": true,
+      "retryAfterRequired": true,
+      "description": "The provider rate limit requires a delayed retry."
+    },
+    {
+      "code": "internal_error",
+      "status": 500,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "An unexpected server failure occurred; correlation ID is safe to report."
+    },
+    {
+      "code": "overloaded",
+      "status": 503,
+      "retryable": true,
+      "retryAfterRequired": true,
+      "description": "A concurrency or resource limit is saturated."
+    },
+    {
+      "code": "idempotency_wait_timeout",
+      "status": 503,
+      "retryable": true,
+      "retryAfterRequired": true,
+      "description": "The same single-flight operation did not complete before the wait ceiling."
+    },
+    {
+      "code": "idempotency_recovery_required",
+      "status": 503,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "description": "An uncertain running operation requires reconciliation; never auto-reexecute."
+    },
+    {
+      "code": "database_unavailable",
+      "status": 503,
+      "retryable": true,
+      "retryAfterRequired": true,
+      "description": "The database is temporarily unavailable."
+    },
+    {
+      "code": "provider_unavailable",
+      "status": 503,
+      "retryable": true,
+      "retryAfterRequired": true,
+      "description": "An external provider (translation or OIDC identity) is temporarily unavailable."
+    },
+    {
+      "code": "deadline_exceeded",
+      "status": 504,
+      "retryable": true,
+      "retryAfterRequired": false,
+      "description": "A server, database, or provider deadline expired."
+    },
+    {
+      "code": "invalid_argument",
+      "status": 0,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "scope": "cli-local",
+      "description": "CLI-local (i18nctl) usage failure: invalid command-line arguments, flag grammar, or client-side input validation. No HTTP response exists; governed by cli-error-v1.schema.json, never emitted by the server /v1 wire. Maps to exit code 2."
+    },
+    {
+      "code": "network_error",
+      "status": 0,
+      "retryable": true,
+      "retryAfterRequired": false,
+      "scope": "cli-local",
+      "description": "CLI-local (i18nctl) transport failure: no HTTP response was received (DNS, dial, TLS, or read failure). Governed by cli-error-v1.schema.json. Maps to exit code 11."
+    },
+    {
+      "code": "invalid_response",
+      "status": 0,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "scope": "cli-local",
+      "description": "CLI-local (i18nctl) contract violation by the server: an unparseable, unrecognized, or self-contradictory response envelope. Governed by cli-error-v1.schema.json. Maps to exit code 10."
+    },
+    {
+      "code": "cli_internal_error",
+      "status": 0,
+      "retryable": false,
+      "retryAfterRequired": false,
+      "scope": "cli-local",
+      "description": "CLI-local (i18nctl) unexpected client-side failure (for example an output-encoding error). Distinct from the server internal_error (HTTP 500). Governed by cli-error-v1.schema.json. Maps to exit code 1."
+    }
+  ]
+}

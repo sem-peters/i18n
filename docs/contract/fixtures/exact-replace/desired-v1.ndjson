@@ -1,0 +1,5 @@
+{"expectedContentRevision":"42","expectedStructureRevision":"7","kind":"desired-state-ndjson-header","locales":["en","fr","de"],"namespaces":["empty","web"],"schemaVersion":1,"target":{"application":"acme","environment":"prod"}}
+{"key":"a.literal","kind":"desired-state-ndjson-key","namespace":"web","schemaVersion":1,"values":{"de":"","en":"Hello","fr":null}}
+{"key":"all-missing","kind":"desired-state-ndjson-key","namespace":"web","schemaVersion":1,"values":{"de":null,"en":null,"fr":null}}
+{"key":"modify.me","kind":"desired-state-ndjson-key","namespace":"web","schemaVersion":1,"values":{"de":"","en":"Same","fr":null}}
+{"key":"new-key","kind":"desired-state-ndjson-key","namespace":"web","schemaVersion":1,"values":{"de":null,"en":"","fr":"Bonjour"}}

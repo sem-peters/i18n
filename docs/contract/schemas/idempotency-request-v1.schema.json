@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/idempotency-request-v1.schema.json",
+  "title": "API-008 canonical request hash envelope v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "hashAlgorithm", "operation", "applicationScope", "target", "body"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "idempotency-request"},
+    "hashAlgorithm": {"const": "cjson-v1-sha256"},
+    "operation": {"$ref": "common-v1.schema.json#/$defs/operationId"},
+    "applicationScope": {"$ref": "common-v1.schema.json#/$defs/applicationScope"},
+    "receipt": {
+      "type": "string",
+      "pattern": "^r1_[A-Za-z0-9_-]{43}$",
+      "description": "Optional X-I18N-Receipt value; required for copy/exact-replace apply and included in the payload hash."
+    },
+    "ifMatch": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Exact If-Match header value for operations that accept it; forbidden for receipt/confirmation-bound applies. Completed lookup uses the hash containing this value before current precondition checks."
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "route", "path", "query"],
+      "properties": {
+        "method": {"type": "string", "enum": ["POST", "PUT", "PATCH", "DELETE"]},
+        "route": {"type": "string", "pattern": "^/v1(?:/|$)"},
+        "path": {
+          "type": "object",
+          "propertyNames": {"type": "string", "pattern": "^[a-z][A-Za-z0-9]*$"},
+          "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 255}
+        },
+        "query": {
+          "type": "object",
+          "propertyNames": {"type": "string", "pattern": "^[a-z][A-Za-z0-9]*$"},
+          "additionalProperties": {"type": "array", "items": {"type": "string", "maxLength": 2048}}
+        }
+      }
+    },
+    "body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mediaType", "schemaVersion", "payloadSha256"],
+          "properties": {
+            "mediaType": {"const": "application/vnd.i18n.canonical+json"},
+            "schemaVersion": {"const": 1},
+            "payloadSha256": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mediaType", "schemaVersion", "recordCount", "payloadSha256"],
+          "properties": {
+            "mediaType": {"const": "application/vnd.i18n.canonical+ndjson"},
+            "schemaVersion": {"const": 1},
+            "recordCount": {"$ref": "common-v1.schema.json#/$defs/count"},
+            "payloadSha256": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mediaType", "contentSchema", "schemaVersion", "payloadSha256"],
+          "properties": {
+            "mediaType": {"const": "application/json"},
+            "contentSchema": {
+              "type": "string",
+              "pattern": "^https://github\\.com/sempeters/i18n/api/openapi/v1/openapi\\.json#/components/schemas/[A-Za-z][A-Za-z0-9]*$"
+            },
+            "schemaVersion": {"const": 1},
+            "payloadSha256": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+          },
+          "description": "Hash CJSONv1 of the strictly parsed and operation-schema-validated JSON value, not the original whitespace/property order. Duplicate names, unknown fields, invalid UTF-8/surrogates, and numbers outside the safe-integer profile are rejected before lookup."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mediaType", "payloadSha256"],
+          "properties": {
+            "mediaType": {"const": "none"},
+            "payloadSha256": {"const": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/local-token-login-v1.schema.json",
+  "title": "Local CLI token login request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["email", "password", "flow", "clientId"],
+  "properties": {
+    "email": {"type": "string", "format": "email", "maxLength": 320},
+    "password": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "maxUtf8Bytes": 1024,
+      "description": "Exact UTF-8 password with no trimming or normalization; ADR-0018 semantic validation requires 12–1,024 bytes."
+    },
+    "flow": {"const": "cli"},
+    "clientId": {"const": "i18nctl"}
+  },
+  "x-secret-properties": ["password"],
+  "description": "The CLI variant of the existing localLogin operation. Omitting flow selects the unchanged SPA cookie variant; flow=cli selects first-party token issuance and never sets a session cookie. This ordinary JSON login body is not a canonical import and is exempt from API-008."
+}

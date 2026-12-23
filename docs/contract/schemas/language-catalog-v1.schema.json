@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/language-catalog-v1.schema.json",
+  "title": "Predefined language catalog v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "catalogVersion", "provider", "model", "source", "languages"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "language-catalog"},
+    "catalogVersion": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+    "provider": {"const": "google"},
+    "model": {"const": "nmt"},
+    "source": {"type": "string", "format": "uri"},
+    "languages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["locale", "displayName", "googleTranslateCode"],
+        "properties": {
+          "locale": {"$ref": "common-v1.schema.json#/$defs/locale"},
+          "displayName": {"type": "string", "minLength": 1, "maxLength": 128},
+          "googleTranslateCode": {"type": "string", "minLength": 1, "maxLength": 95}
+        }
+      },
+      "description": "Locale values are unique. Google codes may repeat only for documented aliases such as nb and no mapping to no."
+    }
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "kind": "cli-device-token-state-cases-v1",
+  "syntheticVectorsOnly": true,
+  "baseTimeMs": 1767225600000,
+  "constants": {
+    "deviceLifetimeMs": 900000,
+    "initialIntervalSeconds": 5,
+    "slowDownIncrementSeconds": 5,
+    "maximumIntervalSeconds": 60,
+    "maximumPollRequests": 240,
+    "maximumSlowDownResponses": 20,
+    "accessTokenLifetimeSeconds": 900,
+    "refreshFamilyLifetimeMs": 2592000000
+  },
+  "pkce": {
+    "verifier": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-Pw",
+    "challenge": "wsNdZaf3VpLTsEDmR5gPk2C6xYVWxKb0xcaG3O6kX10"
+  },
+  "device": {
+    "initial": {
+      "state": "pending",
+      "boundUserId": "",
+      "expiresAtMs": 1767226500000,
+      "intervalSeconds": 5,
+      "nextPollAtMs": 1767225600000,
+      "pollCount": 0,
+      "slowDownCount": 0,
+      "familyIssuanceCount": 0
+    },
+    "cases": [
+      {"name": "pending_poll_returns_authorization_pending", "event": "poll", "nowOffsetMs": 0, "expected": {"status": 400, "error": "authorization_pending", "state": "pending", "pollCount": 1, "familyIssuanceCount": 0, "tokenIssued": 0, "secretReturned": 0}},
+      {"name": "early_poll_returns_slow_down_and_increments_interval", "event": "poll", "nowOffsetMs": 1000, "overrides": {"nextPollAtMs": 1767225605000}, "expected": {"status": 400, "error": "slow_down", "state": "pending", "intervalSeconds": 10, "slowDownCount": 1, "pollCount": 1, "tokenIssued": 0}},
+      {"name": "slow_down_interval_is_capped_at_60", "event": "poll", "nowOffsetMs": 1000, "overrides": {"nextPollAtMs": 1767225605000, "intervalSeconds": 58}, "expected": {"status": 400, "error": "slow_down", "intervalSeconds": 60, "slowDownCount": 1}},
+      {"name": "approved_poll_consumes_once_and_issues_family", "event": "poll", "nowOffsetMs": 1000, "overrides": {"state": "approved", "boundUserId": "user-01"}, "expected": {"status": 200, "state": "consumed", "familyIssuanceCount": 1, "tokenIssued": 1, "secretReturned": 0}},
+      {"name": "consumed_device_code_never_replays_secrets", "event": "poll", "nowOffsetMs": 2000, "overrides": {"state": "consumed", "boundUserId": "user-01", "familyIssuanceCount": 1}, "expected": {"status": 400, "error": "invalid_grant", "state": "consumed", "familyIssuanceCount": 1, "tokenIssued": 0, "secretReturned": 0}},
+      {"name": "denied_device_code_returns_access_denied", "event": "poll", "nowOffsetMs": 1000, "overrides": {"state": "denied", "boundUserId": "user-01"}, "expected": {"status": 400, "error": "access_denied", "state": "denied", "tokenIssued": 0}},
+      {"name": "exact_device_expiry_returns_expired_token", "event": "poll", "nowOffsetMs": 900000, "expected": {"status": 400, "error": "expired_token", "state": "expired", "tokenIssued": 0}},
+      {"name": "revoked_device_code_returns_invalid_grant", "event": "poll", "nowOffsetMs": 1000, "overrides": {"state": "revoked"}, "expected": {"status": 400, "error": "invalid_grant", "state": "revoked", "tokenIssued": 0}},
+      {"name": "poll_ceiling_revokes_without_issuance", "event": "poll", "nowOffsetMs": 1000, "overrides": {"pollCount": 240}, "expected": {"status": 400, "error": "invalid_grant", "state": "revoked", "pollCount": 240, "tokenIssued": 0}},
+      {"name": "slow_down_ceiling_revokes_without_issuance", "event": "poll", "nowOffsetMs": 1000, "overrides": {"nextPollAtMs": 1767225605000, "slowDownCount": 20}, "expected": {"status": 400, "error": "invalid_grant", "state": "revoked", "slowDownCount": 20, "tokenIssued": 0}},
+      {"name": "wrong_verifier_does_not_reveal_approved_state", "event": "poll", "nowOffsetMs": 1000, "invalidVerifier": true, "overrides": {"state": "approved", "boundUserId": "user-01"}, "expected": {"status": 400, "error": "invalid_grant", "state": "approved", "familyIssuanceCount": 0, "tokenIssued": 0}},
+      {"name": "wrong_client_returns_invalid_client", "event": "poll", "nowOffsetMs": 1000, "invalidClient": true, "expected": {"status": 401, "error": "invalid_client", "state": "pending", "tokenIssued": 0}},
+      {"name": "pending_approval_binds_user", "event": "approve", "decision": "approve", "inputUserId": "user-01", "nowOffsetMs": 1000, "expected": {"status": 200, "state": "approved", "boundUserId": "user-01", "decision": "approve", "tokenIssued": 0, "secretReturned": 0}},
+      {"name": "same_approval_is_non_secret_noop", "event": "approve", "decision": "approve", "inputUserId": "user-01", "nowOffsetMs": 2000, "overrides": {"state": "approved", "boundUserId": "user-01"}, "expected": {"status": 200, "state": "approved", "boundUserId": "user-01", "familyIssuanceCount": 0, "tokenIssued": 0}},
+      {"name": "conflicting_decision_is_409", "event": "approve", "decision": "deny", "inputUserId": "user-01", "nowOffsetMs": 2000, "overrides": {"state": "approved", "boundUserId": "user-01"}, "expected": {"status": 409, "code": "resource_conflict", "state": "approved", "tokenIssued": 0}},
+      {"name": "different_user_cannot_replay_approval", "event": "approve", "decision": "approve", "inputUserId": "user-02", "nowOffsetMs": 2000, "overrides": {"state": "approved", "boundUserId": "user-01"}, "expected": {"status": 403, "code": "permission_denied", "state": "approved", "tokenIssued": 0}},
+      {"name": "pending_denial_is_terminal", "event": "approve", "decision": "deny", "inputUserId": "user-01", "nowOffsetMs": 1000, "expected": {"status": 200, "state": "denied", "boundUserId": "user-01", "decision": "deny", "tokenIssued": 0}},
+      {"name": "approval_at_exact_expiry_is_conflict", "event": "approve", "decision": "approve", "inputUserId": "user-01", "nowOffsetMs": 900000, "expected": {"status": 409, "code": "resource_conflict", "state": "expired", "tokenIssued": 0}},
+      {"name": "unknown_verification_code_is_not_enumerated", "event": "verify", "unknownCode": true, "nowOffsetMs": 1000, "expected": {"status": 404, "code": "resource_not_found", "secretReturned": 0}},
+      {"name": "verification_get_is_read_only_and_redacted", "event": "verify", "nowOffsetMs": 1000, "expected": {"status": 200, "state": "pending", "pollCount": 0, "familyIssuanceCount": 0, "secretReturned": 0}}
+    ]
+  },
+  "refresh": {
+    "initial": {
+      "familyState": "active",
+      "tokenState": "active",
+      "generation": 0,
+      "issuedCount": 0,
+      "revocationCount": 0,
+      "accessAccepted": 1,
+      "expiresAtMs": 1769817600000,
+      "sid": "cli-family-01"
+    },
+    "cases": [
+      {"name": "valid_refresh_rotates_without_extending_family", "event": "refresh", "nowOffsetMs": 1000, "expected": {"status": 200, "familyState": "active", "tokenState": "rotated", "generation": 1, "issuedCount": 1, "newTokens": 1, "accessAccepted": 1, "expiresAtMs": 1769817600000, "sid": "cli-family-01", "secretReturned": 0}},
+      {"name": "rotated_refresh_reuse_revokes_entire_family", "event": "refresh", "nowOffsetMs": 2000, "overrides": {"tokenState": "rotated", "generation": 1, "issuedCount": 1}, "expected": {"status": 400, "error": "invalid_grant", "familyState": "revoked", "accessAccepted": 0, "generation": 1, "issuedCount": 1, "newTokens": 0, "secretReturned": 0}},
+      {"name": "refresh_after_logout_never_resurrects_family", "event": "refresh", "nowOffsetMs": 1000, "overrides": {"familyState": "revoked", "tokenState": "revoked", "revocationCount": 1, "accessAccepted": 0}, "expected": {"status": 400, "error": "invalid_grant", "familyState": "revoked", "accessAccepted": 0, "newTokens": 0, "secretReturned": 0}},
+      {"name": "exact_refresh_family_expiry_is_terminal", "event": "refresh", "nowOffsetMs": 2592000000, "expected": {"status": 400, "error": "invalid_grant", "familyState": "expired", "accessAccepted": 0, "newTokens": 0}},
+      {"name": "revocation_revokes_family_without_secret", "event": "revoke", "nowOffsetMs": 1000, "expected": {"status": 200, "familyState": "revoked", "tokenState": "revoked", "revocationCount": 1, "accessAccepted": 0, "newTokens": 0, "secretReturned": 0}},
+      {"name": "repeated_revocation_is_safe_noop", "event": "revoke", "nowOffsetMs": 2000, "overrides": {"familyState": "revoked", "tokenState": "revoked", "revocationCount": 1, "accessAccepted": 0}, "expected": {"status": 200, "familyState": "revoked", "revocationCount": 1, "accessAccepted": 0, "newTokens": 0, "secretReturned": 0}},
+      {"name": "intentional_revocation_with_rotated_token_revokes_family", "event": "revoke", "nowOffsetMs": 2000, "overrides": {"tokenState": "rotated", "generation": 1, "issuedCount": 1}, "expected": {"status": 200, "familyState": "revoked", "revocationCount": 1, "accessAccepted": 0, "issuedCount": 1, "newTokens": 0, "secretReturned": 0}},
+      {"name": "unknown_well_formed_revocation_is_indistinguishable_noop", "event": "revoke", "nowOffsetMs": 1000, "overrides": {"familyState": "unknown", "tokenState": "unknown", "accessAccepted": 0}, "expected": {"status": 200, "familyState": "unknown", "revocationCount": 0, "accessAccepted": 0, "newTokens": 0, "secretReturned": 0}}
+    ]
+  },
+  "deploymentCases": [
+    {"name": "https_supports_cli_user_token_flow", "flow": "oidc-device", "https": true, "loopback": false, "explicitDevelopment": false, "explicitInsecure": false, "expected": {"status": 200, "error": ""}},
+    {"name": "explicit_loopback_development_supports_cli_user_token_flow", "flow": "local", "https": false, "loopback": true, "explicitDevelopment": true, "explicitInsecure": false, "expected": {"status": 200, "error": ""}},
+    {"name": "loopback_without_explicit_development_is_rejected", "flow": "local", "https": false, "loopback": true, "explicitDevelopment": false, "explicitInsecure": false, "expected": {"status": 403, "error": "insecure_transport"}},
+    {"name": "non_loopback_http_rejects_cli_user_token_flow_even_with_opt_in", "flow": "oidc-device", "https": false, "loopback": false, "explicitDevelopment": false, "explicitInsecure": true, "expected": {"status": 403, "error": "insecure_transport"}},
+    {"name": "non_loopback_http_allows_only_explicit_api_key_opt_in", "flow": "api-key", "https": false, "loopback": false, "explicitDevelopment": false, "explicitInsecure": true, "expected": {"status": 200, "error": ""}},
+    {"name": "non_loopback_http_rejects_api_key_without_opt_in", "flow": "api-key", "https": false, "loopback": false, "explicitDevelopment": false, "explicitInsecure": false, "expected": {"status": 403, "error": "insecure_transport"}}
+  ]
+}

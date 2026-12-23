@@ -1,0 +1,2 @@
+{"backend":"postgres","operation":"namespace_read","duration_nanos":150,"value_count":4000}
+{"backend":"postgres","operation":"metadata_read","duration_nanos":90,"value_count":1}

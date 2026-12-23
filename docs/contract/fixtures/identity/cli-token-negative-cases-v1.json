@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "kind": "cli-token-negative-schema-cases-v1",
+  "cases": [
+    {
+      "name": "oauth_wire_names_cannot_be_replaced_with_canonical_aliases",
+      "schemaFile": "token-response-v1.schema.json",
+      "document": {"accessToken": "secret", "token_type": "Bearer", "expires_in": 900, "refresh_token": "rt1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "refresh_expires_in": 2592000, "refresh_expires_at": "2026-01-31T00:00:00.000Z"}
+    },
+    {
+      "name": "status_cannot_contain_refresh_token",
+      "schemaFile": "token-status-v1.schema.json",
+      "document": {"schemaVersion": 1, "kind": "cli-token-status", "user": {"userId": "user-01", "email": "user@example.test", "displayName": "Example User"}, "session": {"familyId": "01KDVDNA000000000000000003", "sid": "cli-family-01", "state": "active", "accessTokenExpiresAt": "2026-01-01T00:15:00.000Z", "refreshTokenExpiresAt": "2026-01-31T00:00:00.000Z", "refreshGeneration": 0}, "refreshToken": "rt1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "secretRedacted": true}
+    },
+    {
+      "name": "local_login_rejects_client_secret",
+      "schemaFile": "local-token-login-v1.schema.json",
+      "document": {"email": "user@example.test", "password": "correct-horse-42", "flow": "cli", "clientId": "i18nctl", "client_secret": "forbidden"}
+    },
+    {
+      "name": "cli_output_cannot_contain_access_token",
+      "schemaFile": "cli-token-output-v1.schema.json",
+      "document": {"schemaVersion": 1, "kind": "cli-token-status", "profileName": "work", "authMethod": "local", "storageBackend": "file-0600", "state": "authenticated", "authenticated": true, "accessToken": "secret", "secretRedacted": true}
+    },
+    {
+      "name": "access_token_rejects_none_algorithm",
+      "schemaFile": "access-token-v1.schema.json",
+      "document": {"header": {"alg": "none", "kid": "01KDVDNA000000000000000000", "typ": "JWT"}, "claims": {"iss": "https://i18n.example.test", "aud": "https://i18n.example.test", "sub": "user-01", "sid": "cli-family-01", "iat": 1767225600, "nbf": 1767225600, "exp": 1767226500, "jti": "01KDVDNA000000000000000002"}}
+    }
+  ]
+}

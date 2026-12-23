@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "kind": "snapshot-revision-vector-etag",
+  "representations": {
+    "environmentJson": {
+      "contentRevision": "10",
+      "structureRevision": "7",
+      "exportStructureHash": "sha256:0076347ed403b624a6fe8465409a52331ccf906d809c31ee508fe0de49b7e9c2",
+      "representationSha256": "sha256:e2c08cd4122ac49a8a393abb8bc2be6d58d84db35acc3ce30a9a0d316976e145",
+      "strongEtag": "\"v1-ce0989864127615d3d16231ce7e0a9180dbbd18cfed0572c592d112b9e700714\"",
+      "weakEtag": "W/\"v1-ce0989864127615d3d16231ce7e0a9180dbbd18cfed0572c592d112b9e700714\""
+    },
+    "environmentNdjson": {
+      "contentRevision": "10",
+      "structureRevision": "7",
+      "exportStructureHash": "sha256:0076347ed403b624a6fe8465409a52331ccf906d809c31ee508fe0de49b7e9c2",
+      "representationSha256": "sha256:4a3fe57b5fdc91fc7491fe9518d284c6a78c2be7abd06e6e8ef1a2cd6fd45a7a",
+      "strongEtag": "\"v1-ff7970b9ceb1c4eeb83e44666102f12c38086ee3f8a0c6caf9285680e918fea0\"",
+      "weakEtag": "W/\"v1-ff7970b9ceb1c4eeb83e44666102f12c38086ee3f8a0c6caf9285680e918fea0\""
+    },
+    "namespaceJson": {
+      "contentRevision": "9",
+      "structureRevision": "7",
+      "exportStructureHash": "sha256:56af22e4d206391b3b12ff645d8eed465329252cdc5d215e2d0bb7d842811ac9",
+      "representationSha256": "sha256:a23174bb18e1d414d645258332083eda86d6e0fe891e4f2f41e961cdb61cfac8",
+      "strongEtag": "\"v1-9579a967d2a5c5550647623ebd326ec6ae6f433755cf6d443623c510d299d13e\"",
+      "weakEtag": "W/\"v1-9579a967d2a5c5550647623ebd326ec6ae6f433755cf6d443623c510d299d13e\""
+    },
+    "namespaceNdjson": {
+      "contentRevision": "9",
+      "structureRevision": "7",
+      "exportStructureHash": "sha256:56af22e4d206391b3b12ff645d8eed465329252cdc5d215e2d0bb7d842811ac9",
+      "representationSha256": "sha256:f6f91494bc3e6a51327aa9cf26d3cab34f9ed7a3dd2af73703f27fb79427b60e",
+      "strongEtag": "\"v1-34fb0c1f047d34d9d2f4795e07d1eaee9585b38955f9a8a6a163347e4e4994dd\"",
+      "weakEtag": "W/\"v1-34fb0c1f047d34d9d2f4795e07d1eaee9585b38955f9a8a6a163347e4e4994dd\""
+    }
+  }
+}

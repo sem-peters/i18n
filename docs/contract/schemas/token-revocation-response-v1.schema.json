@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/token-revocation-response-v1.schema.json",
+  "title": "CLI token revocation acknowledgment v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "secretRedacted"],
+  "properties": {
+    "status": {"const": "accepted"},
+    "secretRedacted": {"const": true}
+  },
+  "x-secret-properties": [],
+  "description": "Non-secret RFC 7009 acknowledgment. accepted means the revocation request completed; for a known token its family was revoked atomically, while an unknown well-formed token is an indistinguishable no-op. It is not proof of prior token existence and returns no family metadata or reusable secret."
+}

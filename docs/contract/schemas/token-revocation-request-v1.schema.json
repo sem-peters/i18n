@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/token-revocation-request-v1.schema.json",
+  "title": "OAuth CLI token revocation request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["token", "token_type_hint", "client_id"],
+  "properties": {
+    "token": {"type": "string", "pattern": "^rt1_[A-Za-z0-9_-]{43}$"},
+    "token_type_hint": {"const": "refresh_token"},
+    "client_id": {"const": "i18nctl"}
+  },
+  "description": "Parsed application/x-www-form-urlencoded RFC 7009 revocation request. Only an opaque CLI refresh token is accepted; access tokens, device codes, passwords, and client secrets are not accepted."
+}

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/device-verification-response-v1.schema.json",
+  "title": "Device verification metadata response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "clientId", "state", "expiresAt", "interval", "verificationUri", "secretRedacted"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "device-verification"},
+    "clientId": {"const": "i18nctl"},
+    "state": {"type": "string", "enum": ["pending", "approved", "denied", "consumed", "expired", "revoked"]},
+    "scope": {"type": "string", "enum": ["openid"]},
+    "expiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+    "interval": {"type": "integer", "minimum": 1, "maximum": 60},
+    "verificationUri": {"type": "string", "format": "uri"},
+    "secretRedacted": {"const": true}
+  },
+  "description": "Non-secret verification metadata for an authenticated browser session. deviceCode, userCode, verificationUriComplete, tokens, and PKCE material are deliberately absent."
+}

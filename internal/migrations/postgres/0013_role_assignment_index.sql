@@ -1,0 +1,38 @@
+-- Migration 0013: supporting index for the role-assignment foreign keys
+-- (P2-002 review round 1, perf M1).
+--
+-- All timings and ratios quoted below are ONE development environment's
+-- measurements, recorded to justify the index's shape, not guaranteed
+-- figures (P2-002 R2, perf minor 1). Absolute and relative numbers vary with
+-- data size, hardware, and backend version; the standing benchmark
+-- (BenchmarkListAssignmentsForRole in internal/domain) is the durable
+-- performance evidence.
+--
+-- Migration 0003 created application_role_assignments with the primary key
+-- (application_id, user_id, role_slug) and two foreign keys: the direct
+-- applications reference (application_id) and the composite role reference
+-- (application_id, role_slug). The primary key leads with (application_id,
+-- user_id), so neither role-scoped access path is served by it:
+--
+--   - ListAssignmentsForRole (application_id, role_slug) seq-scanned every
+--     assignment row of the application (EXPLAIN-verified in that
+--     environment: 5.32ms over 48,000 rows vs 0.78ms with this index).
+--   - The role-delete and application-delete cascades look up child rows by
+--     the composite FK columns (application_id, role_slug); the PK prefix
+--     (application_id) narrows to the application but then filters role_slug
+--     row by row (measured in that environment: 21x slower on PostgreSQL,
+--     173x on SQLite over 500 cascade calls).
+--
+-- The index leads with the FK child columns the role-scoped lookups use and
+-- then continues through the remaining primary-key column, following the
+-- migration 0011 convention: leading with (application_id, role_slug) serves
+-- the role-scoped reads and cascades, and all three columns together serve
+-- full-identity assignment lookups as a pure index condition, so the index
+-- never competes with the primary key for those.
+--
+-- The direct applications-FK cascade (application_id alone) remains served
+-- by the primary key's leading column, and application_role_grants needs no
+-- index: its primary key (application_id, role_slug, scope) already leads
+-- with both of its FK child-column sets.
+
+CREATE INDEX application_role_assignments_app_role ON application_role_assignments (application_id, role_slug, user_id);

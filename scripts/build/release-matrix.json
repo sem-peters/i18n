@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "module": "github.com/sempeters/i18n",
+  "unlistedTargets": {
+    "support": "unsupported",
+    "release": false
+  },
+  "publication": "build artifacts only; maintainer publication is prohibited until the Phase 9 exit gate passes",
+  "server": {
+    "binaries": {
+      "support": "supported",
+      "targets": ["linux/amd64", "linux/arm64"]
+    },
+    "containers": {
+      "support": "supported",
+      "targets": ["linux/amd64", "linux/arm64"]
+    }
+  },
+  "cli": {
+    "binaries": {
+      "support": "supported",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64"
+      ]
+    }
+  }
+}

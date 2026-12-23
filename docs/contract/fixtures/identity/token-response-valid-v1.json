@@ -1,0 +1,9 @@
+{
+  "access_token": "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2kxOG4uZXhhbXBsZS50ZXN0In0.c2ln",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "refresh_token": "rt1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+  "refresh_expires_in": 2592000,
+  "refresh_expires_at": "2026-01-31T00:00:00.000Z",
+  "scope": "openid"
+}

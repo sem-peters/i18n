@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "kind": "retention-contract-cases",
+  "ulid": "01KDVDNA000000000000000000",
+  "ulidTimestampMs": 1767225600000,
+  "modelDefaults": {
+    "operation": "applyExactReplace",
+    "idempotencySeconds": 34560000,
+    "jobResultSeconds": 2592000,
+    "jobCreatedOffsetMs": 0,
+    "receiptIssuedOffsetMs": 0,
+    "recordState": "completed",
+    "payloadMismatch": false,
+    "currentRevisionMatches": true
+  },
+  "configurationCases": [
+    {"name": "default_valid", "idempotencySeconds": 34560000, "jobResultSeconds": 2592000, "valid": true},
+    {"name": "longer_valid", "idempotencySeconds": 43200000, "jobResultSeconds": 5184000, "valid": true},
+    {"name": "equal_valid", "idempotencySeconds": 34560000, "jobResultSeconds": 34560000, "valid": true},
+    {"name": "equal_beyond_former_ceiling_valid", "idempotencySeconds": 315360001, "jobResultSeconds": 315360001, "valid": true},
+    {"name": "invalid_order_by_one_second", "idempotencySeconds": 34560000, "jobResultSeconds": 34560001, "valid": false, "error": "retention_order"},
+    {"name": "invalid_idempotency_minimum", "idempotencySeconds": 34559999, "jobResultSeconds": 2592000, "valid": false, "error": "retention_minimum"},
+    {"name": "invalid_job_minimum", "idempotencySeconds": 34560000, "jobResultSeconds": 2591999, "valid": false, "error": "retention_minimum"},
+    {"name": "longer_idempotency_has_no_maximum", "idempotencySeconds": 315360001, "jobResultSeconds": 2592000, "valid": true},
+    {"name": "longer_job_has_no_maximum_when_ordered", "idempotencySeconds": 315360002, "jobResultSeconds": 315360001, "valid": true}
+  ],
+  "cases": [
+    {
+      "name": "default_completed_replay_one_ms_before_idempotency_expiry_ignores_stale_receipt_and_revision",
+      "nowOffsetMs": 34559999999,
+      "currentRevisionMatches": false,
+      "expected": {"decision": "replay", "httpStatus": 200, "resultExpired": false, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "default_idempotency_expiry_is_inclusive",
+      "nowOffsetMs": 34560000000,
+      "expected": {"decision": "http_error", "httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "expiry_precedes_mismatch_and_purged_record_never_reexecutes",
+      "nowOffsetMs": 34560000001,
+      "recordState": "purged",
+      "payloadMismatch": true,
+      "expected": {"decision": "http_error", "httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "payload_mismatch_before_expiry_is_409",
+      "nowOffsetMs": 1000,
+      "payloadMismatch": true,
+      "currentRevisionMatches": false,
+      "expected": {"decision": "http_error", "httpStatus": 409, "code": "idempotency_payload_mismatch", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "own_commit_completed_lookup_precedes_revision_staleness",
+      "nowOffsetMs": 1000,
+      "currentRevisionMatches": false,
+      "expected": {"decision": "replay", "httpStatus": 200, "resultExpired": false, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "fresh_request_with_stale_revision_writes_nothing",
+      "nowOffsetMs": 1000,
+      "recordState": "none",
+      "currentRevisionMatches": false,
+      "expected": {"decision": "http_error", "httpStatus": 409, "code": "revision_conflict", "executionStarts": 1, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "receipt_one_ms_before_fixed_validity_can_execute",
+      "nowOffsetMs": 899999,
+      "recordState": "none",
+      "expected": {"decision": "execute", "httpStatus": 200, "executionStarts": 1, "writes": 1, "providerCalls": 0}
+    },
+    {
+      "name": "receipt_at_15_minutes_is_expired_for_first_time_apply",
+      "nowOffsetMs": 900000,
+      "recordState": "none",
+      "expected": {"decision": "http_error", "httpStatus": 409, "code": "receipt_expired", "executionStarts": 1, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "completed_replay_at_receipt_expiry_does_not_reapply",
+      "nowOffsetMs": 900000,
+      "currentRevisionMatches": false,
+      "expected": {"decision": "replay", "httpStatus": 200, "resultExpired": false, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "future_ulid_skew_exactly_300_seconds_is_accepted",
+      "nowOffsetMs": -300000,
+      "receiptIssuedOffsetMs": -300000,
+      "recordState": "none",
+      "expected": {"decision": "execute", "httpStatus": 200, "executionStarts": 1, "writes": 1, "providerCalls": 0}
+    },
+    {
+      "name": "future_ulid_skew_over_300_seconds_is_rejected",
+      "nowOffsetMs": -300001,
+      "receiptIssuedOffsetMs": -300001,
+      "recordState": "none",
+      "expected": {"decision": "http_error", "httpStatus": 400, "code": "idempotency_clock_skew", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "job_replay_one_ms_before_default_result_expiry",
+      "operation": "startTranslationJob",
+      "nowOffsetMs": 2591999999,
+      "expected": {"decision": "replay", "httpStatus": 202, "resultExpired": false, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "job_result_expiry_is_inclusive_and_makes_no_provider_calls",
+      "operation": "startTranslationJob",
+      "nowOffsetMs": 2592000000,
+      "expected": {"decision": "replay", "httpStatus": 202, "resultExpired": true, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "job_result_expired_summary_survives_until_idempotency_expiry",
+      "operation": "startTranslationJob",
+      "nowOffsetMs": 2592001000,
+      "expected": {"decision": "replay", "httpStatus": 202, "resultExpired": true, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "idempotency_expiry_precedes_expired_job_result",
+      "operation": "startTranslationJob",
+      "nowOffsetMs": 34560000000,
+      "expected": {"decision": "http_error", "httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "configured_60_day_job_result_before_boundary",
+      "operation": "startTranslationJob",
+      "idempotencySeconds": 43200000,
+      "jobResultSeconds": 5184000,
+      "nowOffsetMs": 5183999999,
+      "expected": {"decision": "replay", "httpStatus": 202, "resultExpired": false, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "configured_60_day_job_result_at_boundary",
+      "operation": "startTranslationJob",
+      "idempotencySeconds": 43200000,
+      "jobResultSeconds": 5184000,
+      "nowOffsetMs": 5184000000,
+      "expected": {"decision": "replay", "httpStatus": 202, "resultExpired": true, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "configured_500_day_idempotency_boundary",
+      "operation": "startTranslationJob",
+      "idempotencySeconds": 43200000,
+      "jobResultSeconds": 5184000,
+      "nowOffsetMs": 43200000000,
+      "expected": {"decision": "http_error", "httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "equal_durations_one_ms_before_common_boundary",
+      "operation": "startTranslationJob",
+      "idempotencySeconds": 34560000,
+      "jobResultSeconds": 34560000,
+      "nowOffsetMs": 34559999999,
+      "expected": {"decision": "replay", "httpStatus": 202, "resultExpired": false, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "equal_durations_and_instants_410_takes_precedence",
+      "operation": "startTranslationJob",
+      "idempotencySeconds": 34560000,
+      "jobResultSeconds": 34560000,
+      "nowOffsetMs": 34560000000,
+      "expected": {"decision": "http_error", "httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "equal_instants_with_different_durations_410_takes_precedence",
+      "operation": "startTranslationJob",
+      "jobCreatedOffsetMs": 31968000000,
+      "nowOffsetMs": 34560000000,
+      "expected": {"decision": "http_error", "httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "equal_durations_with_later_job_creation_replays_before_earlier_idempotency_instant",
+      "operation": "startTranslationJob",
+      "idempotencySeconds": 34560000,
+      "jobResultSeconds": 34560000,
+      "jobCreatedOffsetMs": 1000,
+      "nowOffsetMs": 34559999999,
+      "expected": {"decision": "replay", "httpStatus": 202, "resultExpired": false, "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    },
+    {
+      "name": "equal_durations_with_later_job_creation_410_at_earlier_idempotency_instant",
+      "operation": "startTranslationJob",
+      "idempotencySeconds": 34560000,
+      "jobResultSeconds": 34560000,
+      "jobCreatedOffsetMs": 1000,
+      "nowOffsetMs": 34560000000,
+      "expected": {"decision": "http_error", "httpStatus": 410, "code": "idempotency_key_expired", "executionStarts": 0, "writes": 0, "providerCalls": 0}
+    }
+  ]
+}

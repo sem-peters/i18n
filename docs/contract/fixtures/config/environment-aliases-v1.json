@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "kind": "environment-alias-cases",
+  "adr": "ADR-0018 section 2",
+  "amendments": [
+    "ADR-0024 (coordinator ratification, 2026-12-22): SEC-003 requires an explicit opt-in for non-loopback plain HTTP, so the production loader rejects a non-loopback listen address when http.mode is not explicitly set. The accepted cases below therefore set I18N_HTTP__MODE=non-loopback-http alongside the :8080 address; the alias-mapping behavior under test (canonical-only, alias-only, identical-alias, conflict handling, warnings) is unchanged. productionCanonical also registers I18N_HTTP__MODE so the Go unit test, Go conformance suite, and Perl contract validator agree. The non-loopback-without-mode case documents the SEC-003 rejection at contract level."
+  ],
+  "productionCanonical": {
+    "I18N_HTTP__ADDR": "http.addr",
+    "I18N_HTTP__MODE": "http.mode",
+    "I18N_DATABASE__DSN": "database.dsn",
+    "I18N_DATABASE__DSN_FILE": "database.dsnFile"
+  },
+  "productionSelectors": {
+    "I18N_CONFIG_FILE": "selects the optional YAML file during load; it is not an effective configuration key"
+  },
+  "productionAliases": {
+    "I18N_HTTP_ADDR": "I18N_HTTP__ADDR",
+    "I18N_POSTGRES_DSN": "I18N_DATABASE__DSN",
+    "I18N_POSTGRES_URL": "I18N_DATABASE__DSN"
+  },
+  "reservedNamespaces": {
+    "productionIgnored": ["I18N_CONFORMANCE_", "I18N_DATASET_"],
+    "conformanceOnly": ["I18N_CONFORMANCE_POSTGRES_DSN", "I18N_CONFORMANCE_REQUIRE_POSTGRES", "I18N_CONFORMANCE_BACKENDS", "I18N_CONFORMANCE_SUITE", "I18N_CONFORMANCE_SUMMARY_FILE", "I18N_CONFORMANCE_GO_BINARY", "I18N_CONFORMANCE_BACKEND", "I18N_CONFORMANCE_TEST_HELPER", "I18N_REQUIRE_POSTGRES", "I18N_SUITE_SELECTOR", "I18N_SUMMARY_FILE", "I18N_GO", "POSTGRES_DSN"],
+    "benchmarkOnly": ["I18N_DATASET_HELPER", "I18N_DATASET_HELPER_RAND", "I18N_DATASET_FULL_VALIDATION"]
+  },
+  "cases": [
+    {"name": "canonical-only", "loader": "production", "values": {"I18N_HTTP__ADDR": ":8080", "I18N_HTTP__MODE": "non-loopback-http"}, "expected": {"status": "accepted", "effective": {"http.addr": ":8080", "http.mode": "non-loopback-http"}, "warnings": []}},
+    {"name": "alias-only", "loader": "production", "values": {"I18N_HTTP_ADDR": ":8080", "I18N_HTTP__MODE": "non-loopback-http"}, "expected": {"status": "accepted", "effective": {"http.addr": ":8080", "http.mode": "non-loopback-http"}, "warnings": ["deprecated_environment_alias"]}},
+    {"name": "identical-alias", "loader": "production", "values": {"I18N_HTTP__ADDR": ":8080", "I18N_HTTP_ADDR": ":8080", "I18N_HTTP__MODE": "non-loopback-http"}, "expected": {"status": "accepted", "effective": {"http.addr": ":8080", "http.mode": "non-loopback-http"}, "warnings": ["deprecated_environment_alias"]}},
+    {"name": "conflicting-alias", "loader": "production", "values": {"I18N_HTTP__ADDR": ":8080", "I18N_HTTP_ADDR": ":9090"}, "expected": {"status": "error", "code": "environment_alias_conflict"}},
+    {"name": "non-loopback-without-mode-rejected", "loader": "production", "values": {"I18N_HTTP__ADDR": ":8080"}, "expected": {"status": "error", "code": "invalid_configuration"}},
+    {"name": "unknown-variable", "loader": "production", "values": {"I18N_UNKNOWN": "x"}, "expected": {"status": "error", "code": "unknown_environment_variable"}},
+    {"name": "conformance-reserved-ignored-by-production", "loader": "production", "values": {"I18N_CONFORMANCE_POSTGRES_DSN": "postgres://conformance", "POSTGRES_DSN": "postgres://harness"}, "expected": {"status": "accepted", "effective": {}, "warnings": []}},
+    {"name": "conformance-alias-conflict", "loader": "conformance", "values": {"I18N_CONFORMANCE_POSTGRES_DSN": "postgres://one", "I18N_POSTGRES_DSN": "postgres://two"}, "expected": {"status": "error", "code": "environment_alias_conflict"}},
+    {"name": "dataset-reserved-ignored-by-production", "loader": "production", "values": {"I18N_DATASET_HELPER": "1"}, "expected": {"status": "accepted", "effective": {}, "warnings": []}}
+  ]
+}

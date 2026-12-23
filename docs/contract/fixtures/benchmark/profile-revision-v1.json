@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "kind": "benchmark-profile-revision",
+  "profileFile": "../../benchmark-profile-v1.json",
+  "profileVersion": "2026-12-22",
+  "profileSha256": "sha256:1c7624f513613b07bf3ee47b6d4e533e4eed15461b237d5809e50ee1bb1e0b34",
+  "supersedes": "2026-12-21",
+  "reviewStatus": "arithmetic-reviewed-coordination-confirmed",
+  "publication": {
+    "method": "same-directory temporary file plus atomic rename",
+    "profileFrozenAfterRename": true
+  },
+  "normativeFirst1000": {
+    "profilePointer": "/sustainedLoad/superblock/normativeFirst1000",
+    "lineCount": 1000,
+    "byteCount": 28430,
+    "sha256": "sha256:2a6603c448f0b9da4b647c41bd4998b421f2f862b13607fb4ead90d913da9cfc",
+    "rule": "The operation order and serialization in the profile are normative; the digest is only a compatibility check and is not an allocation rule."
+  },
+  "arithmetic": {
+    "perSuperblock": {
+      "overall": {"canonicalNamespaceReads": 950, "metadataReads": 40, "singleValueWrites": 10},
+      "perSubject": {"canonicalNamespaceReads": 95, "metadataReads": 4, "singleValueWrites": 1}
+    },
+    "over3600Superblocks": {
+      "overall": {"canonicalNamespaceReads": 3420000, "metadataReads": 144000, "singleValueWrites": 36000, "totalRequests": 3600000},
+      "perSubject": {"canonicalNamespaceReads": 342000, "metadataReads": 14400, "singleValueWrites": 3600, "totalRequests": 360000}
+    },
+    "ordinalRanges": {
+      "canonicalNamespaceReadOrdinal": [0, 3419999],
+      "metadataReadOrdinal": [0, 143999],
+      "writeOrdinal": [0, 35999]
+    }
+  },
+  "globalWriteOrdinalRule": "For every write, globalRequestOrdinal=superblockOrdinal*1000+990+subject and writeOrdinal=superblockOrdinal*10+subject=floor(globalRequestOrdinal/1000)*10+(globalRequestOrdinal%10). Across 3600 superblocks, writeOrdinal is exactly 0..35999 with no gaps or repeats; subject=writeOrdinal%10 and perSubjectWriteOrdinal=floor(writeOrdinal/10) is 0..3599 for each subject.",
+  "compatibility": "Dataset shape, seed, distributions, 95/4/1 load mix, and performance targets are unchanged. Only runner/adapter ordinal allocation changes. Actual attempted/completed coordinate, locale, subject, and operation-ordinal coverage remains separate runner evidence; 36000 writes are not full 20-million-coordinate coverage.",
+  "acknowledgement": {
+    "status": "pending-runner-adapter-dataset-owner-acknowledgement",
+    "requiredOwners": ["runner", "adapter", "dataset"],
+    "pauseRule": "No further profile edits until the runner, adapter, and dataset owners acknowledge sha256:1c7624f513613b07bf3ee47b6d4e533e4eed15461b237d5809e50ee1bb1e0b34.",
+    "migrationNotes": {
+      "ADR": "Record profileVersion 2026-12-22 and this exact hash in ADR-0015/ADR-0020 coordination when available. ADR-0015 and the profile remain authoritative; do not reactivate globalRequestOrdinal%100 operation selection or the withdrawn 34200/1440 values.",
+      "runner": "Preserve subjectAssignment=globalRequestOrdinal%10. Assign operations by subjectRequestOrdinal, reproduce and verify the normative first-1000 order/digest, use the global write-ordinal rule, and publish actual attempted/completed coverage separately.",
+      "adapter": "Consume canonicalNamespaceReadOrdinal 0..3419999, metadataReadOrdinal 0..143999, and writeOrdinal 0..35999. Never infer operation or subject from globalRequestOrdinal%100.",
+      "dataset": "No dataset shape, seed, locale, key, or value-distribution migration is authorized. Reconcile generator/catalog/fingerprints to ADR-0015 separately and acknowledge this profile hash before any profile amendment."
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"expectedContentRevision":"42","expectedStructureRevision":"7","kind":"desired-state","locales":["en","fr","de"],"namespaces":[{"keys":[{"key":"a.literal","values":{"de":"","en":"Hello","fr":null}}],"slug":"web"}],"schemaVersion":1,"target":{"application":"acme","environment":"prod"}}

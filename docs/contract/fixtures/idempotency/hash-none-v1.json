@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "kind": "idempotency-hash-vector",
+  "bodyFile": null,
+  "bodyMediaType": "none",
+  "envelope": {
+    "schemaVersion": 1,
+    "kind": "idempotency-request",
+    "hashAlgorithm": "cjson-v1-sha256",
+    "operation": "localLogout",
+    "applicationScope": "instance",
+    "target": {
+      "method": "POST",
+      "route": "/v1/auth/logout",
+      "path": {},
+      "query": {}
+    },
+    "body": {
+      "mediaType": "none",
+      "payloadSha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "expectedBodySha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "expectedPayloadHash": "sha256:edbb97e43617a3d4a313aab13672622ca67344b7826bf24451a41c2e63b7808e"
+}

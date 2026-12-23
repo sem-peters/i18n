@@ -1,0 +1,9 @@
+{
+  "en": {
+    "web": {
+      "a": {
+        "b": "nested expansion is forbidden"
+      }
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/desired-state-v1.schema.json",
+  "title": "i18n complete exact-replace desired state v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "target", "expectedContentRevision", "expectedStructureRevision", "locales", "namespaces"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "desired-state"},
+    "target": {
+      "$ref": "common-v1.schema.json#/$defs/target",
+      "description": "The whole target environment in this application, never a source environment."
+    },
+    "expectedContentRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+    "expectedStructureRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+    "locales": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "common-v1.schema.json#/$defs/locale"},
+      "description": "Every application locale in application order. Every key values map must contain exactly this set."
+    },
+    "namespaces": {
+      "type": "array",
+      "items": {"$ref": "common-v1.schema.json#/$defs/desiredNamespace"},
+      "description": "Every application namespace, sorted by slug, including empty namespaces. Keys are sorted; omitted keys delete; all-null keys remain present. Namespaces/languages are not created or deleted."
+    }
+  }
+}

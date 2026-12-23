@@ -1,0 +1,3 @@
+{"expectedStructureRevision":"7","kind":"upsert-ndjson-header","schemaVersion":1,"target":{"application":"acme","environment":"prod"}}
+{"baseRevisions":{"de":"2","fr":"0"},"key":"a.literal","kind":"upsert-ndjson-item","namespace":"web","schemaVersion":1,"values":{"de":null,"fr":""}}
+{"baseRevisions":{"en":"0"},"key":"new.key","kind":"upsert-ndjson-item","namespace":"web","schemaVersion":1,"values":{"en":"New"}}

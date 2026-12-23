@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 1,
+  "kind": "defaults",
+  "database": {
+    "driver": "sqlite",
+    "path": "./data/i18n.db"
+  },
+  "retention": {
+    "idempotencySeconds": 34560000,
+    "idempotencyMinSeconds": 34560000,
+    "jobResultSeconds": 2592000,
+    "jobResultMinSeconds": 2592000,
+    "receiptValiditySeconds": 900,
+    "receiptValidityFixed": true,
+    "realtimeReplaySeconds": 604800,
+    "realtimeReplayMinSeconds": 604800,
+    "auditSeconds": 34560000,
+    "auditMinSeconds": 34560000
+  },
+  "idempotency": {
+    "ulidFutureSkewSeconds": 300,
+    "ulidFutureSkewFixed": true,
+    "singleFlightWaitSeconds": 30,
+    "singleFlightWaitMinSeconds": 5,
+    "singleFlightWaitMaxSeconds": 120,
+    "summaryMaxBytes": 4096
+  },
+  "providerRetry": {
+    "maxRetries": 3,
+    "initialBackoffMs": 250,
+    "backoffMultiplier": 2,
+    "maxBackoffMs": 4000,
+    "jitter": "full",
+    "retryAfterMaxMs": 60000,
+    "attemptTimeoutMs": 15000,
+    "overallTimeoutMs": 60000,
+    "retryableClasses": ["network", "http_429", "http_5xx"]
+  },
+  "apiKeyRotation": {
+    "overlapSeconds": 300,
+    "minSeconds": 0,
+    "maxSeconds": 3600
+  },
+  "translationCache": {
+    "enabled": false,
+    "ttlSeconds": 86400,
+    "ttlMinSeconds": 60,
+    "ttlMaxSeconds": 604800,
+    "maxEntriesPerApplication": 10000,
+    "maxBytesPerApplication": 33554432,
+    "maxBytesGlobal": 536870912
+  },
+  "rateLimits": {
+    "globalHttp": {"perSecond": 2000, "burst": 4000},
+    "perIp": {"perSecond": 2000, "burst": 4000},
+    "perSubject": {"perSecond": 100, "burst": 200},
+    "loginPerIp": {"perMinute": 30, "burst": 10},
+    "loginPerAccount": {"perMinute": 10, "burst": 5},
+    "oidcStartPerIp": {"perMinute": 60, "burst": 20},
+    "exportPerSubject": {"perSecond": 100, "burst": 200},
+    "writePerSubject": {"perSecond": 10, "burst": 20},
+    "jobStartPerSubject": {"perMinute": 30, "burst": 10}
+  },
+  "concurrency": {
+    "globalExports": 64,
+    "globalLargeWrites": 32,
+    "globalBackgroundJobs": 8,
+    "backgroundJobsPerApplication": 2,
+    "providerCallsPerJob": 4,
+    "globalWebSockets": 10000,
+    "webSocketsPerSubject": 20,
+    "webSocketSendQueueMessages": 256,
+    "replayBatchEvents": 1000
+  },
+  "timeoutsSeconds": {
+    "readHeader": 10,
+    "readBody": 30,
+    "startupTimeout": 30,
+    "connMaxLifetime": 1800,
+    "connMaxIdleTime": 600,
+    "ordinaryHandler": 30,
+    "idleConnection": 120,
+    "gracefulShutdown": 30,
+    "exportHandler": 600,
+    "largeApplyHandler": 600,
+    "databaseQuery": 10,
+    "ordinaryTransaction": 30,
+    "largeApplyTransaction": 300,
+    "webSocketWrite": 15
+  },
+  "limitsBytes": {
+    "ordinaryBody": 1048576,
+    "bulkUpsertRawBody": 67108864,
+    "bulkUpsertDecodedJson": 33554432,
+    "bulkUpsertValues": 10000,
+    "valueUtf8": 1048576,
+    "snapshotTemporaryPerExport": 268435456,
+    "largeOperationTemporary": 1073741824,
+    "aggregateTemporary": 2147483648,
+    "temporaryDirectoryMode": "0700",
+    "temporaryFileMode": "0600"
+  },
+  "overload": {
+    "retryAfterSeconds": 30
+  },
+  "backup": {
+    "scheduleCron": "0 */6 * * *",
+    "timezone": "UTC",
+    "keepLastSuccessful": 28,
+    "directory": "./data/backups",
+    "directoryMode": "0700",
+    "fileMode": "0600",
+    "encryption": "age-x25519",
+    "compression": "gzip"
+  },
+  "audit": {
+    "algorithm": "hmac-sha256-chain",
+    "checkpointIntervalSeconds": 86400
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "device_code": "dc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "user_code": "ABCD-EFGH-JKMN",
+  "verification_uri": "https://i18n.example.test/v1/auth/oidc/device-codes:verify",
+  "verification_uri_complete": "https://i18n.example.test/v1/auth/oidc/device-codes:verify?user_code=ABCD-EFGH-JKMN",
+  "expires_in": 900,
+  "interval": 5,
+  "scope": "openid"
+}

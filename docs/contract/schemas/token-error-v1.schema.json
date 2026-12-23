@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/token-error-v1.schema.json",
+  "title": "OAuth CLI token error response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["error"],
+  "properties": {
+    "error": {
+      "type": "string",
+      "enum": ["authorization_pending", "slow_down", "expired_token", "access_denied", "invalid_grant", "invalid_request", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "server_error", "temporarily_unavailable"]
+    },
+    "error_description": {"type": "string", "minLength": 1, "maxLength": 512},
+    "error_uri": {"type": "string", "format": "uri"},
+    "interval": {"type": "integer", "minimum": 1, "maximum": 60},
+    "retry_after": {"type": "integer", "minimum": 0, "maximum": 3600}
+  },
+  "x-secret-properties": [],
+  "x-redaction-rule": "Use fixed messages. Never echo passwords, device/user codes, verificationUriComplete, PKCE verifiers, access/refresh tokens, client secrets, or provider responses.",
+  "description": "OAuth wire error for device/token endpoints. authorization_pending, slow_down, expired_token, and access_denied have the exact state-machine meanings in ADR-0021; they are not the i18n structured-error code token_expired."
+}

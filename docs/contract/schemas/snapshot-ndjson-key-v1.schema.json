@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/snapshot-ndjson-key-v1.schema.json",
+  "title": "Canonical snapshot NDJSON key record v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "namespace", "key", "values", "revisions"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "snapshot-ndjson-key"},
+    "namespace": {"$ref": "common-v1.schema.json#/$defs/slug"},
+    "key": {"$ref": "common-v1.schema.json#/$defs/translationKey"},
+    "values": {"$ref": "common-v1.schema.json#/$defs/values"},
+    "revisions": {"$ref": "common-v1.schema.json#/$defs/revisions"}
+  }
+}

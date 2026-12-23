@@ -1,0 +1,70 @@
+name: Release artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Artifact version (for example, 0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16.10-bookworm@sha256:38471f330eb885e04de130b768d6db4e10469e2311879c7e5c699f6d2d8a1c74
+        env:
+          POSTGRES_USER: i18n_phase0
+          POSTGRES_PASSWORD: 2f2c7a61465a57e216757a14c76c41856e6b41984e91de62
+          POSTGRES_DB: i18n_phase0
+        ports:
+          - 15433:5432
+        options: >-
+          --health-cmd "pg_isready -U i18n_phase0 -d i18n_phase0 -h 127.0.0.1 -p 5432"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      I18N_CONFORMANCE_POSTGRES_DSN: postgresql://i18n_phase0:2f2c7a61465a57e216757a14c76c41856e6b41984e91de62@127.0.0.1:15433/i18n_phase0?sslmode=disable
+      I18N_CONFORMANCE_REQUIRE_POSTGRES: "1"
+      # Temporary compatibility for the current harness. These values must
+      # remain identical to the canonical values under ADR 0018.
+      I18N_POSTGRES_DSN: postgresql://i18n_phase0:2f2c7a61465a57e216757a14c76c41856e6b41984e91de62@127.0.0.1:15433/i18n_phase0?sslmode=disable
+      I18N_REQUIRE_POSTGRES: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: make tools
+      - run: make test
+      - run: make lint
+      - run: make license
+      - name: Build supported binaries and containers without publishing
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: make release VERSION="$RELEASE_VERSION"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: i18n-${{ inputs.version }}
+          path: .tmp/release/${{ inputs.version }}/
+          if-no-files-found: error
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: i18n-release-verification-evidence-${{ inputs.version }}
+          path: |
+            .tmp/build/evidence/
+            .tmp/verification-evidence/
+          if-no-files-found: warn

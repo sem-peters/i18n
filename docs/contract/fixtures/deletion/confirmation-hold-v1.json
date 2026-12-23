@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "kind": "deletion-confirmation-hold-v1",
+  "regression": "boolean_confirm_true_is_not_presented_as_approved",
+  "booleanConfirmApproved": false,
+  "futurePublicConfirmation": {
+    "status": "held",
+    "owner": "P7-006",
+    "deferredUntil": "P7-006",
+    "requires": [
+      "complete revision-domain key table",
+      "explicit phase/DEP placement",
+      "separate public-contract approval"
+    ]
+  },
+  "internalPrimitiveOwner": {
+    "task": "P1-010",
+    "internalOnly": true,
+    "publicActivation": false
+  },
+  "operations": [
+    {
+      "operationId": "deleteApplication",
+      "method": "delete",
+      "path": "/v1/applications/{applicationSlug}",
+      "xAdrStatus": "active-existing-resource-delete-preserved"
+    },
+    {
+      "operationId": "removeLanguage",
+      "method": "delete",
+      "path": "/v1/applications/{applicationSlug}/languages/{locale}",
+      "xAdrStatus": "active-existing-resource-delete-preserved"
+    },
+    {
+      "operationId": "deleteNamespace",
+      "method": "delete",
+      "path": "/v1/applications/{applicationSlug}/namespaces/{namespaceSlug}",
+      "xAdrStatus": "active-existing-resource-delete-preserved"
+    },
+    {
+      "operationId": "deleteEnvironment",
+      "method": "delete",
+      "path": "/v1/applications/{applicationSlug}/environments/{environmentSlug}",
+      "xAdrStatus": "active-existing-resource-delete-preserved"
+    },
+    {
+      "operationId": "deleteTranslationKey",
+      "method": "delete",
+      "path": "/v1/applications/{applicationSlug}/environments/{environmentSlug}/namespaces/{namespaceSlug}/keys/{translationKey}",
+      "xAdrStatus": "active-existing-P2-007-contract-preserved"
+    },
+    {
+      "operationId": "deleteTranslationValue",
+      "method": "delete",
+      "path": "/v1/applications/{applicationSlug}/environments/{environmentSlug}/namespaces/{namespaceSlug}/keys/{translationKey}/values/{locale}",
+      "xAdrStatus": "active-existing-P2-007-contract-preserved"
+    }
+  ],
+  "unrelatedPreservedConfirmation": {
+    "operationId": "purgeTranslationCache",
+    "schema": "CachePurgeRequest",
+    "property": "confirmation",
+    "const": "PURGE"
+  }
+}

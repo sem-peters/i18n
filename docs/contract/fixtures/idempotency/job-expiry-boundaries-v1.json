@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "kind": "job-expiry-boundary-cases",
+  "ulidTimestampMs": 1767225600000,
+  "recordState": "completed-matching-api008-record",
+  "defaults": {
+    "idempotencySeconds": 34560000,
+    "jobResultSeconds": 2592000,
+    "jobCreatedOffsetMs": 0
+  },
+  "cases": [
+    {
+      "name": "one_ms_before_J_direct_and_replays_have_results",
+      "nowOffsetMs": 2591999999,
+      "expected": {
+        "directGet": {"status": 200, "resultExpired": false},
+        "startTranslationJob": {"status": 202, "resultExpired": false},
+        "cancelTranslationJob": {"status": 200, "resultExpired": false}
+      }
+    },
+    {
+      "name": "at_J_direct_get_410_but_matching_start_cancel_replay_original_status",
+      "nowOffsetMs": 2592000000,
+      "expected": {
+        "directGet": {"status": 410, "code": "job_result_expired"},
+        "startTranslationJob": {"status": 202, "resultExpired": true},
+        "cancelTranslationJob": {"status": 200, "resultExpired": true}
+      }
+    },
+    {
+      "name": "one_ms_before_I_expired_result_replay_survives",
+      "nowOffsetMs": 34559999999,
+      "expected": {
+        "directGet": {"status": 410, "code": "job_result_expired"},
+        "startTranslationJob": {"status": 202, "resultExpired": true},
+        "cancelTranslationJob": {"status": 200, "resultExpired": true}
+      }
+    },
+    {
+      "name": "at_I_idempotency_410_precedes_expired_result_replay",
+      "nowOffsetMs": 34560000000,
+      "expected": {
+        "directGet": {"status": 410, "code": "job_result_expired"},
+        "startTranslationJob": {"status": 410, "code": "idempotency_key_expired"},
+        "cancelTranslationJob": {"status": 410, "code": "idempotency_key_expired"}
+      }
+    },
+    {
+      "name": "equal_I_and_J_410_idempotency_precedence_for_replays",
+      "idempotencySeconds": 34560000,
+      "jobResultSeconds": 34560000,
+      "jobCreatedOffsetMs": 0,
+      "nowOffsetMs": 34560000000,
+      "expected": {
+        "directGet": {"status": 410, "code": "job_result_expired"},
+        "startTranslationJob": {"status": 410, "code": "idempotency_key_expired"},
+        "cancelTranslationJob": {"status": 410, "code": "idempotency_key_expired"}
+      }
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/token-response-v1.schema.json",
+  "title": "OAuth CLI token success response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["access_token", "token_type", "expires_in", "refresh_token", "refresh_expires_in", "refresh_expires_at"],
+  "properties": {
+    "access_token": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$",
+      "description": "Compact RS256 JWT access token; a bearer secret, never a refresh token or API key."
+    },
+    "token_type": {"const": "Bearer"},
+    "expires_in": {"type": "integer", "minimum": 1, "maximum": 900},
+    "refresh_token": {"type": "string", "pattern": "^rt1_[A-Za-z0-9_-]{43}$"},
+    "refresh_expires_in": {"type": "integer", "minimum": 1, "maximum": 2592000},
+    "refresh_expires_at": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+    "scope": {"type": "string", "enum": ["openid"]}
+  },
+  "x-secret-properties": ["access_token", "refresh_token"],
+  "x-replay-rule": "No API-008 replay and no secret-returning status, revocation, logout, or error response. Only the original successful issuance/rotation response contains these values.",
+  "description": "OAuth wire success for local CLI login, device polling, and refresh. expires_in is access-token lifetime capped by family expiry; refresh_expires_at is the unchanged absolute family expiry and refresh_expires_in is its remaining lifetime. snake_case is intentional RFC wire format, not CJSONv1."
+}

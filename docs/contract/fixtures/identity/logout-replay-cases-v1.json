@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "kind": "logout-replay-contract-cases",
+  "recordFile": "logout-replay-record-v1.json",
+  "retentionSeconds": 34560000,
+  "proof": {
+    "sessionId": "session-id-A",
+    "csrfToken": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "idempotencyKey": "01KDVDNA000000000000000000",
+    "payloadHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "cases": [
+    {
+      "name": "logout_replay_after_self_revocation_non_secret",
+      "nowOffsetMs": 1000,
+      "expected": {"decision": "replay", "status": 200, "replayed": true, "sessionResurrected": false, "secretReturned": false, "newCsrfTokenIssued": false, "otherEndpointAuthorized": false, "summary": {"resourceType": "session", "resourceId": "session-key-01", "state": "revoked", "secretRedacted": true}}
+    },
+    {
+      "name": "logout_replay_rejected_after_admin_revocation",
+      "revocationReason": "admin_disable",
+      "nowOffsetMs": 1000,
+      "expected": {"decision": "error", "status": 403, "code": "permission_denied", "replayed": false, "sessionResurrected": false, "secretReturned": false}
+    },
+    {
+      "name": "logout_replay_different_sid_or_payload_409",
+      "sessionId": "other-session",
+      "nowOffsetMs": 1000,
+      "expected": {"decision": "error", "status": 409, "code": "resource_conflict", "replayed": false, "sessionResurrected": false, "secretReturned": false}
+    },
+    {
+      "name": "logout_replay_different_payload_409",
+      "payloadHash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "nowOffsetMs": 1000,
+      "expected": {"decision": "error", "status": 409, "code": "idempotency_payload_mismatch", "replayed": false, "sessionResurrected": false, "secretReturned": false}
+    },
+    {
+      "name": "logout_replay_different_csrf_hash_409",
+      "csrfToken": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "nowOffsetMs": 1000,
+      "expected": {"decision": "error", "status": 409, "code": "resource_conflict", "replayed": false, "sessionResurrected": false, "secretReturned": false}
+    },
+    {
+      "name": "logout_replay_expired_410",
+      "nowOffsetMs": 34560000000,
+      "expected": {"decision": "error", "status": 410, "code": "idempotency_key_expired", "replayed": false, "sessionResurrected": false, "secretReturned": false}
+    },
+    {
+      "name": "logout_replay_does_not_resurrect_session",
+      "nowOffsetMs": 1000,
+      "expected": {"decision": "replay", "status": 200, "replayed": true, "sessionResurrected": false, "secretReturned": false, "newCsrfTokenIssued": false, "otherEndpointAuthorized": false, "summary": {"resourceType": "session", "resourceId": "session-key-01", "state": "revoked", "secretRedacted": true}}
+    }
+  ]
+}

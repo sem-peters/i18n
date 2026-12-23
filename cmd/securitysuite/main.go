@@ -1,0 +1,400 @@
+// Command securitysuite runs security suites from conformance.SuiteManifest
+// against both required database backends and writes the common verification
+// envelope with kind "security" (implementation plan section 2: `make
+// security SUITE=<name>`).
+//
+// It mirrors cmd/conformance's leg mechanics — one `go test -json` subprocess
+// per backend leg running the suite's TestSecuritySuite helper, raw event
+// capture, and pass evaluation — but produces a security-kind envelope whose
+// backend legs carry real_backend/execution/exitCode evidence. Suite
+// definitions stay in the conformance package so the same cases also run
+// under plain `go test ./conformance`.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/sempeters/i18n/conformance"
+	"github.com/sempeters/i18n/scripts/build/summary"
+)
+
+const (
+	helperEnv   = "I18N_CONFORMANCE_TEST_HELPER"
+	backendEnv  = "I18N_CONFORMANCE_BACKEND"
+	testName    = "TestSecuritySuite"
+	testCommand = "go test -json -count=1 -run ^TestSecuritySuite$ ./cmd/securitysuite"
+)
+
+type testEvent struct {
+	Action string `json:"Action"`
+	Test   string `json:"Test"`
+	Output string `json:"Output"`
+}
+
+// legResult is the per-backend evidence embedded in the envelope. The
+// real_backend/execution/exitCode fields are the passed-evidence contract
+// consumed by verification validation.
+type legResult struct {
+	RealBackend bool     `json:"real_backend"`
+	Execution   string   `json:"execution"`
+	Command     string   `json:"command,omitempty"`
+	ExitCode    *int     `json:"exitCode,omitempty"`
+	Cases       []string `json:"cases,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	RunError    string   `json:"runError,omitempty"`
+}
+
+type legOutcome struct {
+	result   legResult
+	events   []testEvent
+	exitCode int
+	parseErr error
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	summaryResolution, err := conformance.ResolveSummaryFile(os.LookupEnv)
+	if err != nil {
+		return emitSimple(stdout, stderr, "", "", summary.StatusFailed, configErrorCode(err), err.Error(), 1)
+	}
+	suiteResolution, err := conformance.ResolveSuiteSelector(os.LookupEnv)
+	if err != nil {
+		return emitSimple(stdout, stderr, summaryResolution.Value, "", summary.StatusFailed, configErrorCode(err), err.Error(), 1)
+	}
+	goResolution, err := conformance.ResolveGoBinary(os.LookupEnv)
+	if err != nil {
+		return emitSimple(stdout, stderr, summaryResolution.Value, suiteResolution.Value, summary.StatusFailed, configErrorCode(err), err.Error(), 1)
+	}
+	warnings := append(append(summaryResolution.Warnings, suiteResolution.Warnings...), goResolution.Warnings...)
+	if err := conformance.WriteWarnings(stderr, warnings); err != nil {
+		return emitSimple(stdout, stderr, summaryResolution.Value, suiteResolution.Value, summary.StatusFailed, "console_write_failed", err.Error(), 1)
+	}
+
+	flags := flag.NewFlagSet("securitysuite", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	suiteName := flags.String("suite", suiteResolution.Value, "suite name in conformance.SuiteManifest")
+	summaryPath := flags.String("summary", summaryResolution.Value, "verification envelope output path")
+	if err := flags.Parse(args); err != nil {
+		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusInvalidInvocation, "invalid_invocation", err.Error(), 2)
+	}
+	if flags.NArg() != 0 || strings.TrimSpace(*suiteName) == "" || strings.TrimSpace(*summaryPath) == "" {
+		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusInvalidInvocation, "invalid_invocation", "usage: securitysuite -suite NAME -summary PATH", 2)
+	}
+
+	suite, ok := conformance.LookupSuite(*suiteName)
+	if !ok {
+		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusNotImplemented, "suite_not_implemented", fmt.Sprintf("security suite %q is not present in conformance.SuiteManifest", *suiteName), 3)
+	}
+	root, err := repositoryRoot()
+	if err != nil {
+		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusFailed, "repository_root_not_found", err.Error(), 1)
+	}
+
+	envelope := summary.New(summary.KindSecurity, *suiteName, summary.StatusFailed)
+	envelope.StartedAt = time.Now().UTC()
+	envelope.Requirements = suiteRequirements(suite)
+
+	resolution, err := conformance.ResolvePostgreSQLDSN(os.LookupEnv)
+	if err != nil {
+		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusFailed, configErrorCode(err), err.Error(), 1)
+	}
+	dsn := resolution.Value
+	if err := conformance.WriteWarnings(stderr, resolution.Warnings); err != nil {
+		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusFailed, "console_write_failed", err.Error(), 1)
+	}
+	goBinary := goResolution.Value
+	if goBinary == "" {
+		goBinary = "go"
+	}
+
+	// Storage-backed security suites run against both required backends
+	// (implementation plan section 1 rule 5); a missing PostgreSQL DSN is a
+	// failed leg, never a silent skip.
+	allPassed := true
+	var failedBackends []string
+	for _, backend := range []string{"sqlite", "postgres"} {
+		backendResult := summary.BackendResult{Backend: backend, Status: summary.StatusFailed}
+		if backend == "postgres" && dsn == "" {
+			backendResult.Result = marshalResult(legResult{
+				RealBackend: false,
+				Execution:   "not_run",
+				Reason:      conformance.EnvConformancePostgresDSN + " is required; the PostgreSQL leg was not run",
+			})
+			backendResult.Error = &summary.Failure{Code: "postgres_dsn_required", Message: "postgres_dsn_required: set " + conformance.EnvConformancePostgresDSN}
+		} else {
+			outcome := executeLeg(ctx, root, *suiteName, backend, dsn, goBinary, stderr)
+			passed, code, message := evaluateLeg(outcome, backend)
+			backendResult.Result = marshalResult(outcome.result)
+			if passed {
+				backendResult.Status = summary.StatusPassed
+				backendResult.Error = nil
+			} else {
+				backendResult.Error = &summary.Failure{Code: code, Message: redact(message, dsn)}
+			}
+		}
+		if backendResult.Status != summary.StatusPassed {
+			allPassed = false
+			failedBackends = append(failedBackends, backend)
+		}
+		envelope.Backends = append(envelope.Backends, backendResult)
+	}
+
+	envelope.FinishedAt = time.Now().UTC()
+	exitCode := 1
+	if allPassed {
+		envelope.Status = summary.StatusPassed
+		envelope.Error = nil
+		envelope.Result = marshalResult(map[string]any{
+			"scope":         fmt.Sprintf("security suite %q case evidence on both required backends (see conformance.SuiteManifest for the case catalog)", *suiteName),
+			"dual_backends": []string{"sqlite", "postgres"},
+		})
+		exitCode = 0
+	} else {
+		envelope.Error = &summary.Failure{Code: "security_suite_failed", Message: "required security leg(s) failed or did not run: " + strings.Join(failedBackends, ", ")}
+	}
+	if err := summary.WriteFile(*summaryPath, envelope); err != nil {
+		if _, printErr := fmt.Fprintln(stderr, err); printErr != nil {
+			return 4
+		}
+		return 4
+	}
+	return exitCode
+}
+
+// executeLeg runs one backend leg in a subprocess and captures the raw go
+// test JSON events.
+func executeLeg(ctx context.Context, root, suiteName, backend, dsn, goBinary string, console io.Writer) legOutcome {
+	command := exec.CommandContext(ctx, goBinary, "test", "-json", "-count=1", "-run", "^"+testName+"$", "./cmd/securitysuite")
+	command.Dir = root
+	command.Env = helperEnvironment(suiteName, backend, dsn)
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	runErr := command.Run()
+	exitCode := 0
+	if runErr != nil {
+		exitCode = -1
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		}
+	}
+
+	events, parseErr := parseTestEvents(stdout.Bytes())
+	for _, event := range events {
+		if event.Output != "" {
+			_, _ = fmt.Fprint(console, redact(event.Output, dsn))
+		}
+	}
+	if text := redact(stderr.String(), dsn); text != "" {
+		_, _ = fmt.Fprint(console, text)
+	}
+
+	result := legResult{
+		RealBackend: true,
+		Execution:   "ran",
+		Command:     testCommand,
+		ExitCode:    &exitCode,
+		Cases:       passedCases(events, backend),
+	}
+	if runErr != nil {
+		result.RunError = redact(runErr.Error(), dsn)
+	}
+	return legOutcome{result: result, events: events, exitCode: exitCode, parseErr: parseErr}
+}
+
+// helperEnvironment builds the leg environment: only the canonical harness
+// names, with deprecated aliases stripped so the leg's own resolution cannot
+// see conflicting values.
+func helperEnvironment(suiteName, backend, dsn string) []string {
+	environment := make([]string, 0, len(os.Environ())+6)
+	for _, entry := range os.Environ() {
+		key := strings.SplitN(entry, "=", 2)[0]
+		switch key {
+		case helperEnv, backendEnv, conformance.EnvBackends,
+			conformance.EnvConformanceSuite, conformance.EnvSuiteSelector,
+			conformance.EnvConformanceSummaryFile, conformance.EnvSummaryFile,
+			conformance.EnvConformanceGoBinary, conformance.EnvGo,
+			conformance.EnvConformancePostgresDSN, conformance.EnvPostgresDSN, conformance.EnvPostgresURL, conformance.EnvLegacyPostgres,
+			conformance.EnvConformanceRequirePostgres, conformance.EnvRequirePostgres:
+			continue
+		}
+		environment = append(environment, entry)
+	}
+	backendDSN := ""
+	if backend == "postgres" {
+		backendDSN = dsn
+	}
+	return append(environment,
+		helperEnv+"=1",
+		conformance.EnvConformanceSuite+"="+suiteName,
+		backendEnv+"="+backend,
+		conformance.EnvBackends+"="+backend,
+		conformance.EnvConformanceRequirePostgres+"=true",
+		conformance.EnvConformancePostgresDSN+"="+backendDSN,
+	)
+}
+
+// parseTestEvents decodes the raw go test JSON stream.
+func parseTestEvents(data []byte) ([]testEvent, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	var events []testEvent
+	for {
+		var event testEvent
+		if err := decoder.Decode(&event); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return events, fmt.Errorf("decode go test JSON: %w", err)
+		}
+		events = append(events, event)
+	}
+	return events, nil
+}
+
+// passedCases returns the sorted case-level pass event names for the backend
+// leg, without the root/backend prefixes.
+func passedCases(events []testEvent, backend string) []string {
+	prefix := testName + "/" + backend + "/"
+	var cases []string
+	for _, event := range events {
+		if event.Action == "pass" && strings.HasPrefix(event.Test, prefix) {
+			cases = append(cases, strings.TrimPrefix(event.Test, prefix))
+		}
+	}
+	sort.Strings(cases)
+	return cases
+}
+
+// evaluateLeg requires a clean exit plus passing root, backend, and at least
+// one case event; any skip or failure fails the leg.
+func evaluateLeg(outcome legOutcome, backend string) (bool, string, string) {
+	if outcome.parseErr != nil {
+		return false, "invalid_test_output", "could not decode raw go test output: " + outcome.parseErr.Error()
+	}
+	rootPass, backendPass, casePass := false, false, false
+	backendPrefix := testName + "/" + backend
+	for _, event := range outcome.events {
+		if event.Action == "skip" {
+			return false, "security_test_skipped", "a required security test reported skip"
+		}
+		if event.Action == "fail" && (event.Test == "" || event.Test == testName || strings.HasPrefix(event.Test, testName+"/")) {
+			return false, "security_test_failed", "go test reported a failed security test"
+		}
+		switch {
+		case event.Test == testName && event.Action == "pass":
+			rootPass = true
+		case event.Test == backendPrefix && event.Action == "pass":
+			backendPass = true
+		case strings.HasPrefix(event.Test, backendPrefix+"/") && event.Action == "pass":
+			casePass = true
+		}
+	}
+	if outcome.exitCode != 0 {
+		return false, "security_test_failed", fmt.Sprintf("go test exited %d", outcome.exitCode)
+	}
+	if !rootPass || !backendPass || !casePass {
+		return false, "security_test_not_run", "passing root, backend, and case events are required; the leg may not have run"
+	}
+	return true, "", ""
+}
+
+func suiteRequirements(suite conformance.Suite) []string {
+	seen := make(map[string]struct{})
+	for _, testCase := range suite.Cases {
+		for _, requirement := range testCase.Requirements {
+			seen[requirement] = struct{}{}
+		}
+	}
+	requirements := make([]string, 0, len(seen))
+	for requirement := range seen {
+		requirements = append(requirements, requirement)
+	}
+	sort.Strings(requirements)
+	return requirements
+}
+
+func repositoryRoot() (string, error) {
+	directory, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for {
+		if info, statErr := os.Stat(filepath.Join(directory, "go.mod")); statErr == nil && !info.IsDir() {
+			return directory, nil
+		}
+		parent := filepath.Dir(directory)
+		if parent == directory {
+			return "", fmt.Errorf("could not locate repository go.mod from working directory")
+		}
+		directory = parent
+	}
+}
+
+func redact(value, dsn string) string {
+	if dsn != "" {
+		value = strings.ReplaceAll(value, dsn, "[REDACTED_POSTGRES_DSN]")
+	}
+	return value
+}
+
+func marshalResult(value any) json.RawMessage {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return json.RawMessage(`{"execution":"not_run","reason":"could not marshal leg result"}`)
+	}
+	return data
+}
+
+func configErrorCode(err error) string {
+	var configErr *conformance.ConfigError
+	if errors.As(err, &configErr) {
+		return configErr.Code
+	}
+	return "invalid_harness_configuration"
+}
+
+func emitSimple(stdout, stderr io.Writer, path, suiteName string, status summary.Status, code, message string, exitCode int) int {
+	if strings.TrimSpace(suiteName) == "" {
+		suiteName = "unknown"
+	}
+	envelope := summary.New(summary.KindSecurity, suiteName, status)
+	envelope.Error = &summary.Failure{Code: code, Message: message}
+	if path == "" {
+		data, err := summary.Marshal(envelope)
+		if err == nil {
+			_, err = fmt.Fprintln(stdout, string(data))
+		}
+		if err != nil {
+			if _, printErr := fmt.Fprintln(stderr, err); printErr != nil {
+				return 4
+			}
+			return 4
+		}
+	} else if err := summary.WriteFile(path, envelope); err != nil {
+		if _, printErr := fmt.Fprintln(stderr, err); printErr != nil {
+			return 4
+		}
+		return 4
+	}
+	return exitCode
+}

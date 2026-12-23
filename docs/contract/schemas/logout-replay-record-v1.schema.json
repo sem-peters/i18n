@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/logout-replay-record-v1.schema.json",
+  "title": "Server-side narrow post-self-logout replay record v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "operation", "sessionKeyId", "sessionIdHash", "revocationReason", "idempotencyKey", "payloadHash", "csrfTokenHash", "originalStatus", "completedAt", "expiresAt"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "logout-replay-record"},
+    "operation": {"const": "localLogout"},
+    "sessionKeyId": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Non-secret session key ID safe for the closed replay summary; never the raw session ID."},
+    "sessionIdHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+    "revocationReason": {"type": "string", "minLength": 1, "maxLength": 64},
+    "idempotencyKey": {"$ref": "common-v1.schema.json#/$defs/ulid"},
+    "payloadHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+    "csrfTokenHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+    "originalStatus": {"type": "integer", "minimum": 100, "maximum": 599},
+    "completedAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+    "expiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"}
+  },
+  "description": "Server-side proof binding only. Raw session IDs, CSRF tokens, session/refresh tokens, cookies, and recovery links are never stored or returned. Replay is eligible only for revocationReason=self_logout with matching revoked session ID hash, ULID, canonical payload hash, and original CSRF-token hash within retention."
+}

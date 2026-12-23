@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/upsert-v1.schema.json",
+  "title": "i18n canonical atomic bulk upsert v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "target", "expectedStructureRevision", "items"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "upsert"},
+    "target": {"$ref": "common-v1.schema.json#/$defs/target"},
+    "expectedStructureRevision": {"$ref": "common-v1.schema.json#/$defs/revision"},
+    "items": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["namespace", "key", "values", "baseRevisions"],
+        "properties": {
+          "namespace": {"$ref": "common-v1.schema.json#/$defs/slug"},
+          "key": {"$ref": "common-v1.schema.json#/$defs/translationKey"},
+          "values": {
+            "$ref": "common-v1.schema.json#/$defs/values",
+            "minProperties": 1,
+            "description": "Only listed locale cells change. null explicitly sets missing; empty string sets present empty; omitted keys/locales remain unchanged."
+          },
+          "baseRevisions": {
+            "type": "object",
+            "propertyNames": {"$ref": "common-v1.schema.json#/$defs/locale"},
+            "additionalProperties": {"$ref": "common-v1.schema.json#/$defs/revision"},
+            "minProperties": 1,
+            "description": "Exactly the same locale set as values; use the current cell revision, or 0 for an expected never-versioned cell."
+          }
+        }
+      },
+      "description": "Unique (namespace,key) items sorted by namespace then key. At most 10000 values and 32 MiB decoded canonical JSON across the request."
+    }
+  }
+}

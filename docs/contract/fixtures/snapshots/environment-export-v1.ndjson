@@ -1,0 +1,4 @@
+{"kind":"snapshot-ndjson-header","locales":["en","de"],"namespace":null,"namespaces":["admin","app"],"revisionVector":{"contentRevision":"5","exportStructureHash":"sha256:0076347ed403b624a6fe8465409a52331ccf906d809c31ee508fe0de49b7e9c2","structureRevision":"7"},"schemaVersion":1,"target":{"application":"acme","environment":"dev"}}
+{"key":"title","kind":"snapshot-ndjson-key","namespace":"admin","revisions":{"de":"0","en":"1"},"schemaVersion":1,"values":{"de":null,"en":"Title"}}
+{"key":"all-missing","kind":"snapshot-ndjson-key","namespace":"app","revisions":{"de":"0","en":"0"},"schemaVersion":1,"values":{"de":null,"en":null}}
+{"key":"hello.world","kind":"snapshot-ndjson-key","namespace":"app","revisions":{"de":"1","en":"1"},"schemaVersion":1,"values":{"de":"","en":"Hello"}}

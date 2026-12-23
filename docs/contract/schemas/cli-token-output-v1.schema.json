@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/cli-token-output-v1.schema.json",
+  "title": "Redacted stable CLI token command output v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "profileName", "state", "authenticated", "secretRedacted"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"type": "string", "enum": ["cli-token-status", "cli-token-logout", "cli-token-reauthentication", "cli-token-logout-pending"]},
+    "profileName": {"type": "string", "minLength": 1, "maxLength": 64},
+    "authMethod": {"type": "string", "enum": ["local", "oidc-device", "api-key"]},
+    "storageBackend": {"type": "string", "enum": ["os-keyring", "file-0600", "environment"]},
+    "state": {"type": "string", "enum": ["authenticated", "logged_out", "reauthentication_required", "logout_pending"]},
+    "authenticated": {"type": "boolean"},
+    "accessTokenExpiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+    "refreshTokenExpiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+    "reason": {"type": "string", "enum": ["expired", "revoked", "invalid_grant"]},
+    "retryable": {"type": "boolean"},
+    "secretRedacted": {"const": true}
+  },
+  "description": "Closed, non-secret CLI output envelope. ADR-0021 requires kind/state/authenticated combinations: status=authenticated/true with both expiry fields; logout=logged_out/false; reauthentication=reauthentication_required/false with reason; logout-pending=logout_pending/true with retryable=true. No access token, refresh token, password, device/user code, PKCE verifier, or client secret can appear. authMethod and storageBackend are optional (round-2 NEW-m2): they are emitted with valid enum values whenever a credential or profile config exists, and omitted for a fresh-install profile that has no honest auth method or storage backend — empty strings are never emitted because they would violate the closed enums."
+}

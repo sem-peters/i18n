@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/idempotent-replay-v1.schema.json",
+  "title": "i18n bounded non-secret idempotent replay v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "operation", "originalStatus", "summary", "record", "resultExpired"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "kind": {"const": "idempotent-replay"},
+    "operation": {"$ref": "common-v1.schema.json#/$defs/operationId"},
+    "originalStatus": {"type": "integer", "minimum": 100, "maximum": 599},
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "maxCanonicalBytes": 4096,
+      "required": ["resourceType"],
+      "properties": {
+        "resourceType": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,63}$"},
+        "resourceId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "state": {"type": "string", "minLength": 1, "maxLength": 32},
+        "changeCounts": {"$ref": "common-v1.schema.json#/$defs/changeCounts"},
+        "revisionVector": {"$ref": "common-v1.schema.json#/$defs/revisionVector"},
+        "secretRedacted": {"type": "boolean"},
+        "receiptRedacted": {"type": "boolean"},
+        "receiptExpiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+        "desiredPayloadHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+        "changeSetHash": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+      },
+      "description": "Closed bounded metadata only. This schema intentionally has no secret, token, credential, request-payload, response-payload, or translation-value property."
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "retryable"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$"},
+        "retryable": {"type": "boolean"},
+        "retryAfterSeconds": {"$ref": "common-v1.schema.json#/$defs/count"}
+      },
+      "description": "Required for a recorded final outcome with originalStatus >= 400. Fresh idempotency_payload_mismatch, idempotency_key_expired, job_result_expired, pre-record rejections, idempotency_wait_timeout, and uncertain idempotency_recovery_required are new structured errors and never use this replay envelope."
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["idempotencyKey", "payloadHash", "completedAt", "expiresAt"],
+      "properties": {
+        "idempotencyKey": {"$ref": "common-v1.schema.json#/$defs/ulid"},
+        "payloadHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+        "completedAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+        "expiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
+        "jobResultExpiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"}
+      }
+    },
+    "resultExpired": {
+      "type": "boolean",
+      "description": "True only when job-result expiry passed but idempotency expiry has not; idempotency expiry instead returns 410."
+    }
+  }
+}

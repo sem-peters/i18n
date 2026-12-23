@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "kind": "cli-token-status",
+  "user": {
+    "userId": "user-01",
+    "email": "user@example.test",
+    "displayName": "Example User"
+  },
+  "session": {
+    "familyId": "01KDVDNA000000000000000003",
+    "sid": "cli-family-01",
+    "state": "active",
+    "accessTokenExpiresAt": "2026-01-01T00:15:00.000Z",
+    "refreshTokenExpiresAt": "2026-01-31T00:00:00.000Z",
+    "refreshGeneration": 0
+  },
+  "secretRedacted": true
+}

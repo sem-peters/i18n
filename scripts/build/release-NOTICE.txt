@@ -1,0 +1,21 @@
+i18n release scaffolding notice
+===============================
+
+The accompanying LICENSE file is the root Apache License 2.0 text copied from
+the source tree. If the source tree contains a root NOTICE file, its contents
+are appended below by the release script.
+
+This release contains first-party binaries or container archives and embedded
+web assets. Go module versions and hashes are recorded in go.sum and in the Go
+binary metadata; web dependency versions are recorded in web/package-lock.json.
+The release provenance manifest identifies the exact source-input manifest and
+artifact hashes used for this staging directory.
+
+This NOTICE and license bundle are release-hardening scaffolding only. They are
+not a complete third-party license audit, not a determination of all attribution
+or source-offer obligations, and not completion of the P8-010 license review.
+P8-010 must review dependency licenses, MPL-2.0 and other notice/source
+obligations, and the final distributed artifact contents before publication.
+
+No tag, registry push, package release, or other publication is performed by the
+release script.

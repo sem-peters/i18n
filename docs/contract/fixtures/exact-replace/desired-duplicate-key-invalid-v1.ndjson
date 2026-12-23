@@ -1,0 +1,3 @@
+{"expectedContentRevision":"42","expectedStructureRevision":"7","kind":"desired-state-ndjson-header","locales":["en","fr","de"],"namespaces":["empty","web"],"schemaVersion":1,"target":{"application":"acme","environment":"prod"}}
+{"key":"a.literal","kind":"desired-state-ndjson-key","namespace":"web","schemaVersion":1,"values":{"de":"","en":"Hello","fr":null}}
+{"key":"a.literal","kind":"desired-state-ndjson-key","namespace":"web","schemaVersion":1,"values":{"de":"","en":"Hello","fr":null}}
