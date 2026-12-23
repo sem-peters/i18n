@@ -100,7 +100,9 @@ const (
 )
 
 // Sentinel errors. Callers classify them with errors.Is; the HTTP layer maps
-// them to the stable contract error codes via Error.HTTPStatus/HTTPCode.
+// them to the stable contract error codes via the Error Status/Code fields
+// (P4-003 fix round: the former comment referenced nonexistent
+// Error.HTTPStatus/HTTPCode fields).
 var (
 	// ErrInvalidKey reports an Idempotency-Key that is not one canonical
 	// uppercase ULID (400 invalid_idempotency_key).
@@ -456,8 +458,11 @@ func scanBool(raw any) (bool, error) {
 }
 
 // storageError wraps a storage-layer failure with ErrStorageUnavailable.
+// The driver error is wrapped with %w (P4-003 fix-round ruling 2), so
+// errors.Is/As root-cause mapping works while ErrStorageUnavailable stays in
+// the chain for the 503 database_unavailable mapping.
 func storageError(op string, err error) error {
-	return fmt.Errorf("%w: %s: %v", ErrStorageUnavailable, op, err)
+	return fmt.Errorf("%w: %s: %w", ErrStorageUnavailable, op, err)
 }
 
 // isUniqueViolation reports whether err is a backend unique-constraint

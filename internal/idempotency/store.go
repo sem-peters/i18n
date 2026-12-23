@@ -13,44 +13,45 @@ import (
 // Store is the durable idempotency_records repository (migration 0009). The
 // zero value is not usable; construct one with NewStore. The store persists
 // records only; execution coordination belongs to Service.
+//
+// The store carries the validated retention Policy because cleanup must
+// decide deletability on the SAME basis the request path uses — the ULID
+// timestamp plus the CURRENT configured retention (P4-003 fix round, finding
+// C). The former now/WithClock state was write-only (no store method read
+// it; cleanup receives now as a parameter) and was removed as dead state
+// (finding H).
 type Store struct {
 	db      DB
 	backend contract.Backend
-	now     func() time.Time
+	policy  Policy
 }
 
-// StoreOption customizes a Store.
-type StoreOption func(*Store)
-
-// WithClock overrides the time source (tests).
-func WithClock(now func() time.Time) StoreOption {
-	return func(s *Store) {
-		if now != nil {
-			s.now = now
-		}
-	}
-}
-
-// NewStore builds the repository over db for backend. A nil db panics at
-// construction (fail fast) rather than at first use (P2-001 review round 3,
-// R3-6: the previous comment inaccurately claimed "the same convention as
-// NewService" — NewService error-returns on nil because its signature returns
-// an error, while NewStore panics because its signature does not).
+// NewStore builds the repository over db for backend with the validated
+// retention policy. A nil db panics at construction (fail fast) rather than
+// at first use (P2-001 review round 3, R3-6: the previous comment inaccurately
+// claimed "the same convention as NewService" — NewService error-returns on
+// nil because its signature returns an error, while NewStore panics because
+// its signature does not). A zero policy selects DefaultPolicy; an invalid
+// policy panics (constructor convention: fail fast, never in the request
+// path). NewService validates the policy before constructing the store, so
+// the panic path is only reachable by direct store construction.
 //
 // Constructor convention across the codebase: constructors whose signature
 // returns an error (NewService, NewLogoutHandler, NewHandler) error-return on
 // invalid arguments; constructors whose signature does not return an error
 // (NewStore, authz.NewEngine) panic on nil required dependencies. Both fail
 // at construction time, never in the request path.
-func NewStore(db DB, backend contract.Backend, options ...StoreOption) *Store {
+func NewStore(db DB, backend contract.Backend, policy Policy) *Store {
 	if db == nil {
 		panic("idempotency: NewStore requires a database handle")
 	}
-	s := &Store{db: db, backend: backend, now: realClock}
-	for _, option := range options {
-		option(s)
+	if policy == (Policy{}) {
+		policy = DefaultPolicy()
 	}
-	return s
+	if err := policy.Validate(); err != nil {
+		panic(fmt.Sprintf("idempotency: NewStore invalid policy: %v", err))
+	}
+	return &Store{db: db, backend: backend, policy: policy}
 }
 
 // Get reads the exact scoped record. It returns (nil, nil) when no record
@@ -259,27 +260,46 @@ func (s *Store) MarkRecoveryRequired(ctx context.Context, scope Scope, keyText s
 	return nil
 }
 
-// CleanupExpired deletes records whose stored expires_at is at or before now
-// and returns the number removed. Expiry decisions never depend on the row
-// being present: they derive from the ULID timestamp, so cleanup never makes
-// an expired key executable again (ADR-0011 section 5).
+// CleanupExpired deletes records whose key is expired under the CURRENT
+// configured retention policy and returns the number removed. Expiry
+// decisions never depend on the row being present: they derive from the
+// ULID timestamp, so cleanup never makes an expired key executable again
+// (ADR-0011 section 5).
+//
+// P4-003 fix round, finding C (spec blocker): the request path computes
+// expiry from the ULID timestamp plus the CURRENT retention policy
+// (Policy.ExpiryAt), but cleanup previously deleted by the row's STORED
+// expires_at (computed under the retention in effect at insert). After an
+// allowed retention increase (400→500 days; the addendum permits lengthening
+// only), cleanup could delete a completed row the current policy still
+// considers valid — a retry would then find no record and re-enter the
+// handler path, duplicating writes/provider calls (violating ADR-0011
+// no-reexecution). Cleanup now decides on the SAME basis as the request
+// path: a row is deleted only when now >= ULID timestamp + the current
+// IdempotencyRetention, so it NEVER deletes a row still valid under the
+// current configured policy, even when the stored expires_at has passed.
 //
 // Expiry is compared in Go, never in SQL. expires_at is TEXT in RFC3339Nano,
 // whose variable-width fractional seconds make lexicographic order differ
 // from chronological order within one second: "...00Z" (no fraction) sorts
-// AFTER "...00.5Z" because 'Z' > '.', so a SQL `expires_at <= ?` delete can
-// remove live rows up to a second early — re-executing a mutation whose
-// idempotency record was prematurely deleted (P2-001 review round 1, F4; the
-// same defect class the P1-004 review round 3 F2 fix addressed in the OIDC
-// flow-state janitor). The SQL pre-filter uses a bound one second in the
-// future, a guaranteed superset of the expired rows: any row expiring at or
-// before now falls in an earlier second than the bound, and across different
-// seconds RFC3339Nano UTC strings sort chronologically. The exact comparison
-// then runs on the parsed timestamps and deletes go by primary key, so mixed
-// stored formats compare correctly too.
+// AFTER "...00.5Z" because 'Z' > '.', so a SQL `expires_at <= ?` filter can
+// misclassify rows within one second (P2-001 review round 1, F4; the same
+// defect class the P1-004 review round 3 F2 fix addressed in the OIDC
+// flow-state janitor). The SQL pre-filter therefore uses a bound one second
+// in the future — a guaranteed superset of the deletable rows for
+// well-formed records: stored expires_at = ULID timestamp + the retention in
+// effect at insert, retention may only lengthen, so a deletable row (current
+// policy expiry <= now) has stored expires_at <= now and falls in an earlier
+// second than the bound, and across different seconds RFC3339Nano UTC
+// strings sort chronologically. Rows whose stored expires_at was written
+// outside that invariant (for example after a retention decrease, which the
+// addendum forbids) can only be missed CONSERVATIVELY — kept longer, never
+// deleted early. The exact decision runs on the parsed ULID timestamp
+// (integer milliseconds, no fractional-TEXT hazard) and deletes go by
+// primary key.
 func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error) {
 	rows, err := s.db.QueryContext(ctx, s.backend.Rebind(
-		"SELECT subject, operation, application_scope, idempotency_key, expires_at FROM idempotency_records WHERE expires_at <= ?"),
+		"SELECT subject, operation, application_scope, idempotency_key FROM idempotency_records WHERE expires_at <= ?"),
 		formatTimestamp(now.Add(time.Second)))
 	if err != nil {
 		return 0, storageError("select expired idempotency records", err)
@@ -294,17 +314,23 @@ func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error
 	var expired []recordKey
 	for rows.Next() {
 		var key recordKey
-		var expiresAt string
-		if err := rows.Scan(&key.subject, &key.operation, &key.applicationScope, &key.keyText, &expiresAt); err != nil {
+		if err := rows.Scan(&key.subject, &key.operation, &key.applicationScope, &key.keyText); err != nil {
 			return 0, storageError("scan expired idempotency record", err)
 		}
-		expires, err := parseTimestamp(expiresAt)
+		keyULID, err := ParseULID(key.keyText)
 		if err != nil {
-			return 0, storageError("parse idempotency record expires_at", err)
+			// A corrupt key text fails closed: surface it as a storage
+			// failure rather than silently deleting or keeping the row.
+			return 0, storageError("parse idempotency record key", err)
 		}
-		if !now.Before(expires) {
-			expired = append(expired, key)
+		// Finding C: decide on the CURRENT policy basis, exactly like the
+		// request path. A row still valid under the current configured
+		// policy is never deleted, even when its stored expires_at (written
+		// under an older, shorter retention) has already passed.
+		if now.Before(keyULID.Timestamp().Add(s.policy.IdempotencyRetention)) {
+			continue
 		}
+		expired = append(expired, key)
 	}
 	if err := rows.Err(); err != nil {
 		return 0, storageError("read expired idempotency records", err)

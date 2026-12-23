@@ -122,7 +122,9 @@ func copyApplyRequest(t *testing.T, key, token string) idempotency.Request {
 		ApplicationScope: scope.ApplicationScope,
 		Target: idempotency.Target{
 			Method: "POST",
-			Route:  "/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy:apply",
+			// The registered OpenAPI route template (ruling 1: the
+			// registry wins) — copy-previous:apply.
+			Route:  "/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:apply",
 			Path:   map[string]string{"applicationSlug": "acme", "environmentSlug": "prod"},
 			Query:  map[string][]string{},
 		},
@@ -189,6 +191,9 @@ func makeApplyHandler(f *integrationFixture, token string, executions *int64) id
 			NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
 			StructureRevision:         "5",
 			ChangeSetHash:             "sha256:" + strings.Repeat("a", 64),
+			// Ruling 3: the bounded change counts are enforced at
+			// consumption — must match copyBinding()'s counts.
+			ChangeCounts: ChangeCounts{CreatedKeys: 1, CreatedValues: 2},
 		}
 		if _, err := f.receipts.Validate(txCtx, tx, token, current); err != nil {
 			var receiptErr *Error

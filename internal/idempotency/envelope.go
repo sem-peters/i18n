@@ -134,12 +134,40 @@ func HashEnvelope(envelope Envelope) (string, error) {
 
 // HashNoBodyEnvelope builds the envelope for a no-body mutation (the
 // localLogout shape: mediaType "none", empty-body SHA-256) and hashes it.
+// It is the RECEIPT-LESS constructor: receipt-bearing no-body flows (copy
+// apply, exact-replace apply) must use HashNoBodyEnvelopeWithReceipt —
+// hashing a receipt flow without its receipt token makes every receipt
+// produce the same payload hash, so a same-key retry presenting a different
+// receipt would replay instead of returning 409 idempotency_payload_mismatch
+// (P4-003 fix round, finding D).
 func HashNoBodyEnvelope(operation, applicationScope, method, route string, path map[string]string, query map[string][]string) (string, error) {
 	return HashEnvelope(Envelope{
 		Operation:        operation,
 		ApplicationScope: applicationScope,
 		Target:           Target{Method: method, Route: route, Path: path, Query: query},
 		Body:             NoBody(),
+	})
+}
+
+// HashNoBodyEnvelopeWithReceipt is the receipt-aware no-body constructor
+// (P4-003 fix round, finding D): the opaque X-I18N-Receipt token is hashed
+// into the canonical envelope whenever present, so no-body operations (copy
+// apply, exact-replace apply) with different receipt tokens produce
+// DIFFERENT payload hashes and a same-key retry presenting a different
+// receipt is 409 idempotency_payload_mismatch instead of a silent replay.
+//
+// An empty receipt produces exactly the HashNoBodyEnvelope hash — the
+// receipt-less flow semantics are preserved byte-for-byte, so existing
+// receipt-less records (localLogout and friends) still replay and the
+// published hash-*.json fixtures remain valid. A non-empty receipt must
+// match the opaque receipt grammar; HashEnvelope enforces it.
+func HashNoBodyEnvelopeWithReceipt(operation, applicationScope, method, route string, path map[string]string, query map[string][]string, receipt string) (string, error) {
+	return HashEnvelope(Envelope{
+		Operation:        operation,
+		ApplicationScope: applicationScope,
+		Target:           Target{Method: method, Route: route, Path: path, Query: query},
+		Body:             NoBody(),
+		Receipt:          receipt,
 	})
 }
 

@@ -506,63 +506,79 @@ func TestDoExpiryAndCleanup_API008(t *testing.T) {
 	})
 }
 
-// TestCleanupExpiredVariableWidthTimestamp_API008 reproduces the P2-001
-// review round-1 F4 premature-deletion scenario: RFC3339Nano trims trailing
-// fractional zeros, so a record expiring at "...05.5Z" (22 chars) sorts
-// BEFORE "...05Z" (20 chars) lexicographically because '.' < 'Z'. A SQL
-// `expires_at <= now` delete with now exactly on a second boundary would
-// remove a record that expires half a second in the FUTURE — re-executing a
-// mutation whose idempotency record was destroyed. The fix compares expiry in
-// Go on parsed timestamps (the P1-004 review F2 pattern), so the record
-// survives until its true expiry.
+// TestCleanupExpiredVariableWidthTimestamp_API008 guards the variable-width
+// RFC3339Nano TEXT hazard in the cleanup pre-filter under the P4-003
+// fix-round finding-C semantics: deletability is decided on the CURRENT
+// policy basis (ULID timestamp + current retention — integer milliseconds,
+// no fractional-TEXT hazard), and the stored expires_at TEXT is only a
+// superset pre-filter. A well-formed row whose stored TEXT sorts BEFORE now
+// (the fractional hazard: "...05.5Z" < "...05Z" because '.' < 'Z') but whose
+// current-policy expiry is in the future must SURVIVE cleanup — the old SQL
+// `expires_at <= now` delete removed it up to a second early, re-executing a
+// mutation whose idempotency record was destroyed (P2-001 review round 1,
+// F4). The boundary is then exercised immediately-before / at / after the
+// current-policy expiry with the controllable clock.
 func TestCleanupExpiredVariableWidthTimestamp_API008(t *testing.T) {
 	t.Parallel()
 	forEachBackend(t, func(t *testing.T, handle *contract.Handle) {
 		fixture := newTestFixture(t, handle)
 		ctx := context.Background()
 
-		// now lands exactly on a second boundary: RFC3339Nano renders it
-		// without a fractional component ("...05Z", 20 chars).
+		// Target expiry: half a second AFTER a second-boundary now, so the
+		// stored expires_at TEXT carries a fractional component and sorts
+		// before now's TEXT lexicographically.
 		now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-		// The record expires 500ms LATER: RFC3339Nano renders "...05.5Z"
-		// (22 chars). Chronologically expires_at > now; lexicographically
-		// "...05.5Z" < "...05Z" because '.' (0x2E) < 'Z' (0x5A).
-		expiresAt := now.Add(500 * time.Millisecond)
+		expiry := now.Add(500 * time.Millisecond)
+		// Generate the key at (expiry - retention) so the well-formed stored
+		// expires_at (= ULID timestamp + retention) lands exactly on expiry.
+		fixture.clock.Set(expiry.Add(-DefaultIdempotencyRetention))
 
-		if got := formatTimestamp(now); got != "2026-01-02T03:04:05Z" {
-			t.Fatalf("formatTimestamp(now) = %q, want %q (no fraction)", got, "2026-01-02T03:04:05Z")
-		}
-		if got := formatTimestamp(expiresAt); got != "2026-01-02T03:04:05.5Z" {
-			t.Fatalf("formatTimestamp(expiresAt) = %q, want %q (trimmed fraction)", got, "2026-01-02T03:04:05.5Z")
-		}
-		// Prove the lexicographic hazard this test guards against.
-		if !(formatTimestamp(expiresAt) < formatTimestamp(now)) {
-			t.Fatalf("test setup invalid: %q should sort before %q lexicographically",
-				formatTimestamp(expiresAt), formatTimestamp(now))
-		}
-
-		// Insert a running record whose expires_at is in the future relative
-		// to now but sorts before now as TEXT.
 		scope := testScope("user:u1", "createWidget", "application:acme")
 		key := fixture.nextKey(t)
-		won, err := fixture.store.InsertRunning(ctx, &Record{
-			Scope:       scope,
-			KeyText:     key,
-			PayloadHash: testPayloadHash("payload"),
-			State:       StateRunning,
-			CreatedAt:   now.Add(-time.Hour),
-			ExpiresAt:   expiresAt,
-		})
+		request, err := NewRequest(scope, key, testPayloadHash("payload"))
 		if err != nil {
-			t.Fatalf("InsertRunning: %v", err)
+			t.Fatalf("NewRequest: %v", err)
 		}
-		if !won {
-			t.Fatal("InsertRunning lost the leader election")
+		executions := 0
+		handler := func(ctx context.Context) (Outcome, error) {
+			executions++
+			return okOutcome("w1"), nil
+		}
+		if _, err := fixture.service.Do(ctx, request, handler); err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		if executions != 1 {
+			t.Fatalf("executions = %d, want 1", executions)
 		}
 
-		// Cleanup at now must NOT remove the record: it expires 500ms in the
-		// future. The old SQL `expires_at <= now` delete removed it because
-		// "...05.5Z" < "...05Z" lexicographically.
+		keyULID, err := ParseULID(key)
+		if err != nil {
+			t.Fatalf("ParseULID: %v", err)
+		}
+		if got := fixture.service.Policy().ExpiryAt(keyULID); !got.Equal(expiry) {
+			t.Fatalf("policy expiry = %s, want %s", got, expiry)
+		}
+		record, err := fixture.store.Get(ctx, scope, key)
+		if err != nil || record == nil {
+			t.Fatalf("Get: %v (record %v)", err, record)
+		}
+		storedText := formatTimestamp(record.ExpiresAt)
+		nowText := formatTimestamp(now)
+		if got := storedText; got != "2026-01-02T03:04:05.5Z" {
+			t.Fatalf("stored expires_at TEXT = %q, want trimmed fraction %q", got, "2026-01-02T03:04:05.5Z")
+		}
+		if got := nowText; got != "2026-01-02T03:04:05Z" {
+			t.Fatalf("now TEXT = %q, want no fraction", got)
+		}
+		// Prove the lexicographic hazard this test guards against.
+		if !(storedText < nowText) {
+			t.Fatalf("test setup invalid: %q should sort before %q lexicographically", storedText, nowText)
+		}
+
+		// Cleanup at now (on the second boundary): the record expires 500ms
+		// in the FUTURE. The old SQL lexicographic delete removed it because
+		// "...05.5Z" < "...05Z"; the current-policy decision keeps it.
+		fixture.clock.Set(now)
 		removed, err := fixture.store.CleanupExpired(ctx, now)
 		if err != nil {
 			t.Fatalf("CleanupExpired: %v", err)
@@ -573,14 +589,41 @@ func TestCleanupExpiredVariableWidthTimestamp_API008(t *testing.T) {
 		if count := fixture.countRecords(t); count != 1 {
 			t.Errorf("records after cleanup = %d, want 1 (unexpired record must survive)", count)
 		}
-
-		// Once now reaches the true expiry, cleanup removes it.
-		removed, err = fixture.store.CleanupExpired(ctx, expiresAt)
+		// The surviving record still replays — it was not destroyed.
+		replay, err := fixture.service.Do(ctx, request, handler)
 		if err != nil {
-			t.Fatalf("CleanupExpired at expiry: %v", err)
+			t.Fatalf("Do after cleanup: %v", err)
+		}
+		if !replay.Replayed || executions != 1 {
+			t.Errorf("replay = %+v, executions = %d; want replay with exactly 1 execution", replay, executions)
+		}
+
+		// Immediately before the current-policy expiry boundary: kept.
+		removed, err = fixture.store.CleanupExpired(ctx, expiry.Add(-time.Nanosecond))
+		if err != nil {
+			t.Fatalf("CleanupExpired(before): %v", err)
+		}
+		if removed != 0 {
+			t.Errorf("CleanupExpired immediately before expiry removed %d, want 0", removed)
+		}
+		// At the boundary (inclusive): deleted.
+		removed, err = fixture.store.CleanupExpired(ctx, expiry)
+		if err != nil {
+			t.Fatalf("CleanupExpired(at): %v", err)
 		}
 		if removed != 1 {
 			t.Errorf("CleanupExpired at expiry removed %d records, want 1", removed)
+		}
+		// After cleanup the expired key still returns 410 from the ULID
+		// timestamp and is never silently re-executed.
+		fixture.clock.Set(expiry)
+		_, err = fixture.service.Do(ctx, request, handler)
+		var contractErr *Error
+		if !errors.As(err, &contractErr) || contractErr.Status != 410 || contractErr.Code != "idempotency_key_expired" {
+			t.Errorf("post-cleanup error = %v, want 410 idempotency_key_expired", err)
+		}
+		if executions != 1 {
+			t.Errorf("executions = %d after expiry, want 1 (expired keys never re-execute)", executions)
 		}
 	})
 }

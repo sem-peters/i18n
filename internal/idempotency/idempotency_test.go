@@ -403,5 +403,5 @@ func TestNewStoreNilDBPanics_R3(t *testing.T) {
 			t.Error("NewStore(nil, ...) did not panic")
 		}
 	}()
-	NewStore(nil, contract.BackendSQLite)
+	NewStore(nil, contract.BackendSQLite, DefaultPolicy())
 }

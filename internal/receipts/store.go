@@ -14,36 +14,23 @@ import (
 // Store is the durable receipt_records repository (migration 0017). The zero
 // value is not usable; construct one with NewStore. The store persists
 // records only; issuance and validation coordination belongs to Service.
+//
+// P4-003 fix round (finding H): the former now/WithClock state was
+// write-only — no store method read it (every timestamp arrives as a
+// parameter) — so it was removed instead of being left as dead state.
 type Store struct {
 	db      DB
 	backend contract.Backend
-	now     func() time.Time
-}
-
-// StoreOption customizes a Store.
-type StoreOption func(*Store)
-
-// WithClock overrides the time source (tests).
-func WithClock(now func() time.Time) StoreOption {
-	return func(s *Store) {
-		if now != nil {
-			s.now = now
-		}
-	}
 }
 
 // NewStore builds the repository over db for backend. A nil db panics at
 // construction (fail fast), matching the NewStore convention across the
 // codebase (internal/idempotency, authz.NewEngine).
-func NewStore(db DB, backend contract.Backend, options ...StoreOption) *Store {
+func NewStore(db DB, backend contract.Backend) *Store {
 	if db == nil {
 		panic("receipts: NewStore requires a database handle")
 	}
-	s := &Store{db: db, backend: backend, now: realClock}
-	for _, option := range options {
-		option(s)
-	}
-	return s
+	return &Store{db: db, backend: backend}
 }
 
 // serializeStringList encodes a string slice as a canonical JSON array for
@@ -93,17 +80,18 @@ func parseChangeCounts(raw string) (ChangeCounts, error) {
 	return counts, nil
 }
 
-// GetByHash reads the receipt record for one stored token hash. It returns
-// (nil, nil) when no record exists; infrastructure failures are wrapped with
+// getByHash reads the receipt record for one stored token hash through q
+// (the database handle or a transaction). It returns (nil, nil) when no
+// record exists; infrastructure failures are wrapped with
 // ErrStorageUnavailable.
-func (s *Store) GetByHash(ctx context.Context, tokenHash string) (*Record, error) {
+func (s *Store) getByHash(ctx context.Context, q contract.DBTX, tokenHash string) (*Record, error) {
 	query := s.backend.Rebind(`SELECT token_hash, operation, application_slug,
 		target_environment, source_environment, scope_namespaces, scope_locales,
 		target_content_revision, source_content_revision, namespace_content_revisions,
 		structure_revision, desired_payload_hash, change_set_hash, change_counts,
 		issued_at, expires_at, consumed_at
 		FROM receipt_records WHERE token_hash = ?`)
-	row := s.db.QueryRowContext(ctx, query, tokenHash)
+	row := q.QueryRowContext(ctx, query, tokenHash)
 	record, err := s.scanRecord(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -112,6 +100,23 @@ func (s *Store) GetByHash(ctx context.Context, tokenHash string) (*Record, error
 		return nil, storageError("get receipt record", err)
 	}
 	return record, nil
+}
+
+// GetByHash reads the receipt record for one stored token hash OUTSIDE any
+// transaction. It is used by the read-only, non-authorizing paths
+// (Service.Check, Service.Lookup); the consuming validation uses
+// GetByHashTx so the whole check/consume sequence runs inside the apply
+// transaction (P4-003 fix round, finding A / ruling 5).
+func (s *Store) GetByHash(ctx context.Context, tokenHash string) (*Record, error) {
+	return s.getByHash(ctx, s.db, tokenHash)
+}
+
+// GetByHashTx reads the receipt record for one stored token hash INSIDE tx.
+// The consuming validation reads through the apply transaction so a
+// concurrent consumer is serialized by the database instead of being
+// observed through a stale outside-the-tx read (finding A).
+func (s *Store) GetByHashTx(ctx context.Context, tx *sql.Tx, tokenHash string) (*Record, error) {
+	return s.getByHash(ctx, tx, tokenHash)
 }
 
 // scanRecord reads one receipt_records row.
@@ -226,6 +231,13 @@ func (s *Store) Insert(ctx context.Context, record *Record) error {
 // first-time apply presenting the same token is rejected 409 receipt_stale.
 // A completed API-008 retry replays through the idempotency primitive before
 // ever reaching this check (ADR-0011 section 3 step 4).
+//
+// The UPDATE is conditional (consumed_at IS NULL), so it is the
+// serialization point of concurrent consumers: exactly one wins. A loser
+// (0 rows affected — a concurrent transaction consumed the receipt first)
+// gets an error wrapping ErrAlreadyConsumed, which Service.Validate maps to
+// 409 receipt_stale instead of a 500 storage error (P4-003 fix round,
+// finding A).
 func (s *Store) MarkConsumedTx(ctx context.Context, tx *sql.Tx, tokenHash string, consumedAt time.Time) error {
 	update := s.backend.Rebind(`UPDATE receipt_records SET consumed_at = ?
 		WHERE token_hash = ? AND consumed_at IS NULL`)
@@ -237,11 +249,20 @@ func (s *Store) MarkConsumedTx(ctx context.Context, tx *sql.Tx, tokenHash string
 	if err != nil {
 		return err
 	}
+	if affected == 0 {
+		return fmt.Errorf("%w: mark consumed: concurrent consumer won the race", ErrAlreadyConsumed)
+	}
 	if affected != 1 {
-		return fmt.Errorf("receipts: mark consumed: expected 1 unconsumed row, got %d", affected)
+		return fmt.Errorf("receipts: mark consumed: expected at most 1 unconsumed row, got %d", affected)
 	}
 	return nil
 }
+
+// cleanupBatchSize bounds one cleanup batch: each keyset page scans at most
+// this many candidate rows and each batch transaction deletes at most this
+// many rows, so no single DELETE holds the writer lock for the whole
+// backlog (P4-003 fix round, finding B perf review).
+const cleanupBatchSize = 500
 
 // CleanupExpired deletes receipt records whose stored expires_at is at or
 // before the given retention horizon and returns the number removed. The
@@ -251,16 +272,93 @@ func (s *Store) MarkConsumedTx(ctx context.Context, tx *sql.Tx, tokenHash string
 // apply time never depend on the row being present: they derive from the
 // stored issued_at/expires_at, so cleanup never makes an expired receipt
 // usable again.
+//
+// Expiry is compared in Go, never in SQL (P4-003 fix round, finding B).
+// expires_at is TEXT in RFC3339Nano, whose variable-width fractional seconds
+// make lexicographic order differ from chronological order within one
+// second: "...05.5Z" sorts BEFORE "...05Z" because '.' < 'Z', so a SQL
+// `expires_at <= ?` delete can remove live rows up to a second early or
+// retain expired ones. The SQL pre-filter uses a bound one second in the
+// future, a guaranteed superset of the expired rows: any row expiring at or
+// before the horizon falls in an earlier second than the bound, and across
+// different seconds RFC3339Nano UTC strings sort chronologically (the same
+// pattern internal/idempotency/store.go documents). The exact comparison
+// then runs on the parsed timestamps and deletes go by primary key in
+// bounded keyset batches, so mixed stored formats compare correctly and the
+// writer lock is held only per batch.
 func (s *Store) CleanupExpired(ctx context.Context, retentionHorizon time.Time) (int64, error) {
-	result, err := s.db.ExecContext(ctx, s.backend.Rebind(
-		"DELETE FROM receipt_records WHERE expires_at <= ?"),
-		formatTimestamp(retentionHorizon))
-	if err != nil {
-		return 0, storageError("delete expired receipt records", err)
+	var deleted int64
+	lastTokenHash := ""
+	for {
+		// Keyset page over the superset pre-filter: rows are scanned in
+		// token_hash order, at most cleanupBatchSize per page, resuming
+		// after the last scanned hash (never an OFFSET).
+		rows, err := s.db.QueryContext(ctx, s.backend.Rebind(
+			`SELECT token_hash, expires_at FROM receipt_records
+				WHERE expires_at <= ? AND token_hash > ? ORDER BY token_hash LIMIT ?`),
+			formatTimestamp(retentionHorizon.Add(time.Second)), lastTokenHash, cleanupBatchSize)
+		if err != nil {
+			return deleted, storageError("select expired receipt records", err)
+		}
+		type candidate struct {
+			tokenHash string
+			expiresAt string
+		}
+		var batch []candidate
+		for rows.Next() {
+			var c candidate
+			if err := rows.Scan(&c.tokenHash, &c.expiresAt); err != nil {
+				rows.Close()
+				return deleted, storageError("scan expired receipt record", err)
+			}
+			batch = append(batch, c)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return deleted, storageError("read expired receipt records", err)
+		}
+		rows.Close()
+		if len(batch) == 0 {
+			return deleted, nil
+		}
+		lastTokenHash = batch[len(batch)-1].tokenHash
+		// Exact expiry comparison in Go on the parsed timestamps.
+		var expired []string
+		for _, c := range batch {
+			expires, err := parseTimestamp(c.expiresAt)
+			if err != nil {
+				return deleted, storageError("parse receipt record expires_at", err)
+			}
+			if !retentionHorizon.Before(expires) {
+				expired = append(expired, c.tokenHash)
+			}
+		}
+		if len(expired) > 0 {
+			// One bounded transaction per batch: at most cleanupBatchSize
+			// primary-key deletes, so the writer lock is never held for
+			// the whole backlog.
+			err := contract.WithTx(ctx, s.db, contract.TxOptions{}, func(txCtx context.Context, tx *sql.Tx) error {
+				delete := s.backend.Rebind("DELETE FROM receipt_records WHERE token_hash = ?")
+				for _, tokenHash := range expired {
+					result, err := tx.ExecContext(txCtx, delete, tokenHash)
+					if err != nil {
+						return err
+					}
+					affected, err := result.RowsAffected()
+					if err != nil {
+						return err
+					}
+					deleted += affected
+				}
+				return nil
+			})
+			if err != nil {
+				return deleted, storageError("delete expired receipt records", err)
+			}
+		}
+		if len(batch) < cleanupBatchSize {
+			// Last page of the pre-filter.
+			return deleted, nil
+		}
 	}
-	deleted, err := result.RowsAffected()
-	if err != nil {
-		return 0, storageError("delete expired receipt records", err)
-	}
-	return deleted, nil
 }

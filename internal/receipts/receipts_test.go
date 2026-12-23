@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,7 +116,9 @@ func testExactReplaceBinding() Binding {
 }
 
 // testValidation builds the matching current-state validation for
-// testBinding.
+// testBinding. It carries the same ChangeCounts as the binding: ruling 3
+// enforces the bounded change counts at consumption, so a validation without
+// them is a deterministic mismatch.
 func testValidation() Validation {
 	return Validation{
 		Operation:                 OperationDiffPreview,
@@ -128,14 +132,20 @@ func testValidation() Validation {
 		NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
 		StructureRevision:         "5",
 		ChangeSetHash:             "sha256:" + strings.Repeat("a", 64),
+		ChangeCounts:              ChangeCounts{CreatedKeys: 1, ModifiedKeys: 2, DeletedKeys: 3, CreatedValues: 4, ModifiedValues: 5, DeletedValues: 6, MissingValues: 7},
 	}
 }
 
 // deterministicTokenGenerator returns a token generator that produces a
-// fixed token sequence for tests.
+// fixed token sequence for tests. P4-003 fix round, finding G: the index is
+// mutex-guarded — the former unsynchronized closure raced and could hand out
+// duplicate tokens under concurrent issuance.
 func deterministicTokenGenerator(tokens ...string) func() (string, error) {
+	var mu sync.Mutex
 	index := 0
 	return func() (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		if index >= len(tokens) {
 			return "", errors.New("deterministic token generator exhausted")
 		}
@@ -148,6 +158,26 @@ func deterministicTokenGenerator(tokens ...string) func() (string, error) {
 // validTestToken returns a syntactically valid test token.
 func validTestToken(fill string) string {
 	return TokenPrefix + strings.Repeat(fill, 43)
+}
+
+// numberedToken returns the i-th syntactically valid distinct test token
+// (zero-padded decimal fills the 43-character grammar).
+func numberedToken(i int) string {
+	return fmt.Sprintf("%s%043d", TokenPrefix, i)
+}
+
+// validateInTx runs service.Validate inside a fresh transaction and rolls it
+// back, for tests that exercise the consuming path without persisting the
+// consumption. Tests that need the consumption to commit manage the
+// transaction themselves.
+func validateInTx(t *testing.T, service *Service, handle *contract.Handle, token string, current Validation) (*Record, error) {
+	t.Helper()
+	tx, err := handle.DB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return service.Validate(context.Background(), tx, token, current)
 }
 
 // ---- token format tests ----
@@ -331,8 +361,9 @@ func TestIssueAndValidateSuccess(t *testing.T) {
 			t.Errorf("validity = %s, want %s", issued.Record.ExpiresAt.Sub(issued.Record.IssuedAt), Validity)
 		}
 
-		// Validate with matching current state succeeds.
-		record, err := service.Validate(ctx, nil, token, testValidation())
+		// Validate with matching current state succeeds inside the apply
+		// transaction (ruling 5: consumption requires a tx).
+		record, err := validateInTx(t, service, handle, token, testValidation())
 		if err != nil {
 			t.Fatalf("Validate: %v", err)
 		}
@@ -353,9 +384,8 @@ func TestValidateMalformedToken(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		ctx := context.Background()
 
-		_, err = service.Validate(ctx, nil, "not-a-valid-token", testValidation())
+		_, err = validateInTx(t, service, handle, "not-a-valid-token", testValidation())
 		var contractErr *Error
 		if !errors.As(err, &contractErr) || contractErr.Status != 400 || contractErr.Code != "invalid_receipt" {
 			t.Fatalf("error = %v, want 400 invalid_receipt", err)
@@ -374,10 +404,9 @@ func TestValidateUnknownToken(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		ctx := context.Background()
 
 		// Syntactically valid but never issued.
-		_, err = service.Validate(ctx, nil, validTestToken("Z"), testValidation())
+		_, err = validateInTx(t, service, handle, validTestToken("Z"), testValidation())
 		var contractErr *Error
 		if !errors.As(err, &contractErr) || contractErr.Status != 400 || contractErr.Code != "invalid_receipt" {
 			t.Fatalf("error = %v, want 400 invalid_receipt", err)
@@ -405,7 +434,7 @@ func TestValidateExpiredReceipt(t *testing.T) {
 
 		// Advance to exactly the expiry boundary: now >= expiresAt is expired.
 		clock.Advance(Validity)
-		_, err = service.Validate(ctx, nil, token, testValidation())
+		_, err = validateInTx(t, service, handle, token, testValidation())
 		var contractErr *Error
 		if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_expired" {
 			t.Fatalf("error = %v, want 409 receipt_expired", err)
@@ -436,7 +465,7 @@ func TestValidateJustBeforeExpiry(t *testing.T) {
 
 		// One nanosecond before expiry: still valid.
 		clock.Advance(Validity - time.Nanosecond)
-		if _, err := service.Validate(ctx, nil, token, testValidation()); err != nil {
+		if _, err := validateInTx(t, service, handle, token, testValidation()); err != nil {
 			t.Fatalf("Validate just before expiry: %v", err)
 		}
 	})
@@ -467,13 +496,15 @@ func TestValidateStaleBindings(t *testing.T) {
 			{"target content revision changed", func(v *Validation) { v.TargetContentRevision = "43" }},
 			{"source content revision changed", func(v *Validation) { v.SourceContentRevision = "8" }},
 			{"structure revision changed", func(v *Validation) { v.StructureRevision = "6" }},
-			{"change-set hash changed", func(v *Validation) { v.ChangeSetHash = "sha256:" + strings.Repeat("e", 64) }},
 			{"target environment changed", func(v *Validation) { v.TargetEnvironment = "staging" }},
 			{"source environment changed", func(v *Validation) { v.SourceEnvironment = "staging" }},
 			{"application changed", func(v *Validation) { v.ApplicationSlug = "other" }},
 			{"scope namespaces changed", func(v *Validation) { v.ScopeNamespaces = []string{"app"} }},
 			{"scope locales changed", func(v *Validation) { v.ScopeLocales = []string{"en"} }},
 			{"namespace revisions changed", func(v *Validation) { v.NamespaceContentRevisions = map[string]string{"admin": "3", "app": "43"} }},
+			// Ruling 3: the bounded change counts are enforced at
+			// consumption — a deterministic mismatch is 409 receipt_stale.
+			{"change counts changed", func(v *Validation) { v.ChangeCounts.CreatedKeys = 99 }},
 			// Exact operation binding (P4-003 ruling, ADR-0053): a
 			// diff-preview receipt must NEVER authorize a copy or
 			// exact-replace apply — cross-flow consumption is 409
@@ -486,7 +517,7 @@ func TestValidateStaleBindings(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				current := testValidation()
 				tc.mutate(&current)
-				_, err := service.Validate(ctx, nil, tok, current)
+				_, err := validateInTx(t, service, handle, tok, current)
 				var contractErr *Error
 				if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_stale" {
 					t.Fatalf("error = %v, want 409 receipt_stale", err)
@@ -496,6 +527,21 @@ func TestValidateStaleBindings(t *testing.T) {
 				}
 			})
 		}
+
+		// Ruling 2: a change-set hash mismatch is 409 receipt_hash_mismatch
+		// (the registered code), NOT receipt_stale.
+		t.Run("change-set hash changed is receipt_hash_mismatch", func(t *testing.T) {
+			current := testValidation()
+			current.ChangeSetHash = "sha256:" + strings.Repeat("e", 64)
+			_, err := validateInTx(t, service, handle, tok, current)
+			var contractErr *Error
+			if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_hash_mismatch" {
+				t.Fatalf("error = %v, want 409 receipt_hash_mismatch", err)
+			}
+			if !errors.Is(err, ErrHashMismatch) {
+				t.Errorf("error = %v, want ErrHashMismatch", err)
+			}
+		})
 	})
 }
 
@@ -521,6 +567,8 @@ func TestValidateExactReplaceReceipt(t *testing.T) {
 		// OperationApplyExactReplace (the apply operation the preview
 		// issuance authorizes, ADR-0016 wording) and the apply presents
 		// exactly that operation — exact equality, no preview→apply mapping.
+		// The transaction is rolled back so the cross-flow checks below
+		// still see an unconsumed receipt.
 		current := Validation{
 			Operation:         OperationApplyExactReplace,
 			ApplicationSlug:   "acme",
@@ -533,8 +581,9 @@ func TestValidateExactReplaceReceipt(t *testing.T) {
 			StructureRevision:         "5",
 			DesiredPayloadHash:        "sha256:" + strings.Repeat("b", 64),
 			ChangeSetHash:             "sha256:" + strings.Repeat("c", 64),
+			ChangeCounts:              ChangeCounts{CreatedKeys: 1, ModifiedKeys: 2, DeletedKeys: 3, CreatedValues: 4, ModifiedValues: 5, DeletedValues: 6, MissingValues: 7},
 		}
-		if _, err := service.Validate(ctx, nil, token, current); err != nil {
+		if _, err := validateInTx(t, service, handle, token, current); err != nil {
 			t.Fatalf("Validate exact-replace apply: %v", err)
 		}
 
@@ -544,7 +593,7 @@ func TestValidateExactReplaceReceipt(t *testing.T) {
 		for _, crossOperation := range []string{OperationApplyCopy, OperationDiffPreview, OperationPreviewExactReplace} {
 			cross := current
 			cross.Operation = crossOperation
-			_, err := service.Validate(ctx, nil, token, cross)
+			_, err := validateInTx(t, service, handle, token, cross)
 			var contractErr *Error
 			if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_stale" {
 				t.Errorf("cross-flow operation %q: error = %v, want 409 receipt_stale", crossOperation, err)
@@ -585,11 +634,17 @@ func TestValidateExactReplaceDesiredPayloadHashMismatch(t *testing.T) {
 			StructureRevision:         "5",
 			DesiredPayloadHash:        "sha256:" + strings.Repeat("f", 64), // different!
 			ChangeSetHash:             "sha256:" + strings.Repeat("c", 64),
+			ChangeCounts:              ChangeCounts{CreatedKeys: 1, ModifiedKeys: 2, DeletedKeys: 3, CreatedValues: 4, ModifiedValues: 5, DeletedValues: 6, MissingValues: 7},
 		}
-		_, err = service.Validate(ctx, nil, token, current)
+		// Ruling 2: a desired-payload hash mismatch is 409
+		// receipt_hash_mismatch (the registered code), not receipt_stale.
+		_, err = validateInTx(t, service, handle, token, current)
 		var contractErr *Error
-		if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_stale" {
-			t.Fatalf("error = %v, want 409 receipt_stale", err)
+		if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_hash_mismatch" {
+			t.Fatalf("error = %v, want 409 receipt_hash_mismatch", err)
+		}
+		if !errors.Is(err, ErrHashMismatch) {
+			t.Errorf("error = %v, want ErrHashMismatch", err)
 		}
 	})
 }
@@ -627,7 +682,7 @@ func TestValidateConsumedReceipt(t *testing.T) {
 
 		// Second first-time validation (a fresh apply, not an API-008
 		// replay) is rejected as already consumed.
-		_, err = service.Validate(ctx, nil, token, testValidation())
+		_, err = validateInTx(t, service, handle, token, testValidation())
 		var contractErr *Error
 		if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_stale" {
 			t.Fatalf("error = %v, want 409 receipt_stale", err)
@@ -671,7 +726,7 @@ func TestRetentionNeverExtendsValidity(t *testing.T) {
 
 		// ...but validation still returns 409 receipt_expired: retention
 		// never extends validity (ADR-0016, ADR-0011 section 5).
-		_, err = service.Validate(ctx, nil, token, testValidation())
+		_, err = validateInTx(t, service, handle, token, testValidation())
 		var contractErr *Error
 		if !errors.As(err, &contractErr) || contractErr.Status != 409 || contractErr.Code != "receipt_expired" {
 			t.Fatalf("error = %v, want 409 receipt_expired", err)
@@ -728,7 +783,7 @@ func TestCleanupExpired(t *testing.T) {
 		// Validation now returns 400 invalid_receipt (unknown token), not
 		// 409 receipt_expired — cleanup removed the row, and the registry
 		// answers unknown tokens with 400 per ADR-0016.
-		_, err = service.Validate(ctx, nil, token, testValidation())
+		_, err = validateInTx(t, service, handle, token, testValidation())
 		var contractErr *Error
 		if !errors.As(err, &contractErr) || contractErr.Status != 400 || contractErr.Code != "invalid_receipt" {
 			t.Fatalf("error = %v, want 400 invalid_receipt after cleanup", err)

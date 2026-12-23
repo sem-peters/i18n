@@ -40,12 +40,11 @@ var closedSummaryFields = map[string]struct{}{
 // is a crashed previous run and returns 503 idempotency_recovery_required —
 // never an automatic re-execution.
 type Service struct {
-	store   *Store
-	db      DB
-	backend contract.Backend
-	policy  Policy
-	now     func() time.Time
-	sleep   func(ctx context.Context, delay time.Duration) error
+	store  *Store
+	db     DB
+	policy Policy
+	now    func() time.Time
+	sleep  func(ctx context.Context, delay time.Duration) error
 
 	mu       sync.Mutex
 	inflight map[string]*inflightCall
@@ -84,7 +83,11 @@ func WithServiceSleep(sleep func(ctx context.Context, delay time.Duration) error
 
 // NewService builds the coordination service over db for backend. A zero
 // policy selects DefaultPolicy; an invalid explicit policy is rejected here,
-// before any listener opens.
+// before any listener opens. The validated policy is passed to the store so
+// cleanup decides deletability on the same current-policy basis as the
+// request path (P4-003 fix round, finding C). The backend parameter is used
+// to build the store; the service itself keeps no backend field (finding H:
+// the former field was dead).
 func NewService(db DB, backend contract.Backend, policy Policy, options ...ServiceOption) (*Service, error) {
 	if db == nil {
 		return nil, fmt.Errorf("idempotency: service requires a database handle")
@@ -97,7 +100,6 @@ func NewService(db DB, backend contract.Backend, policy Policy, options ...Servi
 	}
 	s := &Service{
 		db:       db,
-		backend:  backend,
 		policy:   policy,
 		now:      realClock,
 		sleep:    realSleep,
@@ -106,7 +108,7 @@ func NewService(db DB, backend contract.Backend, policy Policy, options ...Servi
 	for _, option := range options {
 		option(s)
 	}
-	s.store = NewStore(db, backend, WithClock(s.now))
+	s.store = NewStore(db, backend, s.policy)
 	return s, nil
 }
 

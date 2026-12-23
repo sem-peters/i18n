@@ -6,16 +6,20 @@
 -- database read never yields a reusable capability. Token comparison uses a
 -- constant-time hash/equality path.
 --
--- A receipt binds: the operation (previewExactReplace, applyExactReplace,
--- previewCopy, applyCopy, diffPreview), the application and target
--- environment, the optional source environment (copy/diff receipts only —
--- exact-replace receipts have NO source), the complete namespace/locale
--- scope, the relevant content revisions (target content revision, optional
--- source content revision, per-namespace content revisions), the
--- application structure revision, the optional canonical desired-payload
--- SHA-256 (exact-replace only), the change-set SHA-256, the issue/expiry
--- timestamps (exactly 900 seconds apart — fixed 15-minute validity, never
--- extended by record retention), and bounded change counts.
+-- A receipt binds: the operation (the closed set of receipt-bound
+-- operationIds registered in api/openapi/v1/openapi.json — applyExactReplace,
+-- applyPreviousCopy, previewDiff; P4-003 fix-round ruling 1: the OpenAPI
+-- registry wins. The preview request operationIds previewExactReplace and
+-- previewPreviousCopy scope the preview REQUEST under API-008 and are never
+-- bound into a receipt), the application and target environment, the
+-- optional source environment (copy/diff receipts only — exact-replace
+-- receipts have NO source), the complete namespace/locale scope, the
+-- relevant content revisions (target content revision, optional source
+-- content revision, per-namespace content revisions), the application
+-- structure revision, the optional canonical desired-payload SHA-256
+-- (exact-replace only), the change-set SHA-256, the issue/expiry timestamps
+-- (exactly 900 seconds apart — fixed 15-minute validity, never extended by
+-- record retention), and bounded change counts.
 --
 -- Bounded receipt metadata may remain stored for the API-008 retention
 -- window (400 days default), but that retention NEVER extends the 15-minute
@@ -23,7 +27,6 @@
 -- receipt_expired regardless of how long the metadata row survives.
 --
 -- Timestamps are TEXT in RFC3339Nano UTC on every backend (ARC-003).
--- Booleans are checked INTEGERs on SQLite and BOOLEAN on PostgreSQL.
 
 CREATE TABLE receipt_records (
     token_hash TEXT NOT NULL PRIMARY KEY,

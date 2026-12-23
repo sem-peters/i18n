@@ -3,6 +3,7 @@ package receipts
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,17 +15,22 @@ import (
 //
 // Issuance generates a fresh opaque token, persists only its SHA-256 hash
 // with the complete binding, and returns the raw token exactly once. First-
-// time apply validation looks up the record by token hash (constant-time
-// comparison), checks the fixed 15-minute validity, and revalidates every
-// binding against the caller-supplied current state. A completed API-008
-// retry never reaches this service: the idempotency primitive replays the
-// completed record before any receipt check (ADR-0011 section 3 step 4).
+// time apply validation looks up the record by token hash INSIDE the apply
+// transaction (constant-time comparison), checks the fixed 15-minute
+// validity, revalidates every binding against the caller-supplied current
+// state, and marks the receipt consumed in the SAME transaction (P4-003 fix
+// round, finding A / ruling 5). A completed API-008 retry never reaches this
+// service: the idempotency primitive replays the completed record before any
+// receipt check (ADR-0011 section 3 step 4).
+//
+// P4-003 fix round (finding H): the former db/backend fields were dead —
+// every database access goes through the store or the caller-supplied
+// transaction — so they were removed; the constructor keeps its signature
+// because both are needed to build the store.
 type Service struct {
-	store   *Store
-	db      DB
-	backend contract.Backend
-	now     func() time.Time
-	random  func() (string, error)
+	store  *Store
+	now    func() time.Time
+	random func() (string, error)
 }
 
 // ServiceOption customizes a Service.
@@ -55,15 +61,13 @@ func NewService(db DB, backend contract.Backend, options ...ServiceOption) (*Ser
 		return nil, fmt.Errorf("receipts: service requires a database handle")
 	}
 	s := &Service{
-		db:      db,
-		backend: backend,
-		now:     realClock,
-		random:  GenerateToken,
+		now:    realClock,
+		random: GenerateToken,
 	}
 	for _, option := range options {
 		option(s)
 	}
-	s.store = NewStore(db, backend, WithClock(s.now))
+	s.store = NewStore(db, backend)
 	return s, nil
 }
 
@@ -82,35 +86,43 @@ type IssuedReceipt struct {
 // (ADR-0016). issuedAt and expiresAt are exactly 900 seconds apart — the
 // fixed 15-minute validity that record retention never extends.
 func (s *Service) Issue(ctx context.Context, binding Binding) (IssuedReceipt, error) {
-	if err := binding.Validate(); err != nil {
-		return IssuedReceipt{}, newError(400, "invalid_argument", err)
-	}
-	token, err := s.random()
-	if err != nil {
-		return IssuedReceipt{}, fmt.Errorf("receipts: issue: %w", err)
-	}
-	now := s.now()
-	record := Record{
-		TokenHash: HashToken(token),
-		Binding:   binding,
-		IssuedAt:  now,
-		ExpiresAt: now.Add(Validity),
-	}
-	if err := s.store.Insert(ctx, &record); err != nil {
-		return IssuedReceipt{}, err
-	}
-	return IssuedReceipt{Token: token, Record: record}, nil
+	return s.issue(ctx, binding, func(ctx context.Context, record *Record) error {
+		return s.store.Insert(ctx, record)
+	})
 }
 
 // IssueTx is Issue inside a caller-supplied transaction, so the receipt
 // record commits atomically with the surrounding domain work.
 func (s *Service) IssueTx(ctx context.Context, tx *sql.Tx, binding Binding) (IssuedReceipt, error) {
+	if tx == nil {
+		return IssuedReceipt{}, fmt.Errorf("receipts: IssueTx requires a non-nil transaction")
+	}
+	return s.issue(ctx, binding, func(ctx context.Context, record *Record) error {
+		if err := s.store.InsertTx(ctx, tx, record); err != nil {
+			return storageError("insert receipt record", err)
+		}
+		return nil
+	})
+}
+
+// issue is the shared issuance path of Issue and IssueTx.
+//
+// P4-003 fix round, ruling 2: a binding rejection is 400 validation_failed
+// (the registry-valid code) — invalid_argument is CLI-local and forbidden on
+// the /v1 wire. Finding G: the generator's token is validated against the
+// exact grammar BEFORE hashing/inserting, so a faulty generator cannot
+// persist an unreachable receipt; the error is actionable and plainly a
+// server-side fault (not a client 400).
+func (s *Service) issue(ctx context.Context, binding Binding, insert func(context.Context, *Record) error) (IssuedReceipt, error) {
 	if err := binding.Validate(); err != nil {
-		return IssuedReceipt{}, newError(400, "invalid_argument", err)
+		return IssuedReceipt{}, ValidationFailedError(err)
 	}
 	token, err := s.random()
 	if err != nil {
 		return IssuedReceipt{}, fmt.Errorf("receipts: issue: %w", err)
+	}
+	if !ValidTokenFormat(token) {
+		return IssuedReceipt{}, fmt.Errorf("receipts: issue: token generator returned malformed token %q (want grammar %s); the generator is faulty", token, tokenPattern)
 	}
 	now := s.now()
 	record := Record{
@@ -119,8 +131,8 @@ func (s *Service) IssueTx(ctx context.Context, tx *sql.Tx, binding Binding) (Iss
 		IssuedAt:  now,
 		ExpiresAt: now.Add(Validity),
 	}
-	if err := s.store.InsertTx(ctx, tx, &record); err != nil {
-		return IssuedReceipt{}, storageError("insert receipt record", err)
+	if err := insert(ctx, &record); err != nil {
+		return IssuedReceipt{}, err
 	}
 	return IssuedReceipt{Token: token, Record: record}, nil
 }
@@ -164,26 +176,88 @@ type Validation struct {
 	// ChangeSetHash is the change-set SHA-256 recomputed over the current
 	// state for comparison with the receipt's bound hash.
 	ChangeSetHash string
+	// ChangeCounts is the current bounded change-count summary, compared
+	// against the receipt's bound counts at consumption (P4-003 fix-round
+	// ruling 3: ADR-0016 binds "bounded change counts" into the receipt, so
+	// they are enforced at consumption — a deterministic mismatch is 409
+	// receipt_stale).
+	ChangeCounts ChangeCounts
 }
 
 // Validate performs first-time apply revalidation of one raw receipt token
-// against the caller-supplied current state, inside one transaction (DFF-004,
-// ADR-0016). The processing order is:
+// against the caller-supplied current state, inside the caller's apply
+// transaction (DFF-004, ADR-0016).
+//
+// P4-003 fix-round ruling 5: the transaction is REQUIRED. The entire
+// check/consume sequence runs through it — the record lookup, every check,
+// and the consumption mark — so a concurrent consumer is serialized by the
+// database instead of being observed through a stale outside-the-transaction
+// read (finding A). A nil tx is a caller programming error and is rejected
+// loudly; it never silently skips consumption (the former reusable-receipt
+// mode). The processing order is:
 //
 //  1. Token format check: a malformed token is 400 invalid_receipt.
-//  2. Record lookup by SHA-256 token hash: an unknown token is 400
-//     invalid_receipt (the registry answers without executing).
+//  2. Record lookup by SHA-256 token hash THROUGH tx: an unknown token is
+//     400 invalid_receipt (the registry answers without executing).
 //  3. Fixed validity: now >= expiresAt is 409 receipt_expired. This derives
 //     from the stored timestamps, so it applies even when the metadata row
 //     outlives validity under record retention.
 //  4. Prior consumption: an already-consumed receipt is 409 receipt_stale.
-//  5. Binding revalidation: every operation, target, scope, revision, and
-//     hash mismatch is 409 receipt_stale.
+//  5. Stored-binding revalidation (finding E): a stored binding that fails
+//     the issuance rules — including the closed set of registered
+//     operationIds (ruling 1) — is 409 receipt_stale. Legacy or directly
+//     inserted rows with forbidden/unknown operations can no longer pass
+//     exact-equality.
+//  6. Binding revalidation: operation, target, scope, revision, and
+//     change-count mismatches are 409 receipt_stale; desired-payload and
+//     change-set hash mismatches are 409 receipt_hash_mismatch (ruling 2).
 //
 // On success the receipt is marked consumed inside tx and the stored record
-// is returned. A completed API-008 retry never reaches this function: the
-// idempotency primitive replays the completed record first.
+// is returned. The conditional consumption UPDATE serializes concurrent
+// consumers: exactly one wins, and a loser is mapped to 409 receipt_stale —
+// never a 500 storage error (finding A). A completed API-008 retry never
+// reaches this function: the idempotency primitive replays the completed
+// record first.
 func (s *Service) Validate(ctx context.Context, tx *sql.Tx, token string, current Validation) (*Record, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("receipts: Validate requires a non-nil apply transaction: the check/consume sequence must run inside the apply transaction (P4-003 fix-round ruling 5); use Check for a read-only, non-authorizing validation")
+	}
+	if !ValidTokenFormat(token) {
+		return nil, InvalidTokenError(fmt.Errorf("%w: malformed token", ErrInvalidToken))
+	}
+	tokenHash := HashToken(token)
+	record, err := s.store.GetByHashTx(ctx, tx, tokenHash)
+	if err != nil {
+		return nil, err
+	}
+	if record == nil {
+		return nil, InvalidTokenError(fmt.Errorf("%w: unknown token", ErrInvalidToken))
+	}
+	now := s.now()
+	if err := s.evaluateRecord(record, tokenHash, now, current); err != nil {
+		return nil, err
+	}
+	if err := s.store.MarkConsumedTx(ctx, tx, tokenHash, now); err != nil {
+		if errors.Is(err, ErrAlreadyConsumed) {
+			// Concurrent loser: another transaction consumed the receipt
+			// first. Map to 409 receipt_stale, not a 500 storage error
+			// (finding A).
+			return nil, StaleError(err)
+		}
+		return nil, storageError("mark receipt consumed", err)
+	}
+	record.ConsumedAt = &now
+	return record, nil
+}
+
+// Check performs the same receipt checks as Validate but READ-ONLY: it never
+// consumes the receipt and its result is NON-AUTHORIZING — a successful
+// Check does not authorize any mutation. Only Validate inside the apply
+// transaction consumes the receipt and authorizes the flow (P4-003 fix-round
+// ruling 5). Check exists for preflight/inspection callers that must not
+// burn the receipt; it runs outside any transaction through the store's
+// read path.
+func (s *Service) Check(ctx context.Context, token string, current Validation) (*Record, error) {
 	if !ValidTokenFormat(token) {
 		return nil, InvalidTokenError(fmt.Errorf("%w: malformed token", ErrInvalidToken))
 	}
@@ -195,38 +269,60 @@ func (s *Service) Validate(ctx context.Context, tx *sql.Tx, token string, curren
 	if record == nil {
 		return nil, InvalidTokenError(fmt.Errorf("%w: unknown token", ErrInvalidToken))
 	}
+	if err := s.evaluateRecord(record, tokenHash, s.now(), current); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+// evaluateRecord runs the shared check sequence of Validate and Check —
+// constant-time hash equality, fixed validity, prior consumption,
+// stored-binding revalidation, and binding match — against one loaded
+// record. It never writes; consumption happens only in Validate.
+func (s *Service) evaluateRecord(record *Record, tokenHash string, now time.Time, current Validation) error {
 	// Constant-time hash equality: the lookup already matched on the hash,
 	// but the explicit comparison documents and enforces the ADR-0016
 	// constant-time path at the validation boundary.
 	if !ConstantTimeEqual(record.TokenHash, tokenHash) {
-		return nil, InvalidTokenError(fmt.Errorf("%w: token hash mismatch", ErrInvalidToken))
+		return InvalidTokenError(fmt.Errorf("%w: token hash mismatch", ErrInvalidToken))
 	}
-	now := s.now()
 	if record.Expired(now) {
-		return nil, ExpiredError(fmt.Errorf("%w: issued %s expires %s",
+		return ExpiredError(fmt.Errorf("%w: issued %s expires %s",
 			ErrExpired,
 			record.IssuedAt.UTC().Format(time.RFC3339Nano),
 			record.ExpiresAt.UTC().Format(time.RFC3339Nano)))
 	}
 	if record.ConsumedAt != nil {
-		return nil, StaleError(fmt.Errorf("%w: consumed at %s",
+		return StaleError(fmt.Errorf("%w: consumed at %s",
 			ErrAlreadyConsumed, record.ConsumedAt.UTC().Format(time.RFC3339Nano)))
 	}
+	// Finding E / ruling 1: revalidate the STORED binding at consumption.
+	// Binding.Validate enforces the closed set of registered operationIds
+	// (preview request operationIds and unknown operations are rejected) plus
+	// every other issuance rule, so a legacy or directly inserted row with a
+	// forbidden/unknown operation can never pass exact-equality. The inner
+	// error is rendered with %v deliberately: only ErrStale is wrapped so
+	// errors.Is classification stays unambiguous for the HTTP mapper. (Rows
+	// issued before this fix are moot in practice: validity is 900 seconds.)
+	if err := record.Binding.Validate(); err != nil {
+		return StaleError(fmt.Errorf("%w: stored binding fails issuance revalidation (closed registered operation set, ruling 1): %v", ErrStale, err))
+	}
 	if err := validateBindingMatch(record.Binding, current); err != nil {
-		return nil, StaleError(err)
-	}
-	if tx != nil {
-		if err := s.store.MarkConsumedTx(ctx, tx, tokenHash, now); err != nil {
-			return nil, storageError("mark receipt consumed", err)
+		if errors.Is(err, ErrHashMismatch) {
+			return HashMismatchError(err)
 		}
+		return StaleError(err)
 	}
-	return record, nil
+	return nil
 }
 
 // validateBindingMatch compares every stored binding field against the
 // caller-supplied current state. The first mismatch wins and is reported with
 // the mismatched field name; the comparison is deterministic so both backends
-// produce identical rejections.
+// produce identical rejections. Desired-payload and change-set hash
+// mismatches wrap ErrHashMismatch (409 receipt_hash_mismatch, ruling 2); all
+// other mismatches — including change counts (ruling 3) — wrap ErrStale (409
+// receipt_stale).
 func validateBindingMatch(bound Binding, current Validation) error {
 	if !operationMatches(bound.Operation, current.Operation) {
 		return fmt.Errorf("%w: operation: receipt binds %q, apply attempts %q",
@@ -266,10 +362,17 @@ func validateBindingMatch(bound Binding, current Validation) error {
 			ErrStale, bound.StructureRevision, current.StructureRevision)
 	}
 	if bound.DesiredPayloadHash != current.DesiredPayloadHash {
-		return fmt.Errorf("%w: desired-payload hash mismatch", ErrStale)
+		return fmt.Errorf("%w: desired-payload hash mismatch", ErrHashMismatch)
 	}
 	if bound.ChangeSetHash != current.ChangeSetHash {
-		return fmt.Errorf("%w: change-set hash mismatch", ErrStale)
+		return fmt.Errorf("%w: change-set hash mismatch", ErrHashMismatch)
+	}
+	// Ruling 3: ADR-0016 binds "bounded change counts" into the receipt, so
+	// they are enforced at consumption — a deterministic mismatch is 409
+	// receipt_stale.
+	if bound.ChangeCounts != current.ChangeCounts {
+		return fmt.Errorf("%w: change counts: receipt binds %+v, current %+v",
+			ErrStale, bound.ChangeCounts, current.ChangeCounts)
 	}
 	return nil
 }
