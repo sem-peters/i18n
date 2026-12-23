@@ -226,19 +226,17 @@ func TestCrossInstanceWaitTimeoutThenRetryReplays_RB(t *testing.T) {
 
 // ---- R-C: repeatable-read DoTx and SQLite MaxOpenConns(1) safety ----
 
-// TestDoTxRepeatableReadSnapshot_RC proves the DoTx domain transaction pins
-// ONE snapshot for all handler reads on PostgreSQL (coordinator ruling R-C,
-// recorded in ADR-0053): a concurrent commit that lands between two handler
-// reads is INVISIBLE to the second read. The repeatable-read level is
-// load-bearing there — a read-committed transaction would see the new value,
-// so this test fails on an implementation that begins the DoTx transaction
-// at read committed. It runs on PostgreSQL only: on SQLite the driver
-// ignores the isolation option and immediate transactions hold the writer
-// lock for the whole transaction, so no concurrent writer can commit
-// mid-transaction at all (the single-snapshot semantics there are structural,
-// and the SQLite leg of ruling R-C — no self-deadlock at MaxOpenConns(1) —
-// is covered by TestDoTxSQLiteSingleConn_RC).
-func TestDoTxRepeatableReadSnapshot_RC(t *testing.T) {
+// TestDoTxRepeatableReadSnapshotOptIn_C1b proves the per-call repeatable-read
+// OPT-IN (coordinator ruling C1b, recorded in ADR-0053): a flow that genuinely
+// needs one pinned snapshot across statements calls DoTxWithOptions with
+// DoTxOptions{Isolation: sql.LevelRepeatableRead}, and a concurrent commit
+// that lands between two handler reads is then INVISIBLE to the second read.
+// It runs on PostgreSQL only (the level is honored and load-bearing there; on
+// SQLite the driver ignores the isolation option and immediate transactions
+// hold the writer lock for the whole transaction, so no concurrent writer can
+// commit mid-transaction at all). The DEFAULT path is covered by
+// TestDoTxDefaultReadCommitted_C1b.
+func TestDoTxRepeatableReadSnapshotOptIn_C1b(t *testing.T) {
 	t.Parallel()
 	handle := openTestDB(t, contract.BackendPostgreSQL) // skips when no DSN is configured
 	fixture := newTestFixture(t, handle)
@@ -274,7 +272,7 @@ func TestDoTxRepeatableReadSnapshot_RC(t *testing.T) {
 	}
 	doDone := make(chan error, 1)
 	go func() {
-		_, err := fixture.service.DoTx(ctx, request, handler)
+		_, err := fixture.service.DoTxWithOptions(ctx, request, handler, DoTxOptions{Isolation: sql.LevelRepeatableRead})
 		doDone <- err
 	}()
 	if got := <-firstRead; got != "before" {
@@ -290,7 +288,71 @@ func TestDoTxRepeatableReadSnapshot_RC(t *testing.T) {
 		t.Fatalf("DoTx: %v", err)
 	}
 	if secondRead != "before" {
-		t.Errorf("second read = %q, want before (the DoTx transaction must pin one snapshot — ruling R-C)", secondRead)
+		t.Errorf("second read = %q, want before (the opt-in repeatable-read transaction must pin one snapshot — ruling C1b)", secondRead)
+	}
+}
+
+// TestDoTxDefaultReadCommitted_C1b proves the DoTx DEFAULT is read committed
+// on PostgreSQL (coordinator ruling C1b, recorded in ADR-0053): a concurrent
+// commit that lands between two handler reads IS visible to the second read —
+// every statement sees the latest committed state. This is what the P4-003
+// preview flow's phase-C revision revalidation requires (internal/translations
+// revalidateBoundRevisions: "a FRESH snapshot, so a write that committed
+// between the phase-B snapshot read and this transaction is detected"), and it
+// is the pre-C1 behavior restored after the global repeatable-read default
+// caused SQLSTATE 40001 serialization failures under concurrent writers.
+// PostgreSQL only (same reasoning as the opt-in test).
+func TestDoTxDefaultReadCommitted_C1b(t *testing.T) {
+	t.Parallel()
+	handle := openTestDB(t, contract.BackendPostgreSQL) // skips when no DSN is configured
+	fixture := newTestFixture(t, handle)
+	ctx := context.Background()
+	if _, err := handle.DB.ExecContext(ctx, "CREATE TABLE fixture_snapshot_rc (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+		t.Fatalf("create fixture table: %v", err)
+	}
+	if _, err := handle.DB.ExecContext(ctx, "INSERT INTO fixture_snapshot_rc (id, value) VALUES (1, 'before')"); err != nil {
+		t.Fatalf("seed fixture: %v", err)
+	}
+	scope := testScope("user:u1", "createWidget", "application:acme")
+	key := fixture.nextKey(t)
+	request, err := NewRequest(scope, key, testPayloadHash("payload"))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	firstRead := make(chan string, 1)
+	continueRead := make(chan struct{})
+	var secondRead string
+	handler := func(txCtx context.Context, tx *sql.Tx) (Outcome, error) {
+		var value string
+		if err := tx.QueryRowContext(txCtx, "SELECT value FROM fixture_snapshot_rc WHERE id = 1").Scan(&value); err != nil {
+			return Outcome{}, err
+		}
+		firstRead <- value
+		<-continueRead // the concurrent commit lands here
+		if err := tx.QueryRowContext(txCtx, "SELECT value FROM fixture_snapshot_rc WHERE id = 1").Scan(&value); err != nil {
+			return Outcome{}, err
+		}
+		secondRead = value
+		return okOutcome("w1"), nil
+	}
+	doDone := make(chan error, 1)
+	go func() {
+		_, err := fixture.service.DoTx(ctx, request, handler) // DEFAULT isolation
+		doDone <- err
+	}()
+	if got := <-firstRead; got != "before" {
+		t.Fatalf("first read = %q, want before", got)
+	}
+	if _, err := handle.DB.ExecContext(ctx, "UPDATE fixture_snapshot_rc SET value = 'after' WHERE id = 1"); err != nil {
+		t.Fatalf("concurrent update: %v", err)
+	}
+	close(continueRead)
+	if err := <-doDone; err != nil {
+		t.Fatalf("DoTx: %v", err)
+	}
+	if secondRead != "after" {
+		t.Errorf("second read = %q, want after (the default read-committed transaction must see the latest committed state — ruling C1b)", secondRead)
 	}
 }
 

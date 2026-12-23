@@ -162,24 +162,51 @@ func (s *Service) Do(ctx context.Context, request Request, handler Handler) (Res
 	}
 	return s.execute(ctx, request, func(txCtx context.Context, tx *sql.Tx) (Outcome, error) {
 		return handler(txCtx)
-	}, false)
+	}, false, sql.LevelDefault)
+}
+
+// DoTxOptions controls the domain transaction begun for one DoTx call.
+// Isolation is PER-CALL (coordinator ruling C1b, recorded in ADR-0053): the
+// zero value restores the pre-C1 behavior — the backend default, read
+// committed on PostgreSQL, where every statement sees the latest committed
+// state. Repeatable read is an opt-in for flows that genuinely need one
+// pinned snapshot across statements; it is NOT the default because under
+// concurrent writers PostgreSQL aborts repeatable-read transactions with
+// SQLSTATE 40001 (serialization failure), which surfaces as 503
+// idempotency_recovery_required and breaks concurrent-writer flows.
+type DoTxOptions struct {
+	// Isolation is the sql.IsolationLevel of the domain transaction.
+	// sql.LevelDefault (the zero value) means the backend default.
+	Isolation sql.IsolationLevel
 }
 
 // DoTx executes one idempotent mutation inside a domain transaction; the
 // completed record commits in the SAME transaction, so a successful database
-// mutation and its completed outcome are atomic (ADR-0011 section 4).
+// mutation and its completed outcome are atomic (ADR-0011 section 4). The
+// domain transaction runs at the backend default isolation (read committed on
+// PostgreSQL) — see DoTxWithOptions for the per-call opt-in.
 func (s *Service) DoTx(ctx context.Context, request Request, handler TxHandler) (Result, error) {
+	return s.DoTxWithOptions(ctx, request, handler, DoTxOptions{})
+}
+
+// DoTxWithOptions is DoTx with per-call transaction options (coordinator
+// ruling C1b, recorded in ADR-0053). The zero DoTxOptions is identical to
+// DoTx. Flows that genuinely need one pinned snapshot across statements opt
+// in with DoTxOptions{Isolation: sql.LevelRepeatableRead}; flows that must
+// see the latest committed state inside the transaction (for example the
+// P4-003 preview flow's phase-C revision revalidation) use the default.
+func (s *Service) DoTxWithOptions(ctx context.Context, request Request, handler TxHandler, options DoTxOptions) (Result, error) {
 	if handler == nil {
 		return Result{}, fmt.Errorf("idempotency: nil handler")
 	}
-	return s.execute(ctx, request, handler, true)
+	return s.execute(ctx, request, handler, true, options.Isolation)
 }
 
 // execute implements the shared ADR-0011 section 3 processing order for Do
 // and DoTx. when transactional is false the handler runs without a domain
 // transaction and the completed outcome persists in an idempotency-only
-// transaction afterwards.
-func (s *Service) execute(ctx context.Context, request Request, handler TxHandler, transactional bool) (Result, error) {
+// transaction afterwards. isolation applies only to the transactional path.
+func (s *Service) execute(ctx context.Context, request Request, handler TxHandler, transactional bool, isolation sql.IsolationLevel) (Result, error) {
 	if err := request.Scope.Validate(); err != nil {
 		return Result{}, err
 	}
@@ -247,7 +274,7 @@ func (s *Service) execute(ctx context.Context, request Request, handler TxHandle
 			s.finishInflight(request, call)
 			continue
 		}
-		return s.runLeader(ctx, request, call, handler, transactional, expiry)
+		return s.runLeader(ctx, request, call, handler, transactional, expiry, isolation)
 	}
 }
 
@@ -409,21 +436,23 @@ func (s *Service) replayResult(record *Record, now time.Time) Result {
 // waiters always observe the durable result. The expiry is passed from
 // execute so the returned Record is constructed directly — no post-completion
 // re-read round trip.
-func (s *Service) runLeader(ctx context.Context, request Request, call *inflightCall, handler TxHandler, transactional bool, expiry time.Time) (Result, error) {
+func (s *Service) runLeader(ctx context.Context, request Request, call *inflightCall, handler TxHandler, transactional bool, expiry time.Time, isolation sql.IsolationLevel) (Result, error) {
 	defer s.finishInflight(request, call)
 
 	var outcome Outcome
 	completedAt := s.now()
 	if transactional {
-		// The domain transaction runs at REPEATABLE READ (coordinator ruling
-		// R-C, recorded in ADR-0053): on PostgreSQL the level is honored and
-		// pins one snapshot for every statement, so the handler's
-		// revalidation reads and the outcome write share a single consistent
-		// view — a plain default (READ COMMITTED) transaction would see a
-		// fresh snapshot per statement. On SQLite the modernc.org/sqlite
-		// driver ignores TxOptions.Isolation entirely (a plain deferred
-		// begin; WAL read snapshots provide the single-snapshot semantics) —
-		// the same pattern internal/translations/query.go documents.
+		// The domain transaction runs at the PER-CALL isolation (coordinator
+		// ruling C1b, recorded in ADR-0053): the default is the backend
+		// default — read committed on PostgreSQL, where every statement sees
+		// the latest committed state (what the P4-003 preview flow's phase-C
+		// revalidation needs) — and repeatable read is an opt-in via
+		// DoTxWithOptions for flows that genuinely need one pinned snapshot.
+		// A global repeatable-read default caused SQLSTATE 40001 serialization
+		// failures under concurrent writers on PostgreSQL (surfacing as 503
+		// idempotency_recovery_required), which is why isolation is per-call.
+		// On SQLite the modernc.org/sqlite driver ignores TxOptions.Isolation
+		// entirely (a plain begin; WAL provides the snapshot semantics).
 		//
 		// SQLite self-deadlock safety at MaxOpenConns(1): the whole
 		// handler + outcome path runs through the supplied tx and never
@@ -432,7 +461,7 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 		// TxHandler), validateOutcome is pure, and completeTx writes through
 		// tx. MarkRecoveryRequired below runs only after WithTx has returned
 		// and the tx is closed.
-		err := contract.WithTx(ctx, s.db, contract.TxOptions{Isolation: sql.LevelRepeatableRead}, func(txCtx context.Context, tx *sql.Tx) error {
+		err := contract.WithTx(ctx, s.db, contract.TxOptions{Isolation: isolation}, func(txCtx context.Context, tx *sql.Tx) error {
 			var err error
 			outcome, err = handler(txCtx, tx)
 			if err != nil {
