@@ -164,7 +164,8 @@ func TestBucketManagerIdleReaping(t *testing.T) {
 
 // TestBucketManagerReapAmortized proves the P3-008 round-1 PERF MAJOR fix:
 // the reap scan does NOT run on every Allow call. The scan runs at most once
-// per bucketManagerReapInterval calls, so the per-call cost is O(1) amortized.
+// per bucketManagerReapInterval calls, so the amortized per-call cost is
+// O(N/bucketManagerReapInterval) — NOT O(1).
 func TestBucketManagerReapAmortized(t *testing.T) {
 	now := time.Now()
 	mgr := NewBucketManager(1, 1, time.Minute, func() time.Time { return now })

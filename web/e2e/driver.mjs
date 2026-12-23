@@ -268,29 +268,14 @@ async function activeElementDescription() {
   });
 }
 
-// P3-007 bulk workflow helpers. The production API client (exposed on
-// window.__i18nE2E by main.tsx) handles CSRF tokens internally, so the
-// scenarios only need a ULID generator and a canonical JSON encoder.
+// P3-007 bulk workflow helpers. The production API client and ULID generator
+// (exposed on window.__i18nE2E by main.tsx) handle CSRF tokens and ULID
+// generation internally, so the scenarios only need a canonical JSON encoder.
+// R3 review: browserULID delegates to the PRODUCTION newULID (web/spa/ulid.ts)
+// via window.__i18nE2E.newULID — the round-2 hand-rolled Crockford encoder is
+// removed so the e2e scenarios exercise the same ULID code the SPA uses.
 async function browserULID() {
-  return page.evaluate(() => {
-    const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-    const time = Date.now();
-    // 48-bit timestamp encoded as 10 Crockford base32 characters.
-    // Position i (0=leftmost) covers bits 5*(9-i)..5*(9-i)+4.
-    let timeChars = '';
-    for (let i = 0; i < 10; i += 1) {
-      const shift = (9 - i) * 5;
-      timeChars += alphabet[Math.floor(time / 2 ** shift) % 32];
-    }
-    // 80-bit randomness encoded as 16 Crockford base32 characters.
-    let randomChars = '';
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    for (let i = 0; i < 16; i += 1) {
-      randomChars += alphabet[bytes[i] % 32];
-    }
-    return timeChars + randomChars;
-  });
+  return page.evaluate(() => window.__i18nE2E.newULID());
 }
 
 // canonicalStringify renders one value as strict CJSONv1: object keys sorted

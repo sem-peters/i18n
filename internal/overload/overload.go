@@ -192,7 +192,8 @@ const bucketManagerReapInterval = 256
 
 // bucketManagerReapMinEntries is the minimum map size before a reap scan
 // runs. Below this threshold the scan cost is negligible and skipping it
-// keeps the common case (a small stable subject set) at pure O(1).
+// keeps the common case (a small stable subject set) at pure O(1) per call —
+// no scan ever runs, so there is no amortized cost to pay.
 const bucketManagerReapMinEntries = 64
 
 // BucketManager keeps one TokenBucket per subject key, lazily created on
@@ -217,7 +218,7 @@ type BucketManager struct {
 
 // NewBucketManager returns a BucketManager whose buckets accrue perSecond
 // tokens per second up to burst tokens. Idle buckets (not accessed within
-// idleTimeout) are reaped amortically every bucketManagerReapInterval Allow
+// idleTimeout) are reaped amortized every bucketManagerReapInterval Allow
 // calls; a non-positive idleTimeout disables reaping. perSecond and burst
 // must be positive. The now function overrides the time source (tests); nil
 // uses time.Now.
@@ -243,8 +244,12 @@ func NewBucketManager(perSecond, burst int, idleTimeout time.Duration, now func(
 //
 // P3-008 round-1 PERF MAJOR fix: the idle-reap scan is amortized to once per
 // bucketManagerReapInterval calls (and only when the map exceeds
-// bucketManagerReapMinEntries entries), so the per-call cost is O(1)
-// amortized rather than O(n) per call under the global mutex.
+// bucketManagerReapMinEntries entries). The amortized per-call cost is
+// O(N/bucketManagerReapInterval) where N is the number of tracked subjects —
+// NOT O(1). At the design target of ~10k tracked subjects this is <400ns/call;
+// at 100k+ subjects it rises to ~3.4µs/call (P3-008 round-2 accepted capacity
+// ceiling — see the package-level documentation). The common case (map at or
+// below bucketManagerReapMinEntries entries) never scans and is pure O(1).
 func (m *BucketManager) Allow(key string) bool {
 	m.mu.Lock()
 	now := m.now()
@@ -259,8 +264,9 @@ func (m *BucketManager) Allow(key string) bool {
 	entry.lastAccess = now
 	// Amortized idle reaping: scan at most once per bucketManagerReapInterval
 	// calls, and only when the map has grown past bucketManagerReapMinEntries.
-	// This bounds the amortized per-call scan cost to O(n/reapInterval) while
-	// still reaping idle subjects to bound memory.
+	// The amortized per-call scan cost is O(N/bucketManagerReapInterval)
+	// where N is the tracked subject count — NOT O(1). See the method-level
+	// and package-level documentation for the accepted capacity ceiling.
 	m.callsSinceReap++
 	if m.idleTimeout > 0 && m.callsSinceReap >= bucketManagerReapInterval && len(m.buckets) > bucketManagerReapMinEntries {
 		m.callsSinceReap = 0

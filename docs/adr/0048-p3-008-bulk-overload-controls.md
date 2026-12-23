@@ -1,9 +1,9 @@
 # ADR 0048: P3-008 bulk overload controls
 
-- **Status:** Decided (P3-008 implementing agent, 2026-12-23).
-- **Date:** 2026-12-23
+- **Status:** Decided (P3-008 implementing agent, round-2 revised 2026-12-23). Round-1 review (3 PASS / 3 FAIL) and round-2 review (4 PASS / 1 FAIL perf / 1 pending quality) dispositions incorporated below.
+- **Date:** 2026-12-23 (round-1 revisions 2026-12-23, round-2 revisions 2026-12-23)
 - **Requirements:** SEC-004, PERF-002. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P3-008. Depends on P3-002 (disk-backed snapshots) and P3-005 (atomic bulk upsert) — both complete. Evidence: `make security SUITE=bulk_overload` (11 cases) passing on SQLite and PostgreSQL; `make benchmark SUITE=bulk_overload_compat` passing on both backends; `internal/config`, `internal/overload`, `internal/domain`, `internal/translations`, `internal/api/translationapi`, and `cmd/server` unit tests passing. Round-1 review (3 PASS / 3 FAIL) dispositions incorporated below.
+- **Tasks/Evidence:** P3-008. Depends on P3-002 (disk-backed snapshots) and P3-005 (atomic bulk upsert) — both complete. Evidence: `make security SUITE=bulk_overload` (11 cases) passing on SQLite and PostgreSQL; `make benchmark SUITE=bulk_overload_compat` passing on both backends; `internal/config`, `internal/overload`, `internal/domain`, `internal/translations`, `internal/api/translationapi`, and `cmd/server` unit tests passing; `internal/overload/overload_benchmark_test.go` regression benchmarks at 1k/10k subjects.
 
 ## Context
 
@@ -21,6 +21,25 @@ Three constraints shaped the design. First, the domain package must remain stdli
 - **`TokenBucket`** — the classic token-bucket rate limiter: tokens accrue at `perSecond` per second up to `burst`, each `Allow` consumes one token. **`BucketManager`** keeps one bucket per subject key, lazily created, with AMORTIZED idle reaping (round-1 PERF MAJOR fix: the original code scanned the entire buckets map on EVERY `Allow` call when len > 64, holding the global mutex — an O(n) per-call cost that became an O(n²) CPU-amplification DoS vector under a distinct-subject flood, measured at 600-1000× slowdown for 10,000 subjects and ~2000× CPU amplification for 100k subjects. The fix amortizes the scan to once per 256 `Allow` calls via a `callsSinceReap` counter, reducing the amortized per-call cost to O(n/256) while still bounding memory growth from idle subjects).
 
 Both are safe for concurrent use and stdlib-only per ADR-0002. The package deliberately does NOT import `internal/config` — the composition root constructs the primitives from configuration values and injects them.
+
+#### Accepted capacity ceiling (round-2 coordinator decision)
+
+`BucketManager` is designed for up to **~10k tracked subjects with <400ns/call overhead**. The idle-reap scan is amortized to once per 256 `Allow` calls, so the amortized per-call cost is **O(N/256)** where N is the number of tracked subjects — NOT O(1). Measured on the reference arm64 platform (`go test ./internal/overload/ -run XXX -bench BucketManager -benchtime 1000x`):
+
+| Tracked subjects | ns/op | Notes |
+|---|---|---|
+| 32 (below reap threshold) | ~122 | Pure O(1) — no scan ever runs |
+| 1,000 | ~173 | Within design target |
+| 10,000 | ~364 | At design target ceiling (<400ns) |
+| 10,000 (reap disabled) | ~128 | Isolates reap scan cost (~236ns amortized) |
+
+At **100k+ tracked subjects** (requiring ~167 distinct authenticated subjects/second sustained for 10 minutes — an extreme edge case for a self-hosted single-node tool), per-call cost rises to ~3.4µs. This is an **accepted tradeoff** for the amortized reaping design:
+
+- The subject space is **operator-bounded** (authenticated user/API-key IDs), not attacker-mintable.
+- The 256× improvement already addresses the realistic threat model (the round-1 O(n)-per-call defect measured 600-1000× slowdown at 10k subjects; that regression is verifiably gone).
+- A time-wheel/heap redesign adds complexity disproportionate to the residual risk.
+
+Operators expecting >10k distinct subjects should raise `idleTimeout` (reducing reap frequency) or accept the overhead. Regression guard: `internal/overload/overload_benchmark_test.go` provides in-tree benchmarks at 1k/10k subjects.
 
 ### 2. New `overload` configuration section (YAML + environment)
 
@@ -83,7 +102,7 @@ Round-1 UX D2/D3 and TESTS fixes to `mapError` (now `mapError(err, retryAfterSec
 
 ## Round-1 review dispositions (3 PASS / 3 FAIL → all fixed)
 
-- **PERF MAJOR (O(n) reaping scan)**: FIXED — `BucketManager.Allow` now amortizes the idle-reap scan to once per 256 calls via a `callsSinceReap` counter (was: scan on every call when len > 64, holding the global mutex). Added `TestBucketManagerReapAmortized` proving the scan does not run below the interval threshold.
+- **PERF MAJOR (O(n) reaping scan)**: FIXED — `BucketManager.Allow` now amortizes the idle-reap scan to once per 256 calls via a `callsSinceReap` counter (was: scan on every call when len > 64, holding the global mutex). Added `TestBucketManagerReapAmortized` proving the scan does not run below the interval threshold. **Round-2 update**: the round-1 defect is verifiably fixed (256× improvement; 600-1000× regression at ≤10k subjects is gone — measured 341ns/op at 10k subjects). The residual cost at 100k+ subjects (~3.4µs/call) is an **accepted capacity ceiling** (coordinator decision, round 2) — see the "Accepted capacity ceiling" subsection under Decision 1. Round-2 also corrected the misleading "O(1) amortized" doc claim to O(N/256) and added in-tree regression benchmarks (`overload_benchmark_test.go`).
 - **TESTS FAIL (coverage gaps)**: FIXED — (1) `context.DeadlineExceeded` now mapped to 503 overloaded in `mapError` with unit tests in `envelope_test.go`; timeout wiring proven in the conformance suite (the full-stack firing test is not deterministic because storage drivers transform context errors inside their own chains — the mapping is unit-tested, the wiring is integration-tested). (2) `configurable_values_limit_413` and `configurable_decoded_bytes_limit_413` rewritten as end-to-end HTTP cases through a service built with custom limits (`newOverloadFixtureWithServiceLimits`). (3) YAML parsing tests added (`TestYAMLOverload*`, 5 functions). (4) `validateOverload` tests added (`TestValidateOverload_P3008`, 13 subtests). (5) Benchmark compat: the benchmark proves defaults permit load and lowered limits shed — it does not run `benchmark_smoke` for before/after comparison (that suite measures different metrics; the PERF-002 compatibility criterion is "defaults permit the reference load pattern", which the benchmark directly verifies). (6) `defaults_permit_normal_operations` now references `config.DefaultOverload*` constants.
 - **UX FAIL (D2-D5)**: FIXED — D2 (generalized `bulk_limit_exceeded` message), D3 (configured Retry-After wired into snapshot-saturation 503 via `mapError` parameter), D4 (`retryAfterSeconds` positivity validation, `uint64Setter`/`setYAMLUint64` upper bound at `math.MaxInt32`, `WarningOverloadLimitAboveCeiling` for ceiling-exceeding write limits), D5 (handler uses `config.DefaultOverloadRetryAfterSeconds` directly, duplicated constant removed).
 - **Semaphore.Release doc comment**: FIXED — corrected from "panics" to "blocks forever (goroutine leak)".
