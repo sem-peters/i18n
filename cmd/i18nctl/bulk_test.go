@@ -128,9 +128,30 @@ func TestExportStdoutPreservesExistingTrailingNewline(t *testing.T) {
 // server, an invalid --format must still exit 2 (usage), not a network error.
 func TestExportInvalidFormatExits2BeforeNetwork(t *testing.T) {
 	deps, _, _ := depsWithServer(t, "http://127.0.0.1:1") // unreachable
-	_, _, code := executeWithExitCode(deps, []string{"export", "--app", "app", "--env", "env", "--format", "bogus"})
+	_, stderr, code := executeWithExitCode(deps, []string{"export", "--app", "app", "--env", "env", "--format", "bogus"})
 	if code != 2 {
 		t.Errorf("invalid --format exit code = %d, want 2 (usage) — format validation must precede buildClient/network", code)
+	}
+	if !strings.Contains(stderr, "invalid --format") {
+		t.Errorf("invalid --format stderr = %q, want it to mention 'invalid --format'", stderr)
+	}
+}
+
+// R3-ux MAJOR-2: format validation must precede buildClient even when NO
+// profile is configured. Under a mutant that moves validation after
+// buildClient, the error becomes "a server URL is required" (masking the
+// format error). Both are exit 2, so only the message assertion catches it.
+func TestExportInvalidFormatNoProfileMessage(t *testing.T) {
+	deps, _, _ := testDeps(t) // no profile saved — buildClient would fail with "server URL required"
+	_, stderr, code := executeWithExitCode(deps, []string{"export", "--app", "app", "--env", "env", "--format", "bogus"})
+	if code != 2 {
+		t.Errorf("invalid --format (no profile) exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr, "invalid --format") {
+		t.Errorf("invalid --format (no profile) stderr = %q, want 'invalid --format' not 'server URL required' — format validation must precede buildClient", stderr)
+	}
+	if strings.Contains(stderr, "server URL") {
+		t.Errorf("invalid --format (no profile) stderr = %q, got 'server URL required' — format validation was masked by buildClient", stderr)
 	}
 }
 
@@ -237,9 +258,16 @@ func TestExportOutputFileSidecarShape(t *testing.T) {
 // R3-1: --file and --stdin are mutually exclusive (usage error, exit 2).
 func TestImportUpsertFileAndStdinMutuallyExclusive(t *testing.T) {
 	deps, _, _ := depsWithServer(t, "http://127.0.0.1:1") // unreachable
-	_, _, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env", "--file", "x.json", "--stdin"})
+	_, stderr, code := executeWithExitCode(deps, []string{"import", "upsert", "--app", "app", "--env", "env", "--file", "x.json", "--stdin"})
 	if code != 2 {
 		t.Errorf("--file + --stdin exit code = %d, want 2", code)
+	}
+	// Assert the specific error message, not just the exit code. Under a
+	// mutant that removes the exclusivity check, the stdin branch wins and
+	// the error becomes "the upsert payload is empty" (also exit 2) — the
+	// message assertion catches that regression.
+	if !strings.Contains(stderr, "mutually exclusive") {
+		t.Errorf("--file + --stdin stderr = %q, want it to mention 'mutually exclusive'", stderr)
 	}
 }
 
