@@ -204,7 +204,7 @@ func TestComputeChangeSetHashUnits(t *testing.T) {
 	}
 	hashOf := func(diff EnvironmentDiff) string {
 		t.Helper()
-		hash, err := computeChangeSetHash(diff)
+		hash, err := computeChangeSetHash(context.Background(), diff)
 		if err != nil {
 			t.Fatalf("computeChangeSetHash: %v", err)
 		}

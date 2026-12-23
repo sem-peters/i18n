@@ -42,12 +42,12 @@ trap 'rm -rf "$work_dir"' EXIT
 
 "$go_binary" build -buildvcs=false -o "$work_dir/securitysuite" ./cmd/securitysuite
 set +e
-# P4-003 fix round (finding 9): run the suite's inner `go test` with the race
-# detector and a bounded timeout. The securitysuite adapter also carries the
-# flags directly on its own command line (cmd/securitysuite is fix-round
-# scope); the GOFLAGS export covers the general mechanism and any adapter
-# that only honors the environment: a data race now fails the leg and a hung
-# suite fails within the bound instead of blocking the verification forever.
+# Run the suite's inner `go test` with the race detector and a bounded
+# timeout. The securitysuite adapter also carries the flags directly on its
+# own command line; the GOFLAGS export covers the general mechanism and any
+# adapter that only honors the environment: a data race fails the leg and a
+# hung suite fails within the bound instead of blocking the verification
+# forever.
 GOFLAGS="-race -timeout=20m ${GOFLAGS:-}" "$work_dir/securitysuite" -suite "$suite" -summary "$summary_file"
 status=$?
 set -e

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -133,5 +134,105 @@ func TestHelperEnvironmentIsolatesBackendDSNs(t *testing.T) {
 	}
 	if strings.Contains(joined, "alias-secret") {
 		t.Fatal("PostgreSQL leg inherited a deprecated alias value")
+	}
+}
+
+// caseEvidenceTeethSuite returns a minimal valid two-case suite for the
+// command-level case-evidence teeth tests (the mirror of
+// cmd/conformance/main_test.go's teeth suite).
+func caseEvidenceTeethSuite(t *testing.T) conformance.Suite {
+	t.Helper()
+	noop := func(*testing.T, *conformance.Context) {}
+	suite := conformance.Suite{
+		Name: "teeth-suite",
+		Cases: []conformance.Case{
+			{Name: "alpha", Run: noop},
+			{Name: "beta", Requirements: []string{"REQ-1"}, Run: noop},
+		},
+	}
+	if err := suite.Validate(); err != nil {
+		t.Fatalf("teeth suite must be valid: %v", err)
+	}
+	return suite
+}
+
+func rawCaseEvent(t *testing.T, action, test string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{"Action": action, "Test": test})
+	if err != nil {
+		t.Fatalf("marshal raw event: %v", err)
+	}
+	return raw
+}
+
+// passingProcessOutcome returns a legOutcome whose process-level events satisfy
+// evaluateLeg (root, backend, and case pass; exit 0). The rawEvents are built
+// separately so a test can make the process leg pass while the case evidence is
+// incomplete — the exact gap evaluateLegWithCaseEvidence exists to close.
+func passingProcessOutcome(t *testing.T, backend string, suite conformance.Suite) legOutcome {
+	t.Helper()
+	events := []testEvent{
+		{Action: "pass", Test: testName},
+		{Action: "pass", Test: testName + "/" + backend},
+	}
+	var rawEvents []json.RawMessage
+	rawEvents = append(rawEvents,
+		rawCaseEvent(t, "pass", testName),
+		rawCaseEvent(t, "pass", testName+"/"+backend))
+	for _, name := range suite.ExpectedCaseNames() {
+		test := testName + "/" + backend + "/" + name
+		events = append(events, testEvent{Action: "pass", Test: test})
+		rawEvents = append(rawEvents, rawCaseEvent(t, "run", test), rawCaseEvent(t, "pass", test))
+	}
+	return legOutcome{events: events, rawEvents: rawEvents, exitCode: 0}
+}
+
+// TestEvaluateLegWithCaseEvidenceRejectsIncompleteCaseEvidence is the
+// command-level teeth test: a leg whose process evaluation passes but whose
+// case evidence is incomplete MUST be rejected. Deleting the
+// conformance.ValidateRawCaseEvents call from evaluateLegWithCaseEvidence
+// flips this test red, proving the wiring is load-bearing.
+func TestEvaluateLegWithCaseEvidenceRejectsIncompleteCaseEvidence(t *testing.T) {
+	suite := caseEvidenceTeethSuite(t)
+	outcome := passingProcessOutcome(t, "sqlite", suite)
+
+	// Sanity: the process leg on its own passes.
+	if passed, _, _ := evaluateLeg(outcome, "sqlite"); !passed {
+		t.Fatalf("process leg must pass on its own for this test to be meaningful")
+	}
+
+	// Drop beta's pass event from the raw stream, leaving a run with no pass.
+	betaPass := testName + "/sqlite/beta[REQ-1]"
+	filtered := outcome.rawEvents[:0]
+	for _, raw := range outcome.rawEvents {
+		var event testEvent
+		if err := json.Unmarshal(raw, &event); err != nil {
+			t.Fatalf("decode raw event: %v", err)
+		}
+		if event.Test == betaPass && event.Action == "pass" {
+			continue
+		}
+		filtered = append(filtered, raw)
+	}
+	outcome.rawEvents = filtered
+
+	passed, code, message := evaluateLegWithCaseEvidence(outcome, "sqlite", suite)
+	if passed {
+		t.Fatalf("evaluateLegWithCaseEvidence accepted incomplete case evidence; want rejection")
+	}
+	if code != "case_evidence_incomplete" {
+		t.Fatalf("code = %q, want case_evidence_incomplete (message %q)", code, message)
+	}
+	if !strings.Contains(message, "case evidence incomplete") {
+		t.Fatalf("message %q does not describe the case-evidence gap", message)
+	}
+}
+
+func TestEvaluateLegWithCaseEvidenceAcceptsCompleteCaseEvidence(t *testing.T) {
+	suite := caseEvidenceTeethSuite(t)
+	outcome := passingProcessOutcome(t, "sqlite", suite)
+	passed, code, message := evaluateLegWithCaseEvidence(outcome, "sqlite", suite)
+	if !passed || code != "" || message != "" {
+		t.Fatalf("evaluateLegWithCaseEvidence() = passed %t, code %q, message %q; want pass", passed, code, message)
 	}
 }

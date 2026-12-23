@@ -126,11 +126,11 @@ const (
 	// ALREADY-REGISTERED rate_limited code (429, retryable, Retry-After
 	// required per docs/contract/error-codes-v1.json).
 	CodeRateLimited = "rate_limited"
-	// P4-003 fix round (finding 4): the receipt-flow contract codes the
-	// service propagates directly in receipt flows (ValidatePreviewReceipt /
-	// CheckPreviewReceipt / preview issuance rejections carry the receipts
-	// package's registry codes through the service layer). All are registered
-	// in docs/contract/error-codes-v1.json; this package adds no new codes.
+	// The receipt-flow contract codes the service propagates directly in
+	// receipt flows (ValidatePreviewReceipt / CheckPreviewReceipt / preview
+	// issuance rejections carry the receipts package's registry codes through
+	// the service layer). All are registered in
+	// docs/contract/error-codes-v1.json; this package adds no new codes.
 	CodeInvalidReceipt      = "invalid_receipt"
 	CodeReceiptStale        = "receipt_stale"
 	CodeReceiptExpired      = "receipt_expired"
@@ -350,16 +350,16 @@ func staticMessage(code string) string {
 //     database operation wraps the context error inside a storage-error
 //     chain, and the timeout is the root cause (P3-008 round-1 TESTS).
 //  4. Either storage-unavailable sentinel — domain, idempotency, or
-//     receipts (P4-003 fix round, finding 4) — maps to a retryable 503
+//     receipts — maps to a retryable 503
 //     database_unavailable (ADR-0026 D2) via errors.Is on the WHOLE wrapped
 //     chain — checked BEFORE the *translations.Error branch (P2-009 round-1
 //     F4): the service wraps every handler error in a *translations.Error,
 //     so a service-code-first order made this branch unreachable for
 //     service-originated infrastructure failures and they surfaced as 500
 //     internal_error instead of the mandated 503.
-//  5. A raw *receipts.Error (P4-003 fix round, finding 4) carries its
-//     registered status/code directly — defense in depth for any path that
-//     leaks the primitive's error unwrapped.
+//  5. A raw *receipts.Error carries its registered status/code directly —
+//     defense in depth for any path that leaks the primitive's error
+//     unwrapped.
 //  6. A *translations.Error maps its service-namespace code onto the
 //     registry via mapServiceCode (which also passes through the
 //     receipt-flow registry codes the service propagates directly).
@@ -439,8 +439,8 @@ func mapError(err error, retryAfterSeconds int) contractError {
 			Message: staticMessage(CodeOverloaded), Retryable: true, RetryAfterSeconds: retryAfterSeconds,
 		}
 	}
-	// P4-003 fix round (finding 4): a raw *receipts.Error that reaches the
-	// HTTP layer unwrapped carries its registered status and code directly
+	// A raw *receipts.Error that reaches the HTTP layer unwrapped carries its
+	// registered status and code directly
 	// (the service normally wraps receipt rejections into a *translations.Error
 	// preserving status/code, so this branch is defense in depth for any path
 	// that leaks the primitive's error). It is checked AFTER the storage
@@ -508,8 +508,8 @@ func mapServiceCode(code string) contractError {
 	case translations.CodeInternalError:
 		return contractError{Status: http.StatusInternalServerError, Code: CodeInternalError, Message: messageInternalError}
 	case CodeInvalidReceipt:
-		// P4-003 fix round (finding 4): the receipt-flow registry codes the
-		// service propagates directly (the receipts package's contract
+		// The receipt-flow registry codes the service propagates directly
+		// (the receipts package's contract
 		// errors carry their registered status/code through the service
 		// layer). Each maps to its registered status with a fixed message.
 		return contractError{Status: http.StatusBadRequest, Code: CodeInvalidReceipt, Message: staticMessage(CodeInvalidReceipt)}

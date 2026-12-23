@@ -83,10 +83,14 @@ const (
 // camelCase). Reads never touch the API-008 primitive, so these name only
 // the read operations. They are deliberately NOT added to the pinned
 // Operations() registry in operations.go: that registry is ratified against
-// the OpenAPI document by the canonical_translation_api suite (12 entries,
-// 65 document operations), and publishing the diff presentation routes in
-// the confirmed public contract is the P7-006 public-confirmation scope
-// (ADR-0052 records the decision).
+// the OpenAPI document by the canonical_translation_api suite (the suite
+// pins the entry and operation counts; do not hard-code them here), and
+// publishing the diff presentation routes in the confirmed public contract
+// is a Phase 7 public-confirmation decision (ADR-0052 records the deferral).
+// Citation note: ADR-0052 cites "P7-006" for that confirmation, but
+// implementation-plan.md assigns P7-006 to cascading deletion workflows —
+// the cross-reference is stale; the discrepancy is flagged to the
+// coordinator in ADR-0053.
 const (
 	OperationDiffSummary = "diffSummary"
 	OperationDiffValues  = "diffValues"
@@ -172,18 +176,31 @@ type DiffExportResult struct {
 }
 
 // diffCursor is the decoded pagination position of one diff presentation
-// page: the query identity (kind, application, source, target), the
-// snapshot fingerprint of the state the cursor was issued from, and the
-// keyset position (the last returned entry's identity).
+// page: the query identity (kind, application, source, target, order,
+// namespace filter), the snapshot fingerprint of the state the cursor was
+// issued from, the keyset position (the last returned entry's identity), and
+// — for receipt-bound review sessions (coordinator ruling R-F, recorded in
+// ADR-0053) — the identity and expiry of the receipt that authorized the
+// session, so a cursor can never be replayed under a different receipt.
 type diffCursor struct {
-	Kind        string `json:"kind"`
-	Application string `json:"application"`
-	Source      string `json:"source"`
-	Target      string `json:"target"`
-	Snapshot    string `json:"snapshot"`
-	Namespace   string `json:"namespace"`
-	Key         string `json:"key"`
-	Locale      string `json:"locale"` // values pages only; empty on keys pages
+	Kind            string `json:"kind"`
+	Application     string `json:"application"`
+	Source          string `json:"source"`
+	Target          string `json:"target"`
+	Snapshot        string `json:"snapshot"`
+	Namespace       string `json:"namespace"`
+	Key             string `json:"key"`
+	Locale          string `json:"locale"` // values pages only; empty on keys pages
+	Order           string `json:"order,omitempty"`
+	NamespaceFilter string `json:"namespaceFilter,omitempty"`
+	// ReceiptHash is the SHA-256 token hash (receipts.HashToken) of the
+	// receipt that authorized this pagination session; empty for the
+	// receipt-less P4-002 presentations.
+	ReceiptHash string `json:"receipt,omitempty"`
+	// ReceiptExpiresAt is the authorizing receipt's expiry (RFC3339Nano UTC),
+	// bound into the cursor so a renewed or foreign receipt cannot continue
+	// the session (R-F).
+	ReceiptExpiresAt string `json:"receiptExpiresAt,omitempty"`
 }
 
 // diffSnapshotFingerprint binds a cursor to the exact database state it was
@@ -242,13 +259,15 @@ func decodeDiffCursor(raw string) (diffCursor, error) {
 // ValidateDiffCursor checks one opaque diff pagination token grant-
 // independently: an empty token is valid (no cursor), otherwise the token
 // must decode to a complete position AND carry the exact query identity
-// (presentation kind, application, source, target) it is presented against
-// — a cursor presented against a different endpoint or ordered pair is
-// rejected rather than paginating the wrong result set from a meaningless
-// position. The snapshot-fingerprint half of the binding is deliberately
-// NOT checked here: it requires recomputing the diff, which only happens
-// inside the authorized service call (a staleness answer must never be
-// reachable before authorization).
+// (presentation kind, application, source, target, order, namespace filter)
+// it is presented against — a cursor presented against a different endpoint,
+// ordered pair, sort direction, or namespace filter is rejected rather than
+// paginating the wrong result set from a meaningless position. The
+// snapshot-fingerprint half of the binding is deliberately NOT checked here:
+// it requires recomputing the diff, which only happens inside the authorized
+// service call (a staleness answer must never be reachable before
+// authorization). The receipt binding (R-F) is likewise verified inside the
+// authorized service call against the presented receipt.
 //
 // P2-009 round-1 F2 pattern: exported so the HTTP layer validates the
 // cursor BEFORE the authorization gate — a malformed or query-mismatched
@@ -266,9 +285,10 @@ func ValidateDiffCursor(raw, kind string, cmd DiffCommand) error {
 		return err
 	}
 	if cursor.Kind != kind || cursor.Application != cmd.ApplicationSlug ||
-		cursor.Source != cmd.SourceEnvironmentSlug || cursor.Target != cmd.TargetEnvironmentSlug {
+		cursor.Source != cmd.SourceEnvironmentSlug || cursor.Target != cmd.TargetEnvironmentSlug ||
+		cursor.Order != cmd.Order || cursor.NamespaceFilter != cmd.NamespaceSlug {
 		return newError(400, CodeInvalidArgument,
-			fmt.Errorf("cursor does not match this diff query (kind/application/source/target mismatch)"))
+			fmt.Errorf("cursor does not match this diff query (kind/application/source/target/order/namespace mismatch)"))
 	}
 	return nil
 }
@@ -360,19 +380,49 @@ func (s *Service) DiffSummary(ctx context.Context, actor Actor, cmd DiffCommand)
 	}, nil
 }
 
+// diffPageOptions carries the pagination context of one page request beyond
+// the diff itself: the deterministic sort direction (R-H: ""/"asc" ascending,
+// "desc" reverses the deterministic order), the namespace filter binding
+// (R-H), and the receipt identity binding of a receipt-bound review session
+// (R-F; empty for the receipt-less P4-002 presentations).
+type diffPageOptions struct {
+	Order           string
+	NamespaceFilter string
+	// ReceiptHash and ReceiptExpiresAt bind the next cursor to the
+	// authorizing receipt of a review session (R-F). Both empty for
+	// receipt-less sessions.
+	ReceiptHash      string
+	ReceiptExpiresAt string
+}
+
+// descending reports whether opts selects the reversed deterministic order.
+func (o diffPageOptions) descending() bool { return o.Order == "desc" }
+
 // paginateDiffValues slices one deterministic keyset page of the value-level
 // delta details out of one computed diff: the details arrive sorted by
 // (namespace, key, locale) ascending ASCII from the P4-001 computation, the
-// page continues strictly after the cursor position, and the next cursor
-// binds the query and the snapshot fingerprint so the next page continues the
-// SAME snapshot or is rejected. It is pure (no database state), so the P4-002
-// DiffValues presentation and the P4-003 preview issuance details page share
-// exactly one paging implementation.
-func paginateDiffValues(diff EnvironmentDiff, position *diffCursor, pageSize int) ([]domain.DiffValueDetail, string, error) {
+// page continues strictly after the cursor position in the requested
+// direction (R-H: order=desc reverses the deterministic pagination order),
+// and the next cursor binds the query, the snapshot fingerprint, and — for
+// receipt-bound sessions — the authorizing receipt identity and expiry (R-F)
+// so the next page continues the SAME snapshot under the SAME receipt or is
+// rejected. It is pure (no database state), so the P4-002 DiffValues
+// presentation, the P4-003 preview issuance details page, and the
+// receipt-bound review pages share exactly one paging implementation.
+func paginateDiffValues(diff EnvironmentDiff, position *diffCursor, pageSize int, opts diffPageOptions) ([]domain.DiffValueDetail, string, error) {
 	details := diff.Result.Values
+	if opts.descending() {
+		details = reversedValueDetails(details)
+	}
 	if position != nil {
 		start := sort.Search(len(details), func(i int) bool {
 			detail := details[i]
+			if opts.descending() {
+				// In the reversed order the page continues strictly after
+				// the position, i.e. at the first entry that sorts BEFORE
+				// the position in ascending terms.
+				return valueDetailLess(detail, *position)
+			}
 			if detail.NamespaceSlug != position.Namespace {
 				return detail.NamespaceSlug > position.Namespace
 			}
@@ -391,14 +441,110 @@ func paginateDiffValues(diff EnvironmentDiff, position *diffCursor, pageSize int
 	if len(details) > len(page) && len(page) > 0 {
 		last := page[len(page)-1]
 		encoded, err := encodeDiffCursor(diffCursor{
-			Kind:        DiffKindValues,
-			Application: diff.Application,
-			Source:      diff.SourceEnvironment,
-			Target:      diff.TargetEnvironment,
-			Snapshot:    diffSnapshotFingerprint(diff),
-			Namespace:   last.NamespaceSlug,
-			Key:         last.Key,
-			Locale:      last.Locale,
+			Kind:             DiffKindValues,
+			Application:      diff.Application,
+			Source:           diff.SourceEnvironment,
+			Target:           diff.TargetEnvironment,
+			Snapshot:         diffSnapshotFingerprint(diff),
+			Namespace:        last.NamespaceSlug,
+			Key:              last.Key,
+			Locale:           last.Locale,
+			Order:            opts.Order,
+			NamespaceFilter:  opts.NamespaceFilter,
+			ReceiptHash:      opts.ReceiptHash,
+			ReceiptExpiresAt: opts.ReceiptExpiresAt,
+		})
+		if err != nil {
+			return nil, "", newError(500, CodeInternalError, err)
+		}
+		nextCursor = encoded
+	}
+	return page, nextCursor, nil
+}
+
+// valueDetailLess reports whether detail sorts strictly before position in
+// ascending (namespace, key, locale) order.
+func valueDetailLess(detail domain.DiffValueDetail, position diffCursor) bool {
+	if detail.NamespaceSlug != position.Namespace {
+		return detail.NamespaceSlug < position.Namespace
+	}
+	if detail.Key != position.Key {
+		return detail.Key < position.Key
+	}
+	return detail.Locale < position.Locale
+}
+
+// reversedValueDetails returns a reversed copy of the ascending-sorted value
+// details for order=desc pagination (R-H).
+func reversedValueDetails(details []domain.DiffValueDetail) []domain.DiffValueDetail {
+	reversed := make([]domain.DiffValueDetail, len(details))
+	for i, detail := range details {
+		reversed[len(details)-1-i] = detail
+	}
+	return reversed
+}
+
+// reversedKeySummaries returns a reversed copy of the ascending-sorted key
+// summaries for order=desc pagination (R-H).
+func reversedKeySummaries(summaries []domain.DiffKeySummary) []domain.DiffKeySummary {
+	reversed := make([]domain.DiffKeySummary, len(summaries))
+	for i, summary := range summaries {
+		reversed[len(summaries)-1-i] = summary
+	}
+	return reversed
+}
+
+// keySummaryLess reports whether summary sorts strictly before position in
+// ascending (namespace, key) order.
+func keySummaryLess(summary domain.DiffKeySummary, position diffCursor) bool {
+	if summary.NamespaceSlug != position.Namespace {
+		return summary.NamespaceSlug < position.Namespace
+	}
+	return summary.Key < position.Key
+}
+
+// paginateDiffKeys slices one deterministic keyset page of the key-level
+// summaries out of one computed diff — the key-level counterpart of
+// paginateDiffValues, shared by the P4-002 DiffKeys presentation and the
+// receipt-bound review key pages (R-F), with the same order and receipt
+// binding semantics (R-H/R-F).
+func paginateDiffKeys(diff EnvironmentDiff, position *diffCursor, pageSize int, opts diffPageOptions) ([]domain.DiffKeySummary, string, error) {
+	summaries := diff.Result.Keys
+	if opts.descending() {
+		summaries = reversedKeySummaries(summaries)
+	}
+	if position != nil {
+		start := sort.Search(len(summaries), func(i int) bool {
+			summary := summaries[i]
+			if opts.descending() {
+				return keySummaryLess(summary, *position)
+			}
+			if summary.NamespaceSlug != position.Namespace {
+				return summary.NamespaceSlug > position.Namespace
+			}
+			return summary.Key > position.Key
+		})
+		summaries = summaries[start:]
+	}
+	page := summaries
+	if len(page) > pageSize {
+		page = page[:pageSize]
+	}
+	nextCursor := ""
+	if len(summaries) > len(page) && len(page) > 0 {
+		last := page[len(page)-1]
+		encoded, err := encodeDiffCursor(diffCursor{
+			Kind:             DiffKindKeys,
+			Application:      diff.Application,
+			Source:           diff.SourceEnvironment,
+			Target:           diff.TargetEnvironment,
+			Snapshot:         diffSnapshotFingerprint(diff),
+			Namespace:        last.NamespaceSlug,
+			Key:              last.Key,
+			Order:            opts.Order,
+			NamespaceFilter:  opts.NamespaceFilter,
+			ReceiptHash:      opts.ReceiptHash,
+			ReceiptExpiresAt: opts.ReceiptExpiresAt,
 		})
 		if err != nil {
 			return nil, "", newError(500, CodeInternalError, err)
@@ -421,7 +567,7 @@ func (s *Service) DiffValues(ctx context.Context, actor Actor, cmd DiffCommand, 
 	if err != nil {
 		return DiffValuePage{}, err
 	}
-	page, nextCursor, err := paginateDiffValues(diff, position, pageSize)
+	page, nextCursor, err := paginateDiffValues(diff, position, pageSize, diffPageOptions{Order: cmd.Order, NamespaceFilter: cmd.NamespaceSlug})
 	if err != nil {
 		return DiffValuePage{}, err
 	}
@@ -443,36 +589,9 @@ func (s *Service) DiffKeys(ctx context.Context, actor Actor, cmd DiffCommand, cu
 	if err != nil {
 		return DiffKeyPage{}, err
 	}
-	summaries := diff.Result.Keys
-	if position != nil {
-		start := sort.Search(len(summaries), func(i int) bool {
-			summary := summaries[i]
-			if summary.NamespaceSlug != position.Namespace {
-				return summary.NamespaceSlug > position.Namespace
-			}
-			return summary.Key > position.Key
-		})
-		summaries = summaries[start:]
-	}
-	page := summaries
-	if len(page) > pageSize {
-		page = page[:pageSize]
-	}
-	nextCursor := ""
-	if len(summaries) > len(page) && len(page) > 0 {
-		last := page[len(page)-1]
-		nextCursor, err = encodeDiffCursor(diffCursor{
-			Kind:        DiffKindKeys,
-			Application: diff.Application,
-			Source:      diff.SourceEnvironment,
-			Target:      diff.TargetEnvironment,
-			Snapshot:    diffSnapshotFingerprint(diff),
-			Namespace:   last.NamespaceSlug,
-			Key:         last.Key,
-		})
-		if err != nil {
-			return DiffKeyPage{}, newError(500, CodeInternalError, err)
-		}
+	page, nextCursor, err := paginateDiffKeys(diff, position, pageSize, diffPageOptions{Order: cmd.Order, NamespaceFilter: cmd.NamespaceSlug})
+	if err != nil {
+		return DiffKeyPage{}, err
 	}
 	return DiffKeyPage{
 		Keys:          page,

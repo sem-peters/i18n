@@ -38,10 +38,9 @@ type identityStack struct {
 	// receipts is the P4-003 opaque preview-receipt primitive, constructed
 	// here alongside the shared idempotency service so the API composition
 	// root (newAPIStack) wires it into the translations service and the
-	// retention janitor enforces receipt_records retention (P4-003 fix
-	// round, finding 5: no production code constructed receipts.Service, so
-	// the real server's preview/validate handlers returned 500 and
-	// receipt_records had no retention enforcement).
+	// retention janitor enforces receipt_records retention — without it the
+	// real server's preview/validate handlers fail closed and
+	// receipt_records would have no retention enforcement.
 	receipts *receipts.Service
 	logout   *identity.LogoutHandler
 	handler  http.Handler
@@ -293,11 +292,11 @@ func newIdentityStack(ctx context.Context, cfg config.Config, handle *contract.H
 	if err != nil {
 		return nil, fmt.Errorf("construct idempotency service: %w", err)
 	}
-	// P4-003 fix round (finding 5): the production composition root must
-	// construct the receipts primitive — the preview/validate handlers fail
-	// closed with a coded 500 without it. The receipt validity is the fixed
-	// 900 seconds (never configured); the record retention horizon comes from
-	// the configured idempotency retention at cleanup time.
+	// The production composition root must construct the receipts primitive —
+	// the preview/validate handlers fail closed with a coded 500 without it.
+	// The receipt validity is the fixed 900 seconds (never configured); the
+	// record retention horizon comes from the configured idempotency
+	// retention at cleanup time.
 	receiptService, err := receipts.NewService(handle, handle.Backend)
 	if err != nil {
 		return nil, fmt.Errorf("construct receipts service: %w", err)
@@ -316,8 +315,8 @@ func newIdentityStack(ctx context.Context, cfg config.Config, handle *contract.H
 	// logged and never stop the loop: a transient database error must not
 	// permanently disable hygiene. Expiry decisions never depend on the row
 	// being present (they derive from the ULID timestamp), so cleanup never
-	// makes an expired key executable or replayable again. P4-003 fix round
-	// (finding 5): the janitor also enforces receipt_records retention —
+	// makes an expired key executable or replayable again. The janitor also
+	// enforces receipt_records retention —
 	// receipt metadata is retained for the configured idempotency retention
 	// PAST its fixed 900-second validity (the cleanup horizon is now minus
 	// the retention), and validity decisions never depend on row presence, so
@@ -354,7 +353,7 @@ func newIdentityStack(ctx context.Context, cfg config.Config, handle *contract.H
 
 // runIdempotencyRetentionJanitor periodically deletes expired idempotency
 // records, logout replay proofs, and expired receipt records until ctx is
-// canceled (P2-001 review round 1, F3; P4-003 fix round, finding 5). It runs
+// canceled (P2-001 review round 1, F3). It runs
 // one cleanup immediately (boot time) and then on every interval tick,
 // mirroring the OIDC flow-state janitor pattern. Cleanup failures are
 // reported through onError (nil drops them) and never stop the loop. Expiry

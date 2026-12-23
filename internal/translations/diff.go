@@ -25,10 +25,22 @@ import (
 // SourceEnvironmentSlug → TargetEnvironmentSlug within one application. The
 // two environments must be distinct; cross-application diff is outside v1
 // and structurally impossible — the command names exactly one application.
+//
+// NamespaceSlug optionally narrows the diff scope to one namespace (the
+// registered DiffPreviewRequest namespaceSlug filter, coordinator ruling
+// R-H, recorded in ADR-0053): empty means the whole application (the P4-001
+// semantics every existing caller relies on). Order is the deterministic
+// pagination direction ("", "asc", or "desc"; empty and "asc" are the
+// ascending default) and binds pagination cursors to the query that issued
+// them.
 type DiffCommand struct {
 	ApplicationSlug       string
 	SourceEnvironmentSlug string
 	TargetEnvironmentSlug string
+	// NamespaceSlug narrows the diff to one namespace when non-empty (R-H).
+	NamespaceSlug string
+	// Order is the deterministic pagination direction: "", "asc", or "desc".
+	Order string
 }
 
 // EnvironmentDiff is the service's answer to one DiffCommand: the complete
@@ -65,6 +77,15 @@ type EnvironmentDiff struct {
 	// NOT cover the revision vectors: DFF-004 binds those separately, so a
 	// receipt can validate revisions and change set independently.
 	ChangeSetHash string
+	// SourceValueRevisions and TargetValueRevisions map one present value
+	// cell (namespace, key, locale — separated by NUL) to its per-value
+	// revision (TranslationValue.Version as a decimal string) on the
+	// respective side. Missing cells are absent from the maps and render as
+	// null on the wire (the registered DiffValueChange sourceValueRevision/
+	// targetValueRevision fields, coordinator ruling R-G, recorded in
+	// ADR-0053). They are read in the same snapshot as the diff rows.
+	SourceValueRevisions map[string]string
+	TargetValueRevisions map[string]string
 }
 
 // validateDiffCommand runs the grant-independent input validation every diff
@@ -93,10 +114,9 @@ func validateDiffCommand(actor Actor, cmd DiffCommand) error {
 // row and revision the pure computation and the P4-003 receipt binding need,
 // read inside ONE caller-owned transaction. Keeping the read phase in one
 // function guarantees the diff, the change-set hash, and every bound revision
-// describe a single database state (P4-003 fix round, finding 2: the former
-// PreviewDiff read the diff in one transaction and the per-namespace revisions
-// in a SECOND one, so a concurrent write could mix two states into one
-// receipt).
+// describe a single database state (the former PreviewDiff read the diff in
+// one transaction and the per-namespace revisions in a SECOND one, so a
+// concurrent write could mix two states into one receipt).
 type diffSnapshotRead struct {
 	structureRevision     int64
 	sourceContentRevision int64
@@ -124,10 +144,15 @@ type diffSnapshotRead struct {
 //
 // The caller owns the transaction and its isolation: DiffEnvironments passes
 // the read-only repeatable-read export snapshot; the P4-003 preview issuance
-// passes its one read-write repeatable-read transaction so the receipt
-// issuance commits through the same snapshot (P4-003 fix round, finding 2).
+// passes its own snapshot transaction so the receipt binding reads through
+// the same one-snapshot read phase.
 func (s *Service) readDiffSnapshotOn(ctx context.Context, tx *sql.Tx, application domain.Application, cmd DiffCommand) (diffSnapshotRead, error) {
 	var read diffSnapshotRead
+	// R-O (SEC-004): cancellation checks between the snapshot reads so a
+	// canceled request aborts early instead of paying the full read.
+	if err := ctx.Err(); err != nil {
+		return diffSnapshotRead{}, err
+	}
 	applications := domain.NewApplicationStore(tx, s.rebind, s.storeOpts...)
 	revisions, err := applications.Revisions(ctx, application.ID)
 	if err != nil {
@@ -157,23 +182,49 @@ func (s *Service) readDiffSnapshotOn(ctx context.Context, tx *sql.Tx, applicatio
 	}
 	read.locales = orderedLocales.Locales()
 	read.namespaces = namespaceSlugs.Slugs()
+	// R-H: the registered namespaceSlug filter narrows the diff scope to one
+	// namespace. The filter must name an existing namespace of the
+	// application — an unknown slug is a grant-independent 400, never a
+	// silently empty diff.
+	var namespaceFilter []string
+	if cmd.NamespaceSlug != "" {
+		found := false
+		for _, slug := range read.namespaces {
+			if slug == cmd.NamespaceSlug {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return diffSnapshotRead{}, newError(400, CodeInvalidArgument,
+				fmt.Errorf("namespace filter %q is not a namespace of application %q", cmd.NamespaceSlug, cmd.ApplicationSlug))
+		}
+		namespaceFilter = []string{cmd.NamespaceSlug}
+		read.namespaces = namespaceFilter
+	}
+	if err := ctx.Err(); err != nil {
+		return diffSnapshotRead{}, err
+	}
 	store := s.storeOn(tx)
-	read.sourceKeys, err = store.ListSnapshotKeys(ctx, application.ID, cmd.SourceEnvironmentSlug, nil)
+	read.sourceKeys, err = store.ListSnapshotKeys(ctx, application.ID, cmd.SourceEnvironmentSlug, namespaceFilter)
 	if err != nil {
 		status, code, _ := classifyDomainError(err)
 		return diffSnapshotRead{}, newError(status, code, err)
 	}
-	read.sourceValues, err = store.ListSnapshotValues(ctx, application.ID, cmd.SourceEnvironmentSlug, nil)
+	read.sourceValues, err = store.ListSnapshotValues(ctx, application.ID, cmd.SourceEnvironmentSlug, namespaceFilter)
 	if err != nil {
 		status, code, _ := classifyDomainError(err)
 		return diffSnapshotRead{}, newError(status, code, err)
 	}
-	read.targetKeys, err = store.ListSnapshotKeys(ctx, application.ID, cmd.TargetEnvironmentSlug, nil)
+	if err := ctx.Err(); err != nil {
+		return diffSnapshotRead{}, err
+	}
+	read.targetKeys, err = store.ListSnapshotKeys(ctx, application.ID, cmd.TargetEnvironmentSlug, namespaceFilter)
 	if err != nil {
 		status, code, _ := classifyDomainError(err)
 		return diffSnapshotRead{}, newError(status, code, err)
 	}
-	read.targetValues, err = store.ListSnapshotValues(ctx, application.ID, cmd.TargetEnvironmentSlug, nil)
+	read.targetValues, err = store.ListSnapshotValues(ctx, application.ID, cmd.TargetEnvironmentSlug, namespaceFilter)
 	if err != nil {
 		status, code, _ := classifyDomainError(err)
 		return diffSnapshotRead{}, newError(status, code, err)
@@ -185,8 +236,13 @@ func (s *Service) readDiffSnapshotOn(ctx context.Context, tx *sql.Tx, applicatio
 // the domain taxonomy computation, the export structure hash, the
 // EnvironmentDiff assembly, and the deterministic change-set hash. It runs on
 // already-read rows and holds no database state, so it produces byte-identical
-// output on both backends for identical inputs.
-func computeDiffFromSnapshot(application domain.Application, cmd DiffCommand, read diffSnapshotRead) (EnvironmentDiff, error) {
+// output on both backends for identical inputs. R-O (SEC-004): it honors
+// context cancellation so a canceled request aborts the O(K×L) computation
+// early.
+func computeDiffFromSnapshot(ctx context.Context, application domain.Application, cmd DiffCommand, read diffSnapshotRead) (EnvironmentDiff, error) {
+	if err := ctx.Err(); err != nil {
+		return EnvironmentDiff{}, err
+	}
 	result, err := domain.ComputeDiff(read.locales,
 		domain.DiffSide{EnvironmentSlug: cmd.SourceEnvironmentSlug, Keys: read.sourceKeys, Values: read.sourceValues},
 		domain.DiffSide{EnvironmentSlug: cmd.TargetEnvironmentSlug, Keys: read.targetKeys, Values: read.targetValues})
@@ -216,12 +272,35 @@ func computeDiffFromSnapshot(application domain.Application, cmd DiffCommand, re
 		Namespaces: read.namespaces,
 		Result:     result,
 	}
-	changeSetHash, err := computeChangeSetHash(diff)
+	// R-G: thread the per-value revisions of every present cell into the
+	// diff so the wire emission can render the registered DiffValueChange
+	// sourceValueRevision/targetValueRevision fields honestly (null when the
+	// side is missing).
+	diff.SourceValueRevisions = valueRevisionMap(read.sourceValues)
+	diff.TargetValueRevisions = valueRevisionMap(read.targetValues)
+	changeSetHash, err := computeChangeSetHash(ctx, diff)
 	if err != nil {
 		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute change-set hash: %w", err))
 	}
 	diff.ChangeSetHash = changeSetHash
 	return diff, nil
+}
+
+// ValueRevisionCellKey renders the map key of one value cell in
+// EnvironmentDiff.SourceValueRevisions / TargetValueRevisions (exported so
+// the HTTP layer renders the registered DiffValueChange revision fields).
+func ValueRevisionCellKey(namespace, key, locale string) string {
+	return namespace + "\x00" + key + "\x00" + locale
+}
+
+// valueRevisionMap maps every present value cell to its per-value revision
+// (decimal string) for the registered wire emission (R-G).
+func valueRevisionMap(values []domain.TranslationValue) map[string]string {
+	revisions := make(map[string]string, len(values))
+	for _, value := range values {
+		revisions[ValueRevisionCellKey(value.NamespaceSlug, value.Key, value.Locale)] = strconv.FormatInt(value.Version, 10)
+	}
+	return revisions
 }
 
 // DiffEnvironments computes the directional source → target diff of two
@@ -273,7 +352,7 @@ func (s *Service) DiffEnvironments(ctx context.Context, actor Actor, cmd DiffCom
 
 	// Pure computation after the commit: the repeatable-read snapshot is
 	// held only for the database reads, never for the O(K×L) comparison.
-	return computeDiffFromSnapshot(application, cmd, read)
+	return computeDiffFromSnapshot(ctx, application, cmd, read)
 }
 
 // computeChangeSetHash returns the deterministic change-set identity of one
@@ -288,10 +367,16 @@ func (s *Service) DiffEnvironments(ctx context.Context, actor Actor, cmd DiffCom
 // deliberately excluded (DFF-004 binds them separately into the receipt).
 // Because the encoding is canonical and every list is sorted by the domain
 // computation, both backends produce byte-identical documents and therefore
-// identical hashes for identical database states.
-func computeChangeSetHash(diff EnvironmentDiff) (string, error) {
+// identical hashes for identical database states. R-O (SEC-004): the encoding
+// loops honor context cancellation so a canceled request aborts early.
+func computeChangeSetHash(ctx context.Context, diff EnvironmentDiff) (string, error) {
 	values := make([]any, len(diff.Result.Values))
 	for i, detail := range diff.Result.Values {
+		if i%512 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
 		values[i] = canonical.Object{
 			"namespace": detail.NamespaceSlug,
 			"key":       detail.Key,
@@ -303,6 +388,11 @@ func computeChangeSetHash(diff EnvironmentDiff) (string, error) {
 	}
 	keys := make([]any, len(diff.Result.Keys))
 	for i, summary := range diff.Result.Keys {
+		if i%512 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
 		keys[i] = canonical.Object{
 			"namespace":       summary.NamespaceSlug,
 			"key":             summary.Key,

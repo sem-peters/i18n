@@ -1,9 +1,7 @@
 package translationapi
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"mime"
 	"net/http"
@@ -424,7 +422,7 @@ func (h *Handler) handleDiffExport(w http.ResponseWriter, r *http.Request) {
 	h.errors.writeCanonicalJSON(w, http.StatusOK, envelope)
 }
 
-// ---- P4-003 diff preview (fix round, finding 3) ----
+// ---- P4-003 diff preview and receipt-bound review session (ADR-0053) ----
 
 // previewQueryParams is the closed query-parameter set of the diff-preview
 // route: exactly the registered limit, cursor, and order parameters.
@@ -432,24 +430,230 @@ var previewQueryParams = map[string]bool{
 	"limit": true, "cursor": true, "order": true,
 }
 
+// reviewPageQueryParams is the closed query-parameter set of the
+// receipt-bound review page routes (R-F): the ordered pair, the optional
+// namespace filter, and the registered pagination parameters.
+var reviewPageQueryParams = map[string]bool{
+	"source": true, "target": true, "namespaceSlug": true, "limit": true, "cursor": true, "order": true,
+}
+
+// reviewExportQueryParams is the closed query-parameter set of the
+// receipt-bound full export route (R-F): the ordered pair and the optional
+// namespace filter.
+var reviewExportQueryParams = map[string]bool{
+	"source": true, "target": true, "namespaceSlug": true,
+}
+
 // maxPreviewBodyBytes bounds the diff-preview request body (the registered
 // DiffPreviewRequest shape is a small flat object).
 const maxPreviewBodyBytes = 4096
 
-// diffPreviewRequest is the registered DiffPreviewRequest body shape of the
-// diffs:preview route. The three revision fields are the OPTIONAL declared
-// review basis (verified inside the first-execution handler, after the
-// idempotency completed-record lookup); the optional namespaceSlug filter of
-// the registered skeleton is NOT implemented (the P4-001 diff is
-// whole-application) and is rejected rather than silently ignored — reported
-// to the coordinator as an OpenAPI gap.
-type diffPreviewRequest struct {
-	SourceEnvironmentSlug string `json:"sourceEnvironmentSlug"`
-	TargetEnvironmentSlug string `json:"targetEnvironmentSlug"`
-	SourceContentRevision string `json:"sourceContentRevision"`
-	TargetContentRevision string `json:"targetContentRevision"`
-	StructureRevision     string `json:"structureRevision"`
-	NamespaceSlug         string `json:"namespaceSlug"`
+// diffPreviewBody is the strictly decoded registered DiffPreviewRequest body.
+type diffPreviewBody struct {
+	sourceEnvironmentSlug string
+	targetEnvironmentSlug string
+	sourceContentRevision string
+	targetContentRevision string
+	structureRevision     string
+	namespaceSlug         string
+}
+
+// strictDecodeDiffPreviewRequest strictly parses and schema-validates the
+// registered DiffPreviewRequest body (coordinator ruling R-D, recorded in
+// ADR-0053) BEFORE any gate and before the idempotency lookup.
+// canonical.Parse applies the strict UTF-8/JSON syntax, duplicate-object-
+// name, surrogate, and safe-number checks (the x-api008-ordinary-json rule
+// of api/openapi/v1/openapi.json: "Duplicate object names, unknown fields,
+// invalid UTF-8 or surrogates, floating-point/exponent/negative-zero/unsafe
+// numbers, and repeated singleton query parameters are rejected before
+// idempotency lookup"), and the schema validation below enforces the
+// registered DiffPreviewRequest contract — additionalProperties:false
+// (unknown fields rejected), every field a JSON string, and the
+// registered-REQUIRED fields present, non-empty, and revision-shaped
+// (coordinator ruling R-G). Every rejection is the registered 400
+// validation_failed, grant-independent.
+func strictDecodeDiffPreviewRequest(raw []byte) (diffPreviewBody, bool) {
+	value, err := canonical.Parse(raw)
+	if err != nil {
+		return diffPreviewBody{}, false
+	}
+	object, ok := value.(canonical.Object)
+	if !ok {
+		return diffPreviewBody{}, false
+	}
+	var body diffPreviewBody
+	for name, field := range object {
+		text, ok := field.(string)
+		if !ok {
+			// Every registered field is a string; numbers, booleans, nulls,
+			// arrays, and nested objects are schema-invalid.
+			return diffPreviewBody{}, false
+		}
+		switch name {
+		case "sourceEnvironmentSlug":
+			body.sourceEnvironmentSlug = text
+		case "targetEnvironmentSlug":
+			body.targetEnvironmentSlug = text
+		case "sourceContentRevision":
+			body.sourceContentRevision = text
+		case "targetContentRevision":
+			body.targetContentRevision = text
+		case "structureRevision":
+			body.structureRevision = text
+		case "namespaceSlug":
+			body.namespaceSlug = text
+		default:
+			// additionalProperties: false — unknown fields are rejected.
+			return diffPreviewBody{}, false
+		}
+	}
+	// R-G: the registered-required fields are REQUIRED on the wire.
+	if body.sourceEnvironmentSlug == "" || body.targetEnvironmentSlug == "" ||
+		body.sourceContentRevision == "" || body.targetContentRevision == "" ||
+		body.structureRevision == "" {
+		return diffPreviewBody{}, false
+	}
+	for _, revision := range []string{body.sourceContentRevision, body.targetContentRevision, body.structureRevision} {
+		if len(revision) > 20 || !revisionPattern.MatchString(revision) {
+			return diffPreviewBody{}, false
+		}
+	}
+	return body, true
+}
+
+// diffChangeTypeWire maps the domain taxonomy classification onto the
+// registered DiffDetail/DiffValueChange changeType enum (R-G).
+func diffChangeTypeWire(change domain.DiffChange) string {
+	switch change {
+	case domain.DiffCreated:
+		return "creation"
+	case domain.DiffDeleted:
+		return "deletion"
+	case domain.DiffModified:
+		return "modification"
+	default:
+		return "unchanged"
+	}
+}
+
+// diffSummaryWire renders the registered DiffSummary shape (R-G): the
+// key-level taxonomy counts under the registered field names — creations,
+// deletions, modifications, unchanged (additionalProperties:false respected:
+// exactly these four fields).
+func diffSummaryWire(result domain.DiffResult) map[string]any {
+	return map[string]any{
+		"creations":     result.CreatedKeys,
+		"deletions":     result.DeletedKeys,
+		"modifications": result.ModifiedKeys,
+		"unchanged":     result.UnchangedKeys,
+	}
+}
+
+// diffValueRevisionWire renders one side's registered DiffValueChange
+// revision field (R-G): the per-value revision decimal string when the side
+// is present, null when the cell is missing (missing versus empty stays
+// distinct, DOM-009).
+func diffValueRevisionWire(revisions map[string]string, detail domain.DiffValueDetail, state domain.DiffValueState) any {
+	if !state.Present {
+		return nil
+	}
+	if revision, ok := revisions[translations.ValueRevisionCellKey(detail.NamespaceSlug, detail.Key, detail.Locale)]; ok {
+		return revision
+	}
+	return nil
+}
+
+// diffDetailsWire groups one page of value-level delta cells into the
+// registered DiffDetail shape (R-G): one entry per key carrying its
+// namespaceSlug, translationKey, key-level changeType, and its value changes
+// under the registered DiffValueChange field names. Cells of one key that
+// span a page boundary appear in each page's group; the client reassembles
+// them by (namespaceSlug, translationKey).
+func diffDetailsWire(diff translations.EnvironmentDiff, details []domain.DiffValueDetail) []any {
+	keyChange := make(map[string]domain.DiffChange, len(diff.Result.Keys))
+	for _, summary := range diff.Result.Keys {
+		keyChange[summary.NamespaceSlug+"\x00"+summary.Key] = summary.Change
+	}
+	out := make([]any, 0, len(details))
+	for i := 0; i < len(details); {
+		j := i
+		for j < len(details) && details[j].NamespaceSlug == details[i].NamespaceSlug && details[j].Key == details[i].Key {
+			j++
+		}
+		values := make([]any, 0, j-i)
+		for _, detail := range details[i:j] {
+			values = append(values, map[string]any{
+				"locale":              detail.Locale,
+				"changeType":          diffChangeTypeWire(detail.Change),
+				"sourceValue":         diffValueStateWire(detail.Source),
+				"targetValue":         diffValueStateWire(detail.Target),
+				"sourceValueRevision": diffValueRevisionWire(diff.SourceValueRevisions, detail, detail.Source),
+				"targetValueRevision": diffValueRevisionWire(diff.TargetValueRevisions, detail, detail.Target),
+			})
+		}
+		namespace, key := details[i].NamespaceSlug, details[i].Key
+		out = append(out, map[string]any{
+			"namespaceSlug":  namespace,
+			"translationKey": key,
+			"changeType":     diffChangeTypeWire(keyChange[namespace+"\x00"+key]),
+			"values":         values,
+		})
+		i = j
+	}
+	return out
+}
+
+// diffReviewKeySummaryWire renders one key-level summary under the
+// registered review key-summary field names (R-G/R-F).
+func diffReviewKeySummaryWire(summary domain.DiffKeySummary) map[string]any {
+	return map[string]any{
+		"namespaceSlug":   summary.NamespaceSlug,
+		"translationKey":  summary.Key,
+		"changeType":      diffChangeTypeWire(summary.Change),
+		"createdValues":   summary.CreatedValues,
+		"modifiedValues":  summary.ModifiedValues,
+		"deletedValues":   summary.DeletedValues,
+		"missingValues":   summary.MissingValues,
+		"unchangedValues": summary.UnchangedValues,
+	}
+}
+
+// acquirePreviewControls runs the R-O (SEC-004) overload gates shared by the
+// preview route and the receipt-bound review routes: the P3-008 export
+// concurrency semaphore is acquired FIRST (before validation) so a saturated
+// server sheds load immediately with 503 overloaded + Retry-After, and the
+// configured export timeout bounds the whole handler invocation. It returns
+// the (possibly deadline-bound) request and a release function.
+func (h *Handler) acquirePreviewControls(w http.ResponseWriter, r *http.Request) (*http.Request, func(), bool) {
+	if h.exportSemaphore != nil {
+		if !h.exportSemaphore.Acquire() {
+			h.errors.write(w, http.StatusServiceUnavailable, CodeOverloaded, staticMessage(CodeOverloaded), true, h.effectiveRetryAfterSeconds())
+			return r, func() {}, false
+		}
+	}
+	release := func() {
+		if h.exportSemaphore != nil {
+			h.exportSemaphore.Release()
+		}
+	}
+	if h.exportTimeout > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), h.exportTimeout)
+		return r.WithContext(ctx), func() { cancel(); release() }, true
+	}
+	return r, release, true
+}
+
+// checkPreviewRateLimit runs the R-O per-subject rate bucket after
+// authorization (the subject is only known then) and before any storage
+// access; an exhausted bucket answers 429 rate_limited + Retry-After.
+func (h *Handler) checkPreviewRateLimit(w http.ResponseWriter, actor translations.Actor) bool {
+	if h.exportRateLimit != nil {
+		if !h.exportRateLimit.Allow(actor.Subject.String()) {
+			h.errors.write(w, http.StatusTooManyRequests, CodeRateLimited, staticMessage(CodeRateLimited), true, h.effectiveRetryAfterSeconds())
+			return false
+		}
+	}
+	return true
 }
 
 // handleDiffPreview serves POST on RouteDiffPreview (OpenAPI operationId
@@ -458,20 +662,28 @@ type diffPreviewRequest struct {
 // opaque receipt under ONE snapshot identity (DFF-004, API-008).
 //
 // All input validation — the closed query set, the media type, the bounded
-// strict body decode, the slug shapes, the DFF-001 distinctness rule, the
-// revision shapes, and the cursor shape — runs BEFORE any gate so malformed
+// STRICT body decode (R-D: duplicate names, invalid UTF-8, surrogates,
+// unknown fields, and missing/empty required revision fields are rejected
+// before the idempotency lookup), the slug shapes, the DFF-001 distinctness
+// rule, the revision shapes, the order value, and the cursor shape plus query
+// binding (R-N: BEFORE authorization) — runs before any gate so malformed
 // input answers 400 validation_failed for every caller (ADR-0030 round-1 F1).
 // Authorization is the diff gate (content.read at whole-environment scope on
 // BOTH sides, fail-closed). The wire answer follows the registered
-// DiffPreviewResult response contract: a committed first execution renders
-// the diff-preview document (schemaVersion, kind, receipt, issuedAt,
-// expiresAt, validitySeconds, the bound revisions, changeSetHash, summary,
-// details, nextCursor) with Idempotency-Replayed: false; a completed replay
-// renders the idempotent-replay-v1 envelope with the original status and the
-// bounded non-secret summary — never the raw receipt token; a recorded
-// first-execution failure renders the structured error envelope with
-// Idempotency-Replayed: false.
+// DiffPreview response contract (R-G): a committed first execution renders
+// the diff-preview document with the registered DiffSummary/DiffDetail
+// shapes; a completed replay renders the idempotent-replay-v1 envelope with
+// the original status and the bounded non-secret summary — never the raw
+// receipt token; a recorded first-execution failure renders the structured
+// error envelope with Idempotency-Replayed: false. A cursor continuation
+// REQUIREs the X-I18N-Receipt capability of the review session (R-F).
 func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
+	var ok bool
+	r, release, ok := h.acquirePreviewControls(w, r)
+	if !ok {
+		return
+	}
+	defer release()
 	query := r.URL.Query()
 	for name, values := range query {
 		if !previewQueryParams[name] || len(values) > 1 || values[0] == "" {
@@ -480,7 +692,9 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	limit := 0
+	limitSet := false
 	if raw := query.Get("limit"); raw != "" {
+		limitSet = true
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 0 || parsed > translations.MaxDiffPageSize {
 			h.writeValidationError(w)
@@ -488,10 +702,8 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
-	// Only the deterministic ascending order is implemented; any other
-	// registered enum value is a malformed request for this surface, never a
-	// silently re-ordered page.
-	if order := query.Get("order"); order != "" && order != "asc" {
+	order := query.Get("order")
+	if order != "" && order != "asc" && order != "desc" {
 		h.writeValidationError(w)
 		return
 	}
@@ -507,59 +719,59 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 		h.writeValidationError(w)
 		return
 	}
-	var body diffPreviewRequest
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&body); err != nil {
-		h.writeValidationError(w)
-		return
-	}
-	// Exactly one JSON value: trailing data is a malformed request.
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+	// R-D: strict decode and schema validation BEFORE any gate and before
+	// the idempotency lookup.
+	body, ok := strictDecodeDiffPreviewRequest(raw)
+	if !ok {
 		h.writeValidationError(w)
 		return
 	}
 	if domain.ValidateSlug(r.PathValue("applicationSlug")) != nil ||
-		domain.ValidateSlug(body.SourceEnvironmentSlug) != nil ||
-		domain.ValidateSlug(body.TargetEnvironmentSlug) != nil ||
-		body.SourceEnvironmentSlug == body.TargetEnvironmentSlug {
+		domain.ValidateSlug(body.sourceEnvironmentSlug) != nil ||
+		domain.ValidateSlug(body.targetEnvironmentSlug) != nil ||
+		body.sourceEnvironmentSlug == body.targetEnvironmentSlug {
 		h.writeValidationError(w)
 		return
 	}
-	if body.NamespaceSlug != "" {
-		// The optional namespace filter of the registered request skeleton
-		// is not implemented; reject rather than silently ignore it.
+	if body.namespaceSlug != "" && domain.ValidateSlug(body.namespaceSlug) != nil {
 		h.writeValidationError(w)
 		return
 	}
-	for _, revision := range []string{body.SourceContentRevision, body.TargetContentRevision, body.StructureRevision} {
-		if revision != "" {
-			if _, err := strconv.ParseUint(revision, 10, 64); err != nil {
-				h.writeValidationError(w)
-				return
-			}
-		}
-	}
-
 	cmd := translations.DiffCommand{
 		ApplicationSlug:       r.PathValue("applicationSlug"),
-		SourceEnvironmentSlug: body.SourceEnvironmentSlug,
-		TargetEnvironmentSlug: body.TargetEnvironmentSlug,
+		SourceEnvironmentSlug: body.sourceEnvironmentSlug,
+		TargetEnvironmentSlug: body.targetEnvironmentSlug,
+		NamespaceSlug:         body.namespaceSlug,
+		Order:                 order,
+	}
+	// R-N: cursor validation BEFORE authorization — a malformed or foreign
+	// cursor answers 400 for every caller, never a grant-dependent 403/404.
+	if err := translations.ValidateDiffCursor(cursor, translations.DiffKindValues, cmd); err != nil {
+		h.writeValidationError(w)
+		return
 	}
 	req := &diffRequest{cmd: cmd}
 	if !h.resolveAndAuthorizeDiff(w, r, req) {
+		return
+	}
+	// R-O: per-subject rate limit after authorization, before storage access.
+	if !h.checkPreviewRateLimit(w, req.actor) {
 		return
 	}
 	result, err := h.service.PreviewDiff(req.ctx, req.actor, translations.PreviewDiffCommand{
 		ApplicationSlug:               cmd.ApplicationSlug,
 		SourceEnvironmentSlug:         cmd.SourceEnvironmentSlug,
 		TargetEnvironmentSlug:         cmd.TargetEnvironmentSlug,
+		NamespaceSlug:                 body.namespaceSlug,
+		Order:                         order,
 		IdempotencyKey:                r.Header.Get("Idempotency-Key"),
-		ExpectedSourceContentRevision: body.SourceContentRevision,
-		ExpectedTargetContentRevision: body.TargetContentRevision,
-		ExpectedStructureRevision:     body.StructureRevision,
+		ExpectedSourceContentRevision: body.sourceContentRevision,
+		ExpectedTargetContentRevision: body.targetContentRevision,
+		ExpectedStructureRevision:     body.structureRevision,
 		Limit:                         limit,
+		LimitSet:                      limitSet,
 		Cursor:                        cursor,
+		ReceiptToken:                  r.Header.Get("X-I18N-Receipt"),
 	})
 	if err != nil {
 		h.writeServiceError(w, err)
@@ -569,8 +781,8 @@ func (h *Handler) handleDiffPreview(w http.ResponseWriter, r *http.Request) {
 }
 
 // writePreviewOutcome renders one preview outcome per the registered
-// DiffPreviewResult response contract (first execution, recorded failure, or
-// replay).
+// DiffPreview response contract (R-G: the registered DiffSummary/DiffDetail
+// shapes; first execution, recorded failure, or replay).
 func (h *Handler) writePreviewOutcome(w http.ResponseWriter, result translations.PreviewDiffResult) {
 	if result.Replayed {
 		h.writePreviewReplayEnvelope(w, result)
@@ -585,10 +797,6 @@ func (h *Handler) writePreviewOutcome(w http.ResponseWriter, result translations
 		return
 	}
 	diff := result.Diff
-	items := make([]any, 0, len(result.Details))
-	for _, detail := range result.Details {
-		items = append(items, diffValueDetailObject(detail))
-	}
 	var nextCursor any
 	if result.NextCursor != "" {
 		nextCursor = result.NextCursor
@@ -604,8 +812,8 @@ func (h *Handler) writePreviewOutcome(w http.ResponseWriter, result translations
 		"targetContentRevision": diff.TargetVector.ContentRevision,
 		"structureRevision":     diff.TargetVector.StructureRevision,
 		"changeSetHash":         diff.ChangeSetHash,
-		"summary":               diffCountsObject(diff.Result),
-		"details":               items,
+		"summary":               diffSummaryWire(diff.Result),
+		"details":               diffDetailsWire(diff, result.Details),
 		"nextCursor":            nextCursor,
 	}
 	setReplayHeaders(w, false, result.Record)
@@ -651,4 +859,240 @@ func (h *Handler) writePreviewReplayEnvelope(w http.ResponseWriter, result trans
 		envelope["failure"] = failure
 	}
 	h.errors.writeCanonicalJSON(w, result.Status, envelope)
+}
+
+// ---- receipt-bound review presentation routes (coordinator ruling R-F) ----
+
+// parseReviewQuery extracts and validates the closed query set of one
+// receipt-bound review request (grant-independent 400 before any gate): the
+// ordered pair (source, target — required, distinct, valid slugs), the
+// optional namespaceSlug filter, and on the page routes limit/cursor/order.
+// R-N: the cursor shape plus query binding is validated here, BEFORE
+// authorization.
+func (h *Handler) parseReviewQuery(w http.ResponseWriter, r *http.Request, paged bool) (translations.DiffCommand, string, int, bool) {
+	allowed := reviewExportQueryParams
+	if paged {
+		allowed = reviewPageQueryParams
+	}
+	query := r.URL.Query()
+	for name, values := range query {
+		if !allowed[name] || len(values) > 1 || values[0] == "" {
+			h.writeValidationError(w)
+			return translations.DiffCommand{}, "", 0, false
+		}
+	}
+	cmd := translations.DiffCommand{
+		ApplicationSlug:       r.PathValue("applicationSlug"),
+		SourceEnvironmentSlug: query.Get("source"),
+		TargetEnvironmentSlug: query.Get("target"),
+		NamespaceSlug:         query.Get("namespaceSlug"),
+		Order:                 query.Get("order"),
+	}
+	if domain.ValidateSlug(cmd.ApplicationSlug) != nil ||
+		domain.ValidateSlug(cmd.SourceEnvironmentSlug) != nil ||
+		domain.ValidateSlug(cmd.TargetEnvironmentSlug) != nil ||
+		cmd.SourceEnvironmentSlug == cmd.TargetEnvironmentSlug {
+		h.writeValidationError(w)
+		return translations.DiffCommand{}, "", 0, false
+	}
+	if cmd.NamespaceSlug != "" && domain.ValidateSlug(cmd.NamespaceSlug) != nil {
+		h.writeValidationError(w)
+		return translations.DiffCommand{}, "", 0, false
+	}
+	if cmd.Order != "" && cmd.Order != "asc" && cmd.Order != "desc" {
+		h.writeValidationError(w)
+		return translations.DiffCommand{}, "", 0, false
+	}
+	cursor := query.Get("cursor")
+	limit := 0
+	if raw := query.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 || parsed > translations.MaxDiffPageSize {
+			h.writeValidationError(w)
+			return translations.DiffCommand{}, "", 0, false
+		}
+		limit = parsed
+	}
+	return cmd, cursor, limit, true
+}
+
+// reviewRequestCommand assembles the service command of one receipt-bound
+// review request, carrying the REQUIRED X-I18N-Receipt capability (R-F).
+func reviewRequestCommand(cmd translations.DiffCommand, cursor string, limit int, r *http.Request) translations.PreviewReviewCommand {
+	return translations.PreviewReviewCommand{
+		ApplicationSlug:       cmd.ApplicationSlug,
+		SourceEnvironmentSlug: cmd.SourceEnvironmentSlug,
+		TargetEnvironmentSlug: cmd.TargetEnvironmentSlug,
+		NamespaceSlug:         cmd.NamespaceSlug,
+		Order:                 cmd.Order,
+		Limit:                 limit,
+		Cursor:                cursor,
+		ReceiptToken:          r.Header.Get("X-I18N-Receipt"),
+	}
+}
+
+// writeReviewSnapshotIdentity adds the bound-snapshot identity fields shared
+// by every receipt-bound review response (R-F): the revisions and change-set
+// hash of the snapshot the receipt check proved current.
+func writeReviewSnapshotIdentity(envelope map[string]any, diff translations.EnvironmentDiff) {
+	envelope["sourceContentRevision"] = diff.SourceVector.ContentRevision
+	envelope["targetContentRevision"] = diff.TargetVector.ContentRevision
+	envelope["structureRevision"] = diff.TargetVector.StructureRevision
+	envelope["changeSetHash"] = diff.ChangeSetHash
+}
+
+// handlePreviewDiffValues serves GET on RouteDiffPreviewValues (OpenAPI
+// operationId previewDiffValues): one receipt-bound paginated page of the
+// value-level delta details of the review session (R-F).
+func (h *Handler) handlePreviewDiffValues(w http.ResponseWriter, r *http.Request) {
+	h.handleReviewPage(w, r, translations.DiffKindValues)
+}
+
+// handlePreviewDiffKeys serves GET on RouteDiffPreviewKeys (OpenAPI
+// operationId previewDiffKeys): one receipt-bound paginated page of the
+// key-level summaries of the review session (R-F).
+func (h *Handler) handlePreviewDiffKeys(w http.ResponseWriter, r *http.Request) {
+	h.handleReviewPage(w, r, translations.DiffKindKeys)
+}
+
+// handleReviewPage runs one receipt-bound review page request end to end
+// (R-F): the R-O overload controls, grant-independent validation with the
+// cursor validated BEFORE authorization (R-N), the diff-gate authorization,
+// the per-subject rate bucket, and the service read that REQUIREs the
+// X-I18N-Receipt capability, validates it read-only via Check (enforcing the
+// fixed 15-minute window — expired → 409 receipt_expired), and paginates
+// within the receipt's bound snapshot (the cursor binds the receipt identity
+// and expiry).
+func (h *Handler) handleReviewPage(w http.ResponseWriter, r *http.Request, kind string) {
+	var ok bool
+	r, release, ok := h.acquirePreviewControls(w, r)
+	if !ok {
+		return
+	}
+	defer release()
+	if !h.requireNoRequestBody(w, r) {
+		return
+	}
+	cmd, cursor, limit, ok := h.parseReviewQuery(w, r, true)
+	if !ok {
+		return
+	}
+	// R-N: cursor validation BEFORE authorization.
+	if err := translations.ValidateDiffCursor(cursor, kind, cmd); err != nil {
+		h.writeValidationError(w)
+		return
+	}
+	req := &diffRequest{cmd: cmd}
+	if !h.resolveAndAuthorizeDiff(w, r, req) {
+		return
+	}
+	if !h.checkPreviewRateLimit(w, req.actor) {
+		return
+	}
+	reviewCmd := reviewRequestCommand(cmd, cursor, limit, r)
+	if kind == translations.DiffKindValues {
+		page, err := h.service.PreviewDiffValues(req.ctx, req.actor, reviewCmd)
+		if err != nil {
+			h.writeServiceError(w, err)
+			return
+		}
+		var nextCursor any
+		if page.NextCursor != "" {
+			nextCursor = page.NextCursor
+		}
+		envelope := map[string]any{
+			"schemaVersion": 1,
+			"kind":          "diff-preview-value-page",
+			"application":   cmd.ApplicationSlug,
+			"source":        cmd.SourceEnvironmentSlug,
+			"target":        cmd.TargetEnvironmentSlug,
+			"items":         diffDetailsWire(page.Diff, page.Values),
+			"nextCursor":    nextCursor,
+		}
+		if cmd.NamespaceSlug != "" {
+			envelope["namespaceSlug"] = cmd.NamespaceSlug
+		}
+		writeReviewSnapshotIdentity(envelope, page.Diff)
+		h.errors.writeCanonicalJSON(w, http.StatusOK, envelope)
+		return
+	}
+	page, err := h.service.PreviewDiffKeys(req.ctx, req.actor, reviewCmd)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	items := make([]any, 0, len(page.Keys))
+	for _, summary := range page.Keys {
+		items = append(items, diffReviewKeySummaryWire(summary))
+	}
+	var nextCursor any
+	if page.NextCursor != "" {
+		nextCursor = page.NextCursor
+	}
+	envelope := map[string]any{
+		"schemaVersion": 1,
+		"kind":          "diff-preview-key-page",
+		"application":   cmd.ApplicationSlug,
+		"source":        cmd.SourceEnvironmentSlug,
+		"target":        cmd.TargetEnvironmentSlug,
+		"items":         items,
+		"nextCursor":    nextCursor,
+	}
+	if cmd.NamespaceSlug != "" {
+		envelope["namespaceSlug"] = cmd.NamespaceSlug
+	}
+	writeReviewSnapshotIdentity(envelope, page.Diff)
+	h.errors.writeCanonicalJSON(w, http.StatusOK, envelope)
+}
+
+// handlePreviewDiffExport serves GET on RouteDiffPreviewExport (OpenAPI
+// operationId previewDiffExport): the receipt-bound FULL diff export of the
+// review session (R-F) — the full-export-with-receipt presentation. The
+// X-I18N-Receipt capability is REQUIRED, validated read-only via Check with
+// the fixed 15-minute window enforced, and the export renders the receipt's
+// bound snapshot.
+func (h *Handler) handlePreviewDiffExport(w http.ResponseWriter, r *http.Request) {
+	var ok bool
+	r, release, ok := h.acquirePreviewControls(w, r)
+	if !ok {
+		return
+	}
+	defer release()
+	if !h.requireNoRequestBody(w, r) {
+		return
+	}
+	cmd, _, _, ok := h.parseReviewQuery(w, r, false)
+	if !ok {
+		return
+	}
+	req := &diffRequest{cmd: cmd}
+	if !h.resolveAndAuthorizeDiff(w, r, req) {
+		return
+	}
+	if !h.checkPreviewRateLimit(w, req.actor) {
+		return
+	}
+	diff, err := h.service.PreviewDiffExport(req.ctx, req.actor, reviewRequestCommand(cmd, "", 0, r))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	keys := make([]any, 0, len(diff.Result.Keys))
+	for _, summary := range diff.Result.Keys {
+		keys = append(keys, diffReviewKeySummaryWire(summary))
+	}
+	envelope := map[string]any{
+		"schemaVersion": 1,
+		"kind":          "diff-preview-export",
+		"application":   diff.Application,
+		"source":        diff.SourceEnvironment,
+		"target":        diff.TargetEnvironment,
+		"locales":       diff.Locales,
+		"namespaces":    diff.Namespaces,
+		"summary":       diffSummaryWire(diff.Result),
+		"details":       diffDetailsWire(diff, diff.Result.Values),
+		"keys":          keys,
+	}
+	writeReviewSnapshotIdentity(envelope, diff)
+	h.errors.writeCanonicalJSON(w, http.StatusOK, envelope)
 }

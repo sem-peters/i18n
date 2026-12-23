@@ -203,9 +203,9 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 		Environments: environmentStore,
 		Engine:       engine,
 		Idempotency:  idStack.idempotency,
-		// P4-003 fix round (finding 5): wire the receipts primitive
-		// constructed by the identity stack — without it the production
-		// preview/validate handlers fail closed with a coded 500.
+		// Wire the receipts primitive constructed by the identity stack —
+		// without it the production preview/validate handlers fail closed
+		// with a coded 500.
 		Receipts:      idStack.receipts,
 		Audit:         translationBridge,
 		SnapshotFiles: snapshotManager,

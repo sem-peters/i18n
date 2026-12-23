@@ -36,12 +36,11 @@ const (
 	helperEnv  = "I18N_CONFORMANCE_TEST_HELPER"
 	backendEnv = "I18N_CONFORMANCE_BACKEND"
 	testName   = "TestSecuritySuite"
-	// P4-003 fix round (finding 9): the leg's go test runs with the race
-	// detector and a bounded timeout, so a data race fails the leg and a
-	// hung suite fails within a bound instead of blocking the verification
-	// forever. The conformance wrapper scripts export the same flags through
-	// GOFLAGS for the conformance adapter (cmd/conformance owns its own
-	// command line).
+	// The leg's go test runs with the race detector and a bounded timeout,
+	// so a data race fails the leg and a hung suite fails within a bound
+	// instead of blocking the verification forever. The conformance wrapper
+	// scripts export the same flags through GOFLAGS for the conformance
+	// adapter (cmd/conformance owns its own command line).
 	legTestRace    = "-race"
 	legTestTimeout = "20m"
 	testCommand    = "go test -race -timeout 20m -json -count=1 -run ^TestSecuritySuite$ ./cmd/securitysuite"
@@ -70,10 +69,9 @@ type legOutcome struct {
 	result legResult
 	events []testEvent
 	// rawEvents are the raw go test JSON events, retained for the exact
-	// case-evidence validation (P4-003 fix round, finding 10:
-	// conformance.ValidateRawCaseEvents rejects missing, duplicate,
-	// unexpected, or other-backend case evidence — the process-level
-	// evaluateLeg alone only required ONE passing case event).
+	// case-evidence validation: conformance.ValidateRawCaseEvents rejects
+	// missing, duplicate, unexpected, or other-backend case evidence — the
+	// process-level evaluateLeg alone only required ONE passing case event.
 	rawEvents []json.RawMessage
 	exitCode  int
 	parseErr  error
@@ -341,20 +339,17 @@ func evaluateLeg(outcome legOutcome, backend string) (bool, string, string) {
 }
 
 // evaluateLegWithCaseEvidence combines the process-level leg evaluation with
-// the exact case-evidence completeness check (P4-003 fix round, finding 10 —
-// the mirror of cmd/conformance's evaluateLegWithCaseEvidence). evaluateLeg
-// only required that SOME case passed; conformance.ValidateRawCaseEvents
-// additionally requires that EVERY expected case passed exactly once for this
-// backend, rejecting missing, unexpected, duplicate, or other-backend case
-// evidence. Previously the security wrapper delegated to an adapter that
-// required only one passing case event and never called
-// ValidateRawCaseEvents, so missing/duplicate/unexpected diff_receipts cases
-// were not rejected.
+// the exact case-evidence completeness check (the mirror of
+// cmd/conformance's evaluateLegWithCaseEvidence). evaluateLeg only requires
+// that SOME case passed; conformance.ValidateRawCaseEvents additionally
+// requires that EVERY expected case passed exactly once for this backend,
+// rejecting missing, unexpected, duplicate, or other-backend case evidence.
 //
-// The two checks live in one function so the wiring has teeth: a
-// command-level test feeds an outcome whose process leg passed but whose case
-// evidence is incomplete and asserts the combined evaluation fails. Deleting
-// the case-evidence check from this function flips that test red.
+// The two checks live in one function so the wiring has teeth: the
+// command-level tests in main_test.go feed an outcome whose process leg
+// passed but whose case evidence is incomplete and assert the combined
+// evaluation fails. Deleting the case-evidence check from this function flips
+// those tests red.
 func evaluateLegWithCaseEvidence(outcome legOutcome, backend string, suite conformance.Suite) (bool, string, string) {
 	passed, code, message := evaluateLeg(outcome, backend)
 	if !passed {

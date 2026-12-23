@@ -209,8 +209,8 @@ func TestPreviewDiffIssuesBoundReceipt(t *testing.T) {
 			// The binding carries exactly the DFF-004 set, consistent with
 			// the diff and independent revision reads.
 			binding := record.Binding
-			if binding.Operation != receipts.OperationDiffPreview {
-				t.Errorf("operation = %q, want %q", binding.Operation, receipts.OperationDiffPreview)
+			if binding.Operation != receipts.OperationPreviewDiff {
+				t.Errorf("operation = %q, want %q", binding.Operation, receipts.OperationPreviewDiff)
 			}
 			if binding.ApplicationSlug != application.Slug || binding.TargetEnvironment != "prod" || binding.SourceEnvironment != "dev" {
 				t.Errorf("identity binding = %q/%q→%q", binding.ApplicationSlug, binding.SourceEnvironment, binding.TargetEnvironment)
@@ -268,15 +268,15 @@ func TestPreviewDiffCopyPreviewBindsApplyCopy(t *testing.T) {
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
-				Operation:             receipts.OperationApplyCopy,
+				Operation:             receipts.OperationApplyPreviousCopy,
 				IdempotencyKey:        nextPreviewKey(t, fixture),
 			})
 			if err != nil {
 				t.Fatalf("PreviewDiff: %v", err)
 			}
 			binding := result.Receipt.Record.Binding
-			if binding.Operation != receipts.OperationApplyCopy {
-				t.Errorf("operation = %q, want %q", binding.Operation, receipts.OperationApplyCopy)
+			if binding.Operation != receipts.OperationApplyPreviousCopy {
+				t.Errorf("operation = %q, want %q", binding.Operation, receipts.OperationApplyPreviousCopy)
 			}
 			if binding.SourceEnvironment != "dev" || binding.SourceContentRevision == "" {
 				t.Errorf("copy receipt must bind the source: %+v", binding)
@@ -312,10 +312,10 @@ func TestPreviewDiffRejectsInvalidOperations(t *testing.T) {
 				wantCode  string
 			}{
 				{"exact-replace preview is P4-007 scope", receipts.OperationApplyExactReplace, "sha256:" + strings.Repeat("b", 64), CodeInvalidArgument},
-				{"preview request operationId previewCopy", receipts.OperationPreviewCopy, "", CodeInvalidArgument},
+				{"preview request operationId previewCopy", receipts.OperationPreviewPreviousCopy, "", CodeInvalidArgument},
 				{"preview request operationId previewExactReplace", receipts.OperationPreviewExactReplace, "", CodeInvalidArgument},
 				{"unknown operation", "applyExactReplce", "", CodeInvalidArgument},
-				{"desired-payload hash on a diff receipt", receipts.OperationDiffPreview, "sha256:" + strings.Repeat("b", 64), "validation_failed"},
+				{"desired-payload hash on a diff receipt", receipts.OperationPreviewDiff, "sha256:" + strings.Repeat("b", 64), "validation_failed"},
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -369,7 +369,7 @@ func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 
 			// Matching current state passes the READ-ONLY check (no
 			// consumption mark — CheckPreviewReceipt never consumes).
-			current := currentValidationFromDiff(t, fixture, handle, application.ID, result.Diff, receipts.OperationDiffPreview)
+			current := currentValidationFromDiff(t, fixture, handle, application.ID, result.Diff, receipts.OperationPreviewDiff)
 			if _, err := fixture.service.CheckPreviewReceipt(bg, token, current); err != nil {
 				t.Fatalf("CheckPreviewReceipt: %v", err)
 			}
@@ -377,7 +377,7 @@ func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 			// Cross-flow consumption is forbidden: the diff-preview receipt
 			// must not authorize a copy apply (P4-003 ruling, ADR-0053).
 			crossFlow := current
-			crossFlow.Operation = receipts.OperationApplyCopy
+			crossFlow.Operation = receipts.OperationApplyPreviousCopy
 			_, err = fixture.service.CheckPreviewReceipt(bg, token, crossFlow)
 			var serviceErr *Error
 			if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "receipt_stale" {
@@ -394,7 +394,7 @@ func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DiffEnvironments after edit: %v", err)
 			}
-			stale := currentValidationFromDiff(t, fixture, handle, application.ID, edited, receipts.OperationDiffPreview)
+			stale := currentValidationFromDiff(t, fixture, handle, application.ID, edited, receipts.OperationPreviewDiff)
 			_, err = fixture.service.CheckPreviewReceipt(bg, token, stale)
 			if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "receipt_stale" {
 				t.Fatalf("stale error = %v, want 409 receipt_stale", err)
@@ -433,7 +433,7 @@ func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PreviewDiff(fresh): %v", err)
 			}
-			freshCurrent := currentValidationFromDiff(t, fixture, handle, application.ID, fresh.Diff, receipts.OperationDiffPreview)
+			freshCurrent := currentValidationFromDiff(t, fixture, handle, application.ID, fresh.Diff, receipts.OperationPreviewDiff)
 			tx, err = handle.DB.BeginTx(bg, nil)
 			if err != nil {
 				t.Fatalf("begin tx: %v", err)

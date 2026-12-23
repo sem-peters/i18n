@@ -163,6 +163,13 @@ type Service struct {
 	snapshotFiles             *snapshotfile.Manager
 	bulkUpsertMaxValues       int
 	bulkUpsertMaxDecodedBytes int64
+	// previewAfterSnapshotReadHook is test instrumentation (coordinator
+	// ruling R-K(2), recorded in ADR-0053): it fires after the preview
+	// snapshot read transaction commits and before the diff computation, so
+	// a test can commit a concurrent write inside that window
+	// deterministically (barrier-synchronized, no wall-clock pacing). Nil in
+	// production.
+	previewAfterSnapshotReadHook func(ctx context.Context)
 }
 
 // Config carries the service's injected dependencies as a named struct
@@ -217,6 +224,10 @@ type Config struct {
 	// domain.MaxBulkUpsertDecodedBytes (the DOM-013 normative ceiling). A
 	// configured value above the ceiling is clamped to the ceiling.
 	BulkUpsertMaxDecodedBytes int64
+	// PreviewAfterSnapshotReadHook is test instrumentation (coordinator
+	// ruling R-K(2), recorded in ADR-0053) — see the Service field. Nil in
+	// production.
+	PreviewAfterSnapshotReadHook func(ctx context.Context)
 }
 
 // NewService builds the translation service over the injected Config. It
@@ -272,20 +283,21 @@ func NewService(cfg Config) (*Service, error) {
 		bulkUpsertMaxDecodedBytes = domain.MaxBulkUpsertDecodedBytes
 	}
 	return &Service{
-		db:                        cfg.DB,
-		rebind:                    cfg.Rebind,
-		storeOpts:                 cfg.StoreOptions,
-		applications:              cfg.Applications,
-		languages:                 cfg.Languages,
-		namespaces:                cfg.Namespaces,
-		environments:              cfg.Environments,
-		engine:                    cfg.Engine,
-		idem:                      cfg.Idempotency,
-		receipts:                  cfg.Receipts,
-		audit:                     audit,
-		snapshotFiles:             snapshotFiles,
-		bulkUpsertMaxValues:       bulkUpsertMaxValues,
-		bulkUpsertMaxDecodedBytes: bulkUpsertMaxDecodedBytes,
+		db:                           cfg.DB,
+		rebind:                       cfg.Rebind,
+		storeOpts:                    cfg.StoreOptions,
+		applications:                 cfg.Applications,
+		languages:                    cfg.Languages,
+		namespaces:                   cfg.Namespaces,
+		environments:                 cfg.Environments,
+		engine:                       cfg.Engine,
+		idem:                         cfg.Idempotency,
+		receipts:                     cfg.Receipts,
+		audit:                        audit,
+		snapshotFiles:                snapshotFiles,
+		bulkUpsertMaxValues:          bulkUpsertMaxValues,
+		bulkUpsertMaxDecodedBytes:    bulkUpsertMaxDecodedBytes,
+		previewAfterSnapshotReadHook: cfg.PreviewAfterSnapshotReadHook,
 	}, nil
 }
 

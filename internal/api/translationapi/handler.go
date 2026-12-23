@@ -233,11 +233,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+translations.RouteDiffValues, h.handleDiffValues)
 	mux.HandleFunc("GET "+translations.RouteDiffKeys, h.handleDiffKeys)
 	mux.HandleFunc("GET "+translations.RouteDiffExport, h.handleDiffExport)
-	// P4-003 fix round (finding 3): the registered diff-preview endpoint
-	// (OpenAPI operationId previewDiff) — the idempotency-integrated
+	// P4-003: the registered diff-preview endpoint (OpenAPI operationId
+	// previewDiff) — the idempotency-integrated
 	// preview issuance that returns the summary counts, the paginated
 	// value details, and the opaque receipt under one snapshot identity.
 	mux.HandleFunc("POST "+translations.RouteDiffPreview, h.handleDiffPreview)
+	// P4-003 (ruling R-F, ADR-0053): the receipt-bound review session routes
+	// — subsequent paginated value/key pages and the full export REQUIRE the
+	// X-I18N-Receipt capability the preview issued.
+	mux.HandleFunc("GET "+translations.RouteDiffPreviewValues, h.handlePreviewDiffValues)
+	mux.HandleFunc("GET "+translations.RouteDiffPreviewKeys, h.handlePreviewDiffKeys)
+	mux.HandleFunc("GET "+translations.RouteDiffPreviewExport, h.handlePreviewDiffExport)
 }
 
 // requestScope is the validated, resolved, and authorized target of one
