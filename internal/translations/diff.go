@@ -2,6 +2,7 @@ package translations
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strconv"
 
@@ -88,6 +89,141 @@ func validateDiffCommand(actor Actor, cmd DiffCommand) error {
 	return nil
 }
 
+// diffSnapshotRead is the complete READ phase of one directional diff: every
+// row and revision the pure computation and the P4-003 receipt binding need,
+// read inside ONE caller-owned transaction. Keeping the read phase in one
+// function guarantees the diff, the change-set hash, and every bound revision
+// describe a single database state (P4-003 fix round, finding 2: the former
+// PreviewDiff read the diff in one transaction and the per-namespace revisions
+// in a SECOND one, so a concurrent write could mix two states into one
+// receipt).
+type diffSnapshotRead struct {
+	structureRevision     int64
+	sourceContentRevision int64
+	targetContentRevision int64
+	locales               []string
+	namespaces            []string
+	sourceKeys            []domain.TranslationKey
+	sourceValues          []domain.TranslationValue
+	targetKeys            []domain.TranslationKey
+	targetValues          []domain.TranslationValue
+}
+
+// readDiffSnapshotOn runs the exact read phase DiffEnvironments has always
+// performed, on the caller's transaction, in the deterministic sentinel order
+// (the P3-001 round-1 MAJOR-2 pattern): ApplicationStore.Revisions proves the
+// application and carries the structure revision; domain.EnvironmentContentRevisionOn
+// proves each environment (a missing row classifies ErrEnvironmentNotFound →
+// 404) and carries its content revision; domain.OrderedLocalesOn and
+// domain.NamespaceSlugsOn read the shared structure dimensions; then the two
+// set-based content reads per side (ListSnapshotKeys/ListSnapshotValues over
+// the (application, environment) prefix). Nine statements total, independent
+// of the namespace count. Every failure is classified through
+// classifyDomainError exactly like the original inline sequence, so the error
+// contract is unchanged.
+//
+// The caller owns the transaction and its isolation: DiffEnvironments passes
+// the read-only repeatable-read export snapshot; the P4-003 preview issuance
+// passes its one read-write repeatable-read transaction so the receipt
+// issuance commits through the same snapshot (P4-003 fix round, finding 2).
+func (s *Service) readDiffSnapshotOn(ctx context.Context, tx *sql.Tx, application domain.Application, cmd DiffCommand) (diffSnapshotRead, error) {
+	var read diffSnapshotRead
+	applications := domain.NewApplicationStore(tx, s.rebind, s.storeOpts...)
+	revisions, err := applications.Revisions(ctx, application.ID)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	read.structureRevision = revisions.StructureRevision
+	read.sourceContentRevision, err = domain.EnvironmentContentRevisionOn(ctx, tx, s.rebind, application.ID, cmd.SourceEnvironmentSlug)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	read.targetContentRevision, err = domain.EnvironmentContentRevisionOn(ctx, tx, s.rebind, application.ID, cmd.TargetEnvironmentSlug)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	orderedLocales, err := domain.OrderedLocalesOn(ctx, tx, s.rebind, application.ID)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	namespaceSlugs, err := domain.NamespaceSlugsOn(ctx, tx, s.rebind, application.ID)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	read.locales = orderedLocales.Locales()
+	read.namespaces = namespaceSlugs.Slugs()
+	store := s.storeOn(tx)
+	read.sourceKeys, err = store.ListSnapshotKeys(ctx, application.ID, cmd.SourceEnvironmentSlug, nil)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	read.sourceValues, err = store.ListSnapshotValues(ctx, application.ID, cmd.SourceEnvironmentSlug, nil)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	read.targetKeys, err = store.ListSnapshotKeys(ctx, application.ID, cmd.TargetEnvironmentSlug, nil)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	read.targetValues, err = store.ListSnapshotValues(ctx, application.ID, cmd.TargetEnvironmentSlug, nil)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return diffSnapshotRead{}, newError(status, code, err)
+	}
+	return read, nil
+}
+
+// computeDiffFromSnapshot is the pure compute phase of one directional diff:
+// the domain taxonomy computation, the export structure hash, the
+// EnvironmentDiff assembly, and the deterministic change-set hash. It runs on
+// already-read rows and holds no database state, so it produces byte-identical
+// output on both backends for identical inputs.
+func computeDiffFromSnapshot(application domain.Application, cmd DiffCommand, read diffSnapshotRead) (EnvironmentDiff, error) {
+	result, err := domain.ComputeDiff(read.locales,
+		domain.DiffSide{EnvironmentSlug: cmd.SourceEnvironmentSlug, Keys: read.sourceKeys, Values: read.sourceValues},
+		domain.DiffSide{EnvironmentSlug: cmd.TargetEnvironmentSlug, Keys: read.targetKeys, Values: read.targetValues})
+	if err != nil {
+		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute diff: %w", err))
+	}
+	exportStructureHash, err := canonical.ExportStructureHash(read.locales, read.namespaces)
+	if err != nil {
+		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute export structure hash: %w", err))
+	}
+	structureRevision := strconv.FormatInt(read.structureRevision, 10)
+	diff := EnvironmentDiff{
+		Application:       application.Slug,
+		SourceEnvironment: cmd.SourceEnvironmentSlug,
+		TargetEnvironment: cmd.TargetEnvironmentSlug,
+		SourceVector: canonical.RevisionVector{
+			ContentRevision:     strconv.FormatInt(read.sourceContentRevision, 10),
+			StructureRevision:   structureRevision,
+			ExportStructureHash: exportStructureHash,
+		},
+		TargetVector: canonical.RevisionVector{
+			ContentRevision:     strconv.FormatInt(read.targetContentRevision, 10),
+			StructureRevision:   structureRevision,
+			ExportStructureHash: exportStructureHash,
+		},
+		Locales:    read.locales,
+		Namespaces: read.namespaces,
+		Result:     result,
+	}
+	changeSetHash, err := computeChangeSetHash(diff)
+	if err != nil {
+		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute change-set hash: %w", err))
+	}
+	diff.ChangeSetHash = changeSetHash
+	return diff, nil
+}
+
 // DiffEnvironments computes the directional source → target diff of two
 // distinct environments of one application (DFF-001, DFF-002).
 //
@@ -101,18 +237,11 @@ func validateDiffCommand(actor Actor, cmd DiffCommand) error {
 // satisfy a whole-environment scope (GrantScope.Covers), exactly like a
 // complete-environment export.
 //
-// Inside the transaction every scope is proven exactly once, in the
-// deterministic sentinel order (the P3-001 round-1 MAJOR-2 pattern):
-// ApplicationStore.Revisions proves the application and carries the
-// structure revision; domain.EnvironmentContentRevisionOn proves each
-// environment (a missing row classifies ErrEnvironmentNotFound → 404) and
-// carries its content revision; domain.OrderedLocalesOn and
-// domain.NamespaceSlugsOn read the shared structure dimensions; then the two
-// set-based content reads per side (ListSnapshotKeys/ListSnapshotValues over
-// the (application, environment) prefix). Nine statements total, independent
-// of the namespace count. Assembly, the pure diff computation, and the
-// change-set hash run AFTER the commit, so the repeatable-read snapshot is
-// held only for the database reads (the P3-001 round-1 MAJOR-3a pattern).
+// The read phase (readDiffSnapshotOn) runs inside the one read-only
+// repeatable-read transaction; assembly, the pure diff computation, and the
+// change-set hash run AFTER the commit (computeDiffFromSnapshot), so the
+// repeatable-read snapshot is held only for the database reads (the P3-001
+// round-1 MAJOR-3a pattern).
 func (s *Service) DiffEnvironments(ctx context.Context, actor Actor, cmd DiffCommand) (EnvironmentDiff, error) {
 	if err := validateDiffCommand(actor, cmd); err != nil {
 		return EnvironmentDiff{}, err
@@ -134,52 +263,9 @@ func (s *Service) DiffEnvironments(ctx context.Context, actor Actor, cmd DiffCom
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	applications := domain.NewApplicationStore(tx, s.rebind, s.storeOpts...)
-	revisions, err := applications.Revisions(ctx, application.ID)
+	read, err := s.readDiffSnapshotOn(ctx, tx, application, cmd)
 	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	sourceContentRevision, err := domain.EnvironmentContentRevisionOn(ctx, tx, s.rebind, application.ID, cmd.SourceEnvironmentSlug)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	targetContentRevision, err := domain.EnvironmentContentRevisionOn(ctx, tx, s.rebind, application.ID, cmd.TargetEnvironmentSlug)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	orderedLocales, err := domain.OrderedLocalesOn(ctx, tx, s.rebind, application.ID)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	namespaceSlugs, err := domain.NamespaceSlugsOn(ctx, tx, s.rebind, application.ID)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	store := s.storeOn(tx)
-	sourceKeys, err := store.ListSnapshotKeys(ctx, application.ID, cmd.SourceEnvironmentSlug, nil)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	sourceValues, err := store.ListSnapshotValues(ctx, application.ID, cmd.SourceEnvironmentSlug, nil)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	targetKeys, err := store.ListSnapshotKeys(ctx, application.ID, cmd.TargetEnvironmentSlug, nil)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
-	}
-	targetValues, err := store.ListSnapshotValues(ctx, application.ID, cmd.TargetEnvironmentSlug, nil)
-	if err != nil {
-		status, code, _ := classifyDomainError(err)
-		return EnvironmentDiff{}, newError(status, code, err)
+		return EnvironmentDiff{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("commit diff snapshot: %w", err))
@@ -187,43 +273,7 @@ func (s *Service) DiffEnvironments(ctx context.Context, actor Actor, cmd DiffCom
 
 	// Pure computation after the commit: the repeatable-read snapshot is
 	// held only for the database reads, never for the O(K×L) comparison.
-	locales := orderedLocales.Locales()
-	namespaces := namespaceSlugs.Slugs()
-	result, err := domain.ComputeDiff(locales,
-		domain.DiffSide{EnvironmentSlug: cmd.SourceEnvironmentSlug, Keys: sourceKeys, Values: sourceValues},
-		domain.DiffSide{EnvironmentSlug: cmd.TargetEnvironmentSlug, Keys: targetKeys, Values: targetValues})
-	if err != nil {
-		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute diff: %w", err))
-	}
-	exportStructureHash, err := canonical.ExportStructureHash(locales, namespaces)
-	if err != nil {
-		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute export structure hash: %w", err))
-	}
-	structureRevision := strconv.FormatInt(revisions.StructureRevision, 10)
-	diff := EnvironmentDiff{
-		Application:       application.Slug,
-		SourceEnvironment: cmd.SourceEnvironmentSlug,
-		TargetEnvironment: cmd.TargetEnvironmentSlug,
-		SourceVector: canonical.RevisionVector{
-			ContentRevision:     strconv.FormatInt(sourceContentRevision, 10),
-			StructureRevision:   structureRevision,
-			ExportStructureHash: exportStructureHash,
-		},
-		TargetVector: canonical.RevisionVector{
-			ContentRevision:     strconv.FormatInt(targetContentRevision, 10),
-			StructureRevision:   structureRevision,
-			ExportStructureHash: exportStructureHash,
-		},
-		Locales:    locales,
-		Namespaces: namespaces,
-		Result:     result,
-	}
-	changeSetHash, err := computeChangeSetHash(diff)
-	if err != nil {
-		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute change-set hash: %w", err))
-	}
-	diff.ChangeSetHash = changeSetHash
-	return diff, nil
+	return computeDiffFromSnapshot(application, cmd, read)
 }
 
 // computeChangeSetHash returns the deterministic change-set identity of one

@@ -195,14 +195,18 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 	}
 
 	translationsService, err := translations.NewService(translations.Config{
-		DB:            handle,
-		Rebind:        handle.Backend,
-		Applications:  appStore,
-		Languages:     languageStore,
-		Namespaces:    namespaceStore,
-		Environments:  environmentStore,
-		Engine:        engine,
-		Idempotency:   idStack.idempotency,
+		DB:           handle,
+		Rebind:       handle.Backend,
+		Applications: appStore,
+		Languages:    languageStore,
+		Namespaces:   namespaceStore,
+		Environments: environmentStore,
+		Engine:       engine,
+		Idempotency:  idStack.idempotency,
+		// P4-003 fix round (finding 5): wire the receipts primitive
+		// constructed by the identity stack — without it the production
+		// preview/validate handlers fail closed with a coded 500.
+		Receipts:      idStack.receipts,
 		Audit:         translationBridge,
 		SnapshotFiles: snapshotManager,
 		// P3-008: configurable bulk upsert limits (clamped to the DOM-013

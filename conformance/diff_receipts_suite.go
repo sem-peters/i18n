@@ -3,7 +3,9 @@ package conformance
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,16 +32,17 @@ import (
 // idempotency primitive (internal/idempotency, migration 0009) — against the
 // current production migrations on every selected backend leg, plus the
 // service-level integration (internal/translations PreviewDiff /
-// ValidatePreviewReceipt over the real P2 stack) for the authorization
-// boundary and the real environment-only reorder cases.
+// ValidatePreviewReceipt / CheckPreviewReceipt over the real P2 stack) for
+// the authorization boundary, the real domain-edit invalidation cases, the
+// idempotent preview issuance semantics, and the one-snapshot binding.
 //
 // Per the P4-003 verify clause the suite proves, on both backends:
 //   - token tampering and forgery attempts are rejected (400 invalid_receipt)
 //     and only sha256(token) is ever stored (DFF-004, ADR-0016);
-//   - source and target edits after issuance invalidate the receipt (409
-//     receipt_stale), and an environment-only reorder — which increments the
-//     application structure revision and nothing else (DOM-011) — invalidates
-//     it too;
+//   - REAL source and target domain edits after issuance invalidate the
+//     receipt (409 receipt_stale), and an environment-only reorder — which
+//     increments the application structure revision and nothing else
+//     (DOM-011) — invalidates it too;
 //   - operation binding is EXACT (P4-003 ruling, ADR-0053): cross-flow
 //     consumption (a diff-preview receipt presented to a copy or
 //     exact-replace apply, and vice versa) is 409 receipt_stale;
@@ -49,18 +52,33 @@ import (
 //   - stale-versus-completed-replay ordering (ADR-0011 section 3 step 4): the
 //     completed-record lookup precedes every stale receipt/revision check, so
 //     an own-commit retry replays the original result even after the receipt's
-//     fixed 900-second validity passed;
-//   - concurrent same-key retries single-flight: exactly one execution
-//     consumes the receipt, every other caller replays (API-008);
+//     fixed 900-second validity passed — for the apply flow AND for the
+//     preview flow's declared revision basis;
+//   - preview issuance is API-008 idempotent (P4-003 fix round, finding 1): a
+//     same-key retry replays the original status and bounded summary with
+//     receiptRedacted:true and NEVER a reusable raw token, a same-key
+//     different-payload retry is 409, and an expired key is 410 without
+//     re-execution;
+//   - the preview receipt binds ONE snapshot (P4-003 fix round, finding 2):
+//     under a concurrent writer, every issued receipt's bound target content
+//     revision equals the sum of its bound per-namespace revisions (the
+//     single-writer invariant), and the repeatable-read snapshot mechanism is
+//     proven directly;
+//   - concurrent same-key retries are gated by the DURABLE record (P4-003 fix
+//     round, finding 7): with INDEPENDENT service instances per caller, exactly
+//     one execution consumes the receipt, callers observing the running record
+//     get the documented 503 idempotency_recovery_required, and post-completion
+//     callers replay the original status and byte-identical summary;
 //   - controllable-clock retention/expiry: the fixed 900-second validity is
-//     never extended by the 400-day default record retention (a retained but
-//     expired receipt is 409 receipt_expired for a fresh key), and at
-//     idempotency expiry the key is 410 without re-execution, even after
-//     cleanup removed the record;
+//     never extended by the 400-day default record retention, cleanup is
+//     exercised immediately-before / at / after the boundary (row survival
+//     without cleanup invoked proves nothing), and at idempotency expiry the
+//     key is 410 without re-execution, even after cleanup removed the record;
 //   - authorization boundaries: preview issuance is fail-closed without
-//     content.read on both sides (no receipt row is written), and a receipt's
-//     capability is scope-bound — presenting it against another application,
-//     target, source, or scope is 409 receipt_stale.
+//     content.read on both sides (no receipt row and no idempotency record is
+//     written), and a receipt's capability is scope-bound — presenting it
+//     against another application, target, source, or scope is 409
+//     receipt_stale.
 //
 // It claims NO HTTP transport, no copy/exact-replace apply execution
 // (P4-006/P4-007 own those), and no permission revalidation inside an apply
@@ -81,6 +99,9 @@ func DiffReceiptsSuite() Suite {
 			{Name: "controllable_clock_retention_expiry", Requirements: []string{"API-008", "DFF-004"}, Run: diffReceiptsControllableClockRetentionExpiry},
 			{Name: "authorization_boundary_enforced", Requirements: []string{"AUTH-003", "DFF-004"}, Run: diffReceiptsAuthorizationBoundaryEnforced},
 			{Name: "receipt_scope_binding_enforced", Requirements: []string{"DFF-004", "DOM-011"}, Run: diffReceiptsScopeBindingEnforced},
+			{Name: "preview_replay_redacts_receipt", Requirements: []string{"API-008", "DFF-004"}, Run: diffReceiptsPreviewReplayRedactsReceipt},
+			{Name: "declared_revision_basis_ordering", Requirements: []string{"API-008", "DFF-004"}, Run: diffReceiptsDeclaredRevisionBasisOrdering},
+			{Name: "torn_read_one_snapshot_binding", Requirements: []string{"DFF-004", "DOM-011"}, Run: diffReceiptsTornReadOneSnapshotBinding},
 		},
 	}
 }
@@ -139,6 +160,27 @@ func newDiffReceiptsFixture(t *testing.T, ctx *Context, tokens ...string) *diffR
 	return &diffReceiptsFixture{ctx: ctx, receipts: receiptService, idem: idemService}
 }
 
+// newDiffReceiptsIndependentServices builds a fully INDEPENDENT pair of
+// services over the same leg database (P4-003 fix round, finding 7): its own
+// idempotency.Service with its own process-local in-flight map and its own
+// receipts.Service, so concurrent callers coordinate ONLY through the durable
+// database records — never through a shared in-memory map.
+func newDiffReceiptsIndependentServices(t *testing.T, ctx *Context) (*idempotency.Service, *receipts.Service) {
+	t.Helper()
+	idemService, err := idempotency.NewService(ctx.DB, ctx.Backend, idempotency.DefaultPolicy(),
+		idempotency.WithServiceClock(ctx.Clock.Now),
+		idempotency.WithServiceSleep(ctx.Clock.Sleep))
+	if err != nil {
+		t.Fatalf("NewService(idempotency): %v", err)
+	}
+	receiptService, err := receipts.NewService(ctx.DB, ctx.Backend,
+		receipts.WithServiceClock(ctx.Clock.Now))
+	if err != nil {
+		t.Fatalf("NewService(receipts): %v", err)
+	}
+	return idemService, receiptService
+}
+
 // diffReceiptsCopyBinding builds the binding a copy preview issuance binds:
 // the APPLY operation it authorizes (exact operation binding, P4-003 ruling /
 // ADR-0053; ADR-0016 wording), source and target, scope, revisions, and the
@@ -161,7 +203,9 @@ func diffReceiptsCopyBinding() receipts.Binding {
 }
 
 // diffReceiptsCopyValidation builds the matching current-state validation
-// for diffReceiptsCopyBinding.
+// for diffReceiptsCopyBinding. P4-003 fix round (ruling 3): it carries the
+// TRUTHFUL change counts — consumption enforces the bound counts, so a
+// validation without them is a deterministic 409 receipt_stale.
 func diffReceiptsCopyValidation() receipts.Validation {
 	return receipts.Validation{
 		Operation:                 receipts.OperationApplyCopy,
@@ -175,30 +219,31 @@ func diffReceiptsCopyValidation() receipts.Validation {
 		NamespaceContentRevisions: map[string]string{"admin": "3", "app": "42"},
 		StructureRevision:         "5",
 		ChangeSetHash:             "sha256:" + strings.Repeat("a", 64),
+		ChangeCounts:              receipts.ChangeCounts{CreatedKeys: 1, CreatedValues: 2},
 	}
 }
 
 // diffReceiptsApplyRequest builds the API-008 request for one copy apply
 // presenting one receipt token. Per ADR-0011 section 2 the exact receipt
 // token is hashed into the canonical envelope under "receipt", so changing
-// receipts changes the payload hash.
+// receipts changes the payload hash. P4-003 fix round (ruling 1 + agent A
+// finding D): the route template is the REGISTERED copy-previous:apply (not
+// the unregistered copy:apply), and the receipt-aware no-body constructor
+// (HashNoBodyEnvelopeWithReceipt) hashes the token into the envelope.
 func diffReceiptsApplyRequest(t *testing.T, subject, key, token string) idempotency.Request {
 	t.Helper()
 	scope := idemScope(subject, receipts.OperationApplyCopy, "application:acme")
-	hash, err := idempotency.HashEnvelope(idempotency.Envelope{
-		Operation:        scope.Operation,
-		ApplicationScope: scope.ApplicationScope,
-		Target: idempotency.Target{
-			Method: "POST",
-			Route:  "/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy:apply",
-			Path:   map[string]string{"applicationSlug": "acme", "environmentSlug": "prod"},
-			Query:  map[string][]string{},
-		},
-		Body:    idempotency.NoBody(),
-		Receipt: token,
-	})
+	hash, err := idempotency.HashNoBodyEnvelopeWithReceipt(
+		scope.Operation,
+		scope.ApplicationScope,
+		"POST",
+		"/v1/applications/{applicationSlug}/environments/{environmentSlug}/copy-previous:apply",
+		map[string]string{"applicationSlug": "acme", "environmentSlug": "prod"},
+		map[string][]string{},
+		token,
+	)
 	if err != nil {
-		t.Fatalf("HashEnvelope: %v", err)
+		t.Fatalf("HashNoBodyEnvelopeWithReceipt: %v", err)
 	}
 	request, err := idempotency.NewRequest(scope, key, hash)
 	if err != nil {
@@ -239,17 +284,21 @@ func diffReceiptsSeedRevisionCounter(t *testing.T, ctx *Context) {
 // the CURRENT fixture revision (so a re-execution after the own commit would
 // look stale), advances the revision on success (the own commit), and maps a
 // known receipt rejection to a recorded failure outcome (ADR-0011 section
-// 4). The execution counter proves how often the handler actually ran.
-func diffReceiptsMakeApplyHandler(fixture *diffReceiptsFixture, token string, executions *int64) idempotency.TxHandler {
+// 4). The execution counter proves how often the handler actually ran. The
+// receipts service is parameterized so concurrent callers can use fully
+// independent instances (finding 7).
+func diffReceiptsMakeApplyHandler(receiptService *receipts.Service, token string, executions *int64) idempotency.TxHandler {
 	return func(txCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
-		atomic.AddInt64(executions, 1)
+		if executions != nil {
+			atomic.AddInt64(executions, 1)
+		}
 		var currentRevision string
 		if err := tx.QueryRowContext(txCtx, "SELECT revision FROM diff_receipts_target_revision WHERE id = 1").Scan(&currentRevision); err != nil {
 			return idempotency.Outcome{}, err
 		}
 		current := diffReceiptsCopyValidation()
 		current.TargetContentRevision = currentRevision
-		if _, err := fixture.receipts.Validate(txCtx, tx, token, current); err != nil {
+		if _, err := receiptService.Validate(txCtx, tx, token, current); err != nil {
 			var receiptErr *receipts.Error
 			if errors.As(err, &receiptErr) {
 				// Known domain rejection before any domain write: record the
@@ -280,7 +329,9 @@ func diffReceiptsMakeApplyHandler(fixture *diffReceiptsFixture, token string, ex
 // diffReceiptsTokenTamperingRejected proves every single-character tamper of
 // a valid issued token is rejected (400 invalid_receipt) while the original
 // still validates, and that only sha256(token) is stored — the raw token
-// appears in no column of its receipt_records row (DFF-004, ADR-0016).
+// appears in no column of its receipt_records row (DFF-004, ADR-0016). The
+// read-only Check path is used throughout: these assertions must not consume
+// the receipt (P4-003 fix-round ruling 5).
 func diffReceiptsTokenTamperingRejected(t *testing.T, ctx *Context) {
 	token := diffReceiptsToken("T")
 	fixture := newDiffReceiptsFixture(t, ctx, token)
@@ -289,9 +340,9 @@ func diffReceiptsTokenTamperingRejected(t *testing.T, ctx *Context) {
 	if _, err := fixture.receipts.Issue(bg, diffReceiptsCopyBinding()); err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	// The original validates against matching current state.
-	if _, err := fixture.receipts.Validate(bg, nil, token, diffReceiptsCopyValidation()); err != nil {
-		t.Fatalf("Validate(original): %v", err)
+	// The original validates against matching current state (read-only).
+	if _, err := fixture.receipts.Check(bg, token, diffReceiptsCopyValidation()); err != nil {
+		t.Fatalf("Check(original): %v", err)
 	}
 
 	// Every tamper class: flipped character at the start, middle, and end;
@@ -311,7 +362,7 @@ func diffReceiptsTokenTamperingRejected(t *testing.T, ctx *Context) {
 		if tampered == token {
 			t.Fatalf("tamper %q produced the original token", name)
 		}
-		_, err := fixture.receipts.Validate(bg, nil, tampered, diffReceiptsCopyValidation())
+		_, err := fixture.receipts.Check(bg, tampered, diffReceiptsCopyValidation())
 		requireReceiptError(t, err, 400, "invalid_receipt", "tamper "+name)
 	}
 
@@ -370,7 +421,7 @@ func diffReceiptsForgedTokenRejected(t *testing.T, ctx *Context) {
 		if forged == issued {
 			continue
 		}
-		_, err := fixture.receipts.Validate(bg, nil, forged, diffReceiptsCopyValidation())
+		_, err := fixture.receipts.Check(bg, forged, diffReceiptsCopyValidation())
 		requireReceiptError(t, err, 400, "invalid_receipt", "forged token "+forged)
 		// Lookup likewise answers unknown without yielding anything.
 		record, err := fixture.receipts.Lookup(bg, forged)
@@ -383,68 +434,235 @@ func diffReceiptsForgedTokenRejected(t *testing.T, ctx *Context) {
 	}
 }
 
-// ---- cases: binding invalidation (conformance) ----
+// ---- service-level fixture (real P2 stack + receipts wired) ----
 
-// diffReceiptsSourceEditInvalidates proves a source-environment edit after
-// issuance (source content revision change, source environment change) is
-// 409 receipt_stale (DFF-004, DOM-011).
-func diffReceiptsSourceEditInvalidates(t *testing.T, ctx *Context) {
-	token := diffReceiptsToken("S")
-	fixture := newDiffReceiptsFixture(t, ctx, token)
-	bg := context.Background()
-	if _, err := fixture.receipts.Issue(bg, diffReceiptsCopyBinding()); err != nil {
-		t.Fatalf("Issue: %v", err)
-	}
-
-	cases := map[string]func(*receipts.Validation){
-		"source content revision edited": func(v *receipts.Validation) { v.SourceContentRevision = "8" },
-		"source environment changed":     func(v *receipts.Validation) { v.SourceEnvironment = "staging" },
-	}
-	for name, mutate := range cases {
-		current := diffReceiptsCopyValidation()
-		mutate(&current)
-		_, err := fixture.receipts.Validate(bg, nil, token, current)
-		requireReceiptError(t, err, 409, "receipt_stale", name)
-		if !errors.Is(err, receipts.ErrStale) {
-			t.Errorf("%s: error = %v, want ErrStale", name, err)
-		}
-	}
+// diffReceiptsServiceFixture bundles the real P2 stack (through
+// newCRUDFixture) with a second translations.Service that has the P4-003
+// receipts primitive wired in, over the same leg database.
+type diffReceiptsServiceFixture struct {
+	crud     *crudFixture
+	service  *translations.Service
+	receipts *receipts.Service
 }
 
-// diffReceiptsTargetEditInvalidates proves a target-environment edit after
-// issuance (target content revision, per-namespace content revision) is 409
-// receipt_stale (DFF-004, DOM-011).
-func diffReceiptsTargetEditInvalidates(t *testing.T, ctx *Context) {
-	token := diffReceiptsToken("E")
-	fixture := newDiffReceiptsFixture(t, ctx, token)
+func newDiffReceiptsServiceFixture(t *testing.T, ctx *Context) *diffReceiptsServiceFixture {
+	t.Helper()
+	crud := newCRUDFixture(t, ctx) // applies the production migrations
+	receiptService, err := receipts.NewService(ctx.DB, ctx.Backend,
+		receipts.WithServiceClock(ctx.Clock.Now))
+	if err != nil {
+		t.Fatalf("NewService(receipts): %v", err)
+	}
+	storeOptions := []domain.StoreOption{
+		domain.WithClock(ctx.Clock.Now),
+		domain.WithIDGenerator(crud.newID),
+	}
+	service, err := translations.NewService(translations.Config{
+		DB:           ctx.DB,
+		Rebind:       ctx.Backend,
+		StoreOptions: storeOptions,
+		Applications: crud.applications,
+		Languages:    crud.languages,
+		Namespaces:   crud.namespaces,
+		Environments: crud.environments,
+		Engine:       crud.engine,
+		Idempotency:  crud.idem,
+		Receipts:     receiptService,
+		Audit:        crud.audit,
+	})
+	if err != nil {
+		t.Fatalf("NewService(translations): %v", err)
+	}
+	return &diffReceiptsServiceFixture{crud: crud, service: service, receipts: receiptService}
+}
+
+// diffReceiptsSeedPair seeds one ordered dev→prod pair through the P2-006
+// store. Every seed write touches the single "app" namespace, which the
+// one-snapshot invariant case relies on.
+func diffReceiptsSeedPair(t *testing.T, fixture *diffReceiptsServiceFixture, applicationID string) {
+	t.Helper()
 	bg := context.Background()
-	if _, err := fixture.receipts.Issue(bg, diffReceiptsCopyBinding()); err != nil {
-		t.Fatalf("Issue: %v", err)
+	seed := func(env, ns, key, locale, value string) {
+		t.Helper()
+		if _, err := fixture.crud.translations.PutValue(bg, applicationID, env, ns, key, locale, value); err != nil {
+			t.Fatalf("seed %s/%s/%s/%s: %v", env, ns, key, locale, err)
+		}
+	}
+	seed("dev", "app", "created", "en", "new")
+	seed("dev", "app", "shared", "en", "source")
+	seed("prod", "app", "shared", "en", "target")
+	seed("prod", "app", "deleted", "en", "old")
+}
+
+// diffReceiptsPreview issues one preview through the real service with a
+// fresh deterministic idempotency key.
+func diffReceiptsPreview(t *testing.T, ctx *Context, fixture *diffReceiptsServiceFixture, actor translations.Actor, applicationSlug string) translations.PreviewDiffResult {
+	t.Helper()
+	result, err := fixture.service.PreviewDiff(context.Background(), actor, translations.PreviewDiffCommand{
+		ApplicationSlug:       applicationSlug,
+		SourceEnvironmentSlug: "dev",
+		TargetEnvironmentSlug: "prod",
+		IdempotencyKey:        ctx.NextULID().String(),
+	})
+	if err != nil {
+		t.Fatalf("PreviewDiff: %v", err)
+	}
+	return result
+}
+
+// diffReceiptsCurrentValidation builds the receipts.Validation a
+// first-time consumption presents, derived from one fresh service diff read
+// plus INDEPENDENT per-namespace revision reads on the pool — the same
+// current state an apply would revalidate inside its transaction, derived
+// from stored state rather than the in-memory issuance result (finding 7).
+// P4-003 fix round (ruling 3): it carries the truthful change counts
+// recomputed from the same fresh diff.
+func diffReceiptsCurrentValidation(t *testing.T, ctx *Context, fixture *diffReceiptsServiceFixture, applicationID string, diff translations.EnvironmentDiff, operation string) receipts.Validation {
+	t.Helper()
+	bg := context.Background()
+	namespaceRevisions := make(map[string]string, len(diff.Namespaces))
+	for _, namespace := range diff.Namespaces {
+		revision, err := domain.NamespaceContentRevisionOn(bg, ctx.DB, ctx.Backend, applicationID, diff.TargetEnvironment, namespace)
+		if err != nil {
+			t.Fatalf("NamespaceContentRevisionOn(%s): %v", namespace, err)
+		}
+		namespaceRevisions[namespace] = strconv.FormatInt(revision, 10)
+	}
+	validation := receipts.Validation{
+		Operation:                 operation,
+		ApplicationSlug:           diff.Application,
+		TargetEnvironment:         diff.TargetEnvironment,
+		ScopeNamespaces:           append([]string(nil), diff.Namespaces...),
+		ScopeLocales:              append([]string(nil), diff.Locales...),
+		TargetContentRevision:     diff.TargetVector.ContentRevision,
+		NamespaceContentRevisions: namespaceRevisions,
+		StructureRevision:         diff.TargetVector.StructureRevision,
+		ChangeSetHash:             diff.ChangeSetHash,
+		ChangeCounts: receipts.ChangeCounts{
+			CreatedKeys:    diff.Result.CreatedKeys,
+			ModifiedKeys:   diff.Result.ModifiedKeys,
+			DeletedKeys:    diff.Result.DeletedKeys,
+			CreatedValues:  diff.Result.CreatedValues,
+			ModifiedValues: diff.Result.ModifiedValues,
+			DeletedValues:  diff.Result.DeletedValues,
+			MissingValues:  diff.Result.MissingValues,
+		},
+	}
+	if operation != receipts.OperationApplyExactReplace {
+		validation.SourceEnvironment = diff.SourceEnvironment
+		validation.SourceContentRevision = diff.SourceVector.ContentRevision
+	}
+	return validation
+}
+
+// ---- cases: binding invalidation by REAL domain edits (conformance) ----
+
+// diffReceiptsSourceEditInvalidates proves a REAL source-environment domain
+// edit after issuance (a PutValue through the real store, changing database
+// state — not a mutated caller-supplied struct) invalidates the receipt with
+// 409 receipt_stale (DFF-004, DOM-011; P4-003 fix round, finding 7).
+func diffReceiptsSourceEditInvalidates(t *testing.T, ctx *Context) {
+	fixture := newDiffReceiptsServiceFixture(t, ctx)
+	bg := context.Background()
+	application := fixture.crud.createApplication(t, "acme")
+	fixture.crud.buildStructure(t, application.ID)
+	user := fixture.crud.createUser(t, "reviewer@example.com")
+	fixture.crud.grantReadWrite(t, application.ID, user.ID)
+	actor := actorFor(user)
+	diffReceiptsSeedPair(t, fixture, application.ID)
+
+	preview := diffReceiptsPreview(t, ctx, fixture, actor, application.Slug)
+	token := preview.Receipt.Token
+	before := preview.Diff
+
+	// The REAL edit: a PutValue on the source environment through the real
+	// domain store.
+	if _, err := fixture.crud.translations.PutValue(bg, application.ID, "dev", "app", "shared", "en", "edited-source"); err != nil {
+		t.Fatalf("edit source: %v", err)
+	}
+	after, err := fixture.service.DiffEnvironments(bg, actor, translations.DiffCommand{
+		ApplicationSlug: application.Slug, SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod",
+	})
+	if err != nil {
+		t.Fatalf("DiffEnvironments(after edit): %v", err)
+	}
+	// Prove the edit really changed stored state: the source content
+	// revision advanced.
+	if after.SourceVector.ContentRevision == before.SourceVector.ContentRevision {
+		t.Fatal("source edit did not advance the source content revision")
 	}
 
-	cases := map[string]func(*receipts.Validation){
-		"target content revision edited": func(v *receipts.Validation) { v.TargetContentRevision = "43" },
-		"namespace revision edited": func(v *receipts.Validation) {
-			v.NamespaceContentRevisions = map[string]string{"admin": "3", "app": "43"}
-		},
-		"target environment changed": func(v *receipts.Validation) { v.TargetEnvironment = "staging" },
-		"change-set hash changed":    func(v *receipts.Validation) { v.ChangeSetHash = "sha256:" + strings.Repeat("b", 64) },
+	// The issued receipt is stale against the recomputed current state,
+	// derived from independent stored reads.
+	current := diffReceiptsCurrentValidation(t, ctx, fixture, application.ID, after, receipts.OperationDiffPreview)
+	_, err = fixture.service.CheckPreviewReceipt(bg, token, current)
+	requireServiceError(t, err, 409, "receipt_stale", "receipt after real source edit")
+}
+
+// diffReceiptsTargetEditInvalidates proves REAL target-environment domain
+// edits after issuance invalidate the receipt with 409 receipt_stale
+// (DFF-004, DOM-011; P4-003 fix round, finding 7): a target content edit and
+// a per-namespace revision edit (a write in one namespace advances that
+// namespace's bound revision).
+func diffReceiptsTargetEditInvalidates(t *testing.T, ctx *Context) {
+	fixture := newDiffReceiptsServiceFixture(t, ctx)
+	bg := context.Background()
+	application := fixture.crud.createApplication(t, "acme")
+	fixture.crud.buildStructure(t, application.ID)
+	user := fixture.crud.createUser(t, "reviewer@example.com")
+	fixture.crud.grantReadWrite(t, application.ID, user.ID)
+	actor := actorFor(user)
+	diffReceiptsSeedPair(t, fixture, application.ID)
+
+	preview := diffReceiptsPreview(t, ctx, fixture, actor, application.Slug)
+	token := preview.Receipt.Token
+	before := preview.Diff
+
+	// REAL edit 1: a new value in the target environment's "app" namespace.
+	if _, err := fixture.crud.translations.PutValue(bg, application.ID, "prod", "app", "brand-new", "en", "new-value"); err != nil {
+		t.Fatalf("edit target: %v", err)
 	}
-	for name, mutate := range cases {
-		current := diffReceiptsCopyValidation()
-		mutate(&current)
-		_, err := fixture.receipts.Validate(bg, nil, token, current)
-		requireReceiptError(t, err, 409, "receipt_stale", name)
+	after, err := fixture.service.DiffEnvironments(bg, actor, translations.DiffCommand{
+		ApplicationSlug: application.Slug, SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod",
+	})
+	if err != nil {
+		t.Fatalf("DiffEnvironments(after edit): %v", err)
 	}
+	if after.TargetVector.ContentRevision == before.TargetVector.ContentRevision {
+		t.Fatal("target edit did not advance the target content revision")
+	}
+	current := diffReceiptsCurrentValidation(t, ctx, fixture, application.ID, after, receipts.OperationDiffPreview)
+	_, err = fixture.service.CheckPreviewReceipt(bg, token, current)
+	requireServiceError(t, err, 409, "receipt_stale", "receipt after real target content edit")
+
+	// REAL edit 2: a write in the OTHER namespace advances that namespace's
+	// bound content revision (the per-namespace binding).
+	if _, err := fixture.crud.translations.PutValue(bg, application.ID, "prod", "admin", "panel", "en", "admin-value"); err != nil {
+		t.Fatalf("edit target namespace: %v", err)
+	}
+	after2, err := fixture.service.DiffEnvironments(bg, actor, translations.DiffCommand{
+		ApplicationSlug: application.Slug, SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod",
+	})
+	if err != nil {
+		t.Fatalf("DiffEnvironments(after namespace edit): %v", err)
+	}
+	if after2.TargetVector.ContentRevision == after.TargetVector.ContentRevision {
+		t.Fatal("namespace edit did not advance the target content revision")
+	}
+	current2 := diffReceiptsCurrentValidation(t, ctx, fixture, application.ID, after2, receipts.OperationDiffPreview)
+	if current2.NamespaceContentRevisions["admin"] == current.NamespaceContentRevisions["admin"] {
+		t.Fatal("namespace edit did not advance the admin namespace content revision")
+	}
+	_, err = fixture.service.CheckPreviewReceipt(bg, token, current2)
+	requireServiceError(t, err, 409, "receipt_stale", "receipt after real namespace revision edit")
 }
 
 // diffReceiptsScopeBindingEnforced proves the receipt capability is
 // scope-bound (the authorization boundary of receipt validation): presenting
 // it against another application, another scope namespace set, or another
 // locale list is 409 receipt_stale — a receipt issued for one application
-// never authorizes another (DFF-004, DOM-011: "Unrelated applications must
-// not invalidate an operation", and conversely a foreign receipt must not
-// authorize this one).
+// never authorizes another (DFF-004, DOM-011). The read-only Check path is
+// used: these assertions must not consume the receipt.
 func diffReceiptsScopeBindingEnforced(t *testing.T, ctx *Context) {
 	token := diffReceiptsToken("C")
 	fixture := newDiffReceiptsFixture(t, ctx, token)
@@ -463,7 +681,7 @@ func diffReceiptsScopeBindingEnforced(t *testing.T, ctx *Context) {
 	for name, mutate := range cases {
 		current := diffReceiptsCopyValidation()
 		mutate(&current)
-		_, err := fixture.receipts.Validate(bg, nil, token, current)
+		_, err := fixture.receipts.Check(bg, token, current)
 		requireReceiptError(t, err, 409, "receipt_stale", name)
 	}
 
@@ -476,7 +694,7 @@ func diffReceiptsScopeBindingEnforced(t *testing.T, ctx *Context) {
 	if _, err := otherFixture.receipts.Issue(bg, otherBinding); err != nil {
 		t.Fatalf("Issue(other): %v", err)
 	}
-	_, err := otherFixture.receipts.Validate(bg, nil, otherToken, diffReceiptsCopyValidation())
+	_, err := otherFixture.receipts.Check(bg, otherToken, diffReceiptsCopyValidation())
 	requireReceiptError(t, err, 409, "receipt_stale", "foreign receipt against acme state")
 }
 
@@ -485,7 +703,8 @@ func diffReceiptsScopeBindingEnforced(t *testing.T, ctx *Context) {
 // diffReceiptsCrossFlowOperationBindingEnforced proves the P4-003 ruling at
 // suite level (ADR-0053): operation binding is EXACT — a receipt authorizes
 // only the precise operation it was issued for, and every cross-flow
-// presentation is 409 receipt_stale (DFF-004, ADR-0016).
+// presentation is 409 receipt_stale (DFF-004, ADR-0016). The read-only Check
+// path is used throughout (ruling 5: read-only assertions never consume).
 func diffReceiptsCrossFlowOperationBindingEnforced(t *testing.T, ctx *Context) {
 	bg := context.Background()
 
@@ -500,13 +719,13 @@ func diffReceiptsCrossFlowOperationBindingEnforced(t *testing.T, ctx *Context) {
 	}
 	diffCurrent := diffReceiptsCopyValidation()
 	diffCurrent.Operation = receipts.OperationDiffPreview
-	if _, err := diffFixture.receipts.Validate(bg, nil, diffToken, diffCurrent); err != nil {
-		t.Fatalf("Validate(diff matching): %v", err)
+	if _, err := diffFixture.receipts.Check(bg, diffToken, diffCurrent); err != nil {
+		t.Fatalf("Check(diff matching): %v", err)
 	}
 	for _, cross := range []string{receipts.OperationApplyCopy, receipts.OperationApplyExactReplace, receipts.OperationPreviewCopy, receipts.OperationPreviewExactReplace} {
 		current := diffCurrent
 		current.Operation = cross
-		_, err := diffFixture.receipts.Validate(bg, nil, diffToken, current)
+		_, err := diffFixture.receipts.Check(bg, diffToken, current)
 		requireReceiptError(t, err, 409, "receipt_stale", "diff receipt presented to "+cross)
 	}
 
@@ -520,7 +739,7 @@ func diffReceiptsCrossFlowOperationBindingEnforced(t *testing.T, ctx *Context) {
 	for _, cross := range []string{receipts.OperationDiffPreview, receipts.OperationApplyExactReplace} {
 		current := diffReceiptsCopyValidation()
 		current.Operation = cross
-		_, err := copyFixture.receipts.Validate(bg, nil, copyToken, current)
+		_, err := copyFixture.receipts.Check(bg, copyToken, current)
 		requireReceiptError(t, err, 409, "receipt_stale", "copy receipt presented to "+cross)
 	}
 
@@ -542,20 +761,24 @@ func diffReceiptsCrossFlowOperationBindingEnforced(t *testing.T, ctx *Context) {
 	exactCurrent.SourceEnvironment = ""
 	exactCurrent.SourceContentRevision = ""
 	exactCurrent.DesiredPayloadHash = "sha256:" + strings.Repeat("d", 64)
-	if _, err := exactFixture.receipts.Validate(bg, nil, exactToken, exactCurrent); err != nil {
-		t.Fatalf("Validate(exact matching): %v", err)
+	if _, err := exactFixture.receipts.Check(bg, exactToken, exactCurrent); err != nil {
+		t.Fatalf("Check(exact matching): %v", err)
 	}
 	for _, cross := range []string{receipts.OperationApplyCopy, receipts.OperationDiffPreview} {
 		current := exactCurrent
 		current.Operation = cross
-		_, err := exactFixture.receipts.Validate(bg, nil, exactToken, current)
+		_, err := exactFixture.receipts.Check(bg, exactToken, current)
 		requireReceiptError(t, err, 409, "receipt_stale", "exact-replace receipt presented to "+cross)
 	}
-	// A changed desired-payload hash is also stale (DFF-007 binding).
+	// A changed desired-payload hash is a hash mismatch (ruling 2:
+	// receipt_hash_mismatch, split from receipt_stale).
 	mismatched := exactCurrent
 	mismatched.DesiredPayloadHash = "sha256:" + strings.Repeat("e", 64)
-	_, err := exactFixture.receipts.Validate(bg, nil, exactToken, mismatched)
-	requireReceiptError(t, err, 409, "receipt_stale", "exact-replace desired-payload hash mismatch")
+	_, err := exactFixture.receipts.Check(bg, exactToken, mismatched)
+	requireReceiptError(t, err, 409, "receipt_hash_mismatch", "exact-replace desired-payload hash mismatch")
+	if !errors.Is(err, receipts.ErrHashMismatch) {
+		t.Errorf("hash mismatch error = %v, want ErrHashMismatch", err)
+	}
 }
 
 // ---- cases: replay attacks (security) ----
@@ -577,7 +800,7 @@ func diffReceiptsReplayAttackConsumedReceipt(t *testing.T, ctx *Context) {
 	key := ctx.NextULID().String()
 	request := diffReceiptsApplyRequest(t, "user:u1", key, token)
 	var executions int64
-	handler := diffReceiptsMakeApplyHandler(fixture, token, &executions)
+	handler := diffReceiptsMakeApplyHandler(fixture.receipts, token, &executions)
 	first, err := fixture.idem.DoTx(bg, request, handler)
 	if err != nil {
 		t.Fatalf("first DoTx: %v", err)
@@ -658,7 +881,7 @@ func diffReceiptsStaleVsCompletedReplayOrdering(t *testing.T, ctx *Context) {
 	key := ctx.NextULID().String()
 	request := diffReceiptsApplyRequest(t, "user:u1", key, token)
 	var executions int64
-	handler := diffReceiptsMakeApplyHandler(fixture, token, &executions)
+	handler := diffReceiptsMakeApplyHandler(fixture.receipts, token, &executions)
 
 	first, err := fixture.idem.DoTx(bg, request, handler)
 	if err != nil {
@@ -710,9 +933,21 @@ func diffReceiptsStaleVsCompletedReplayOrdering(t *testing.T, ctx *Context) {
 }
 
 // diffReceiptsConcurrentRetriesSingleFlight proves concurrent same-key
-// retries single-flight on the leg backend: exactly one execution validates
-// and consumes the receipt, every other caller waits and replays the
-// original result (API-008).
+// retries are gated by the DURABLE record (P4-003 fix round, finding 7): every
+// caller uses a fully INDEPENDENT idempotency.Service and receipts.Service
+// over the same leg database, so no process-local in-flight map is shared and
+// the durable primary-key election plus completed-record replay are what
+// coordinate the callers. The case proves, deterministically:
+//   - while the leader's execution is in flight (its running record durable),
+//     independent callers observe the running record with no local owner and
+//     get the documented 503 idempotency_recovery_required — never a
+//     re-execution (exactly one execution total);
+//   - after completion, independent callers replay the ORIGINAL status and the
+//     BYTE-IDENTICAL result summary from the durable record;
+//   - the receipt is consumed exactly once.
+//
+// All waits are bounded (channel selects with timeouts) — no wall-clock
+// polling and no unbounded WaitGroup waits.
 func diffReceiptsConcurrentRetriesSingleFlight(t *testing.T, ctx *Context) {
 	token := diffReceiptsToken("N")
 	fixture := newDiffReceiptsFixture(t, ctx, token)
@@ -725,50 +960,107 @@ func diffReceiptsConcurrentRetriesSingleFlight(t *testing.T, ctx *Context) {
 	request := diffReceiptsApplyRequest(t, "user:u1", key, token)
 
 	const callers = 8
+	const waitBound = 30 * time.Second
+
+	// The leader: an independent service pair whose handler blocks after its
+	// running record is durable, so every other caller deterministically
+	// observes the in-flight state.
+	leaderIdem, leaderReceipts := newDiffReceiptsIndependentServices(t, ctx)
 	release := make(chan struct{})
+	leaderInside := make(chan struct{})
 	var executions int64
-	var replays int64
-	var failures int64
-	apply := diffReceiptsMakeApplyHandler(fixture, token, &executions)
-	// The leader blocks before doing any work so every other caller piles
-	// up as a single-flight waiter.
-	handler := func(txCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
+	// The leader's apply logic runs WITHOUT its own counting (the wrapper
+	// counts the execution when the handler is ENTERED, before blocking, so
+	// the in-flight phase already observes exactly one execution).
+	leaderApply := diffReceiptsMakeApplyHandler(leaderReceipts, token, nil)
+	leaderHandler := func(txCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
+		atomic.AddInt64(&executions, 1) // the execution has started
+		close(leaderInside)             // the durable running record already exists here
 		<-release
-		return apply(txCtx, tx)
+		return leaderApply(txCtx, tx)
 	}
+	type outcome struct {
+		result idempotency.Result
+		err    error
+	}
+	leaderDone := make(chan outcome, 1)
+	go func() {
+		result, err := leaderIdem.DoTx(bg, request, leaderHandler)
+		leaderDone <- outcome{result: result, err: err}
+	}()
+	select {
+	case <-leaderInside:
+	case <-time.After(waitBound):
+		t.Fatal("leader did not enter the apply handler within the bound")
+	}
+
+	// Phase 1: independent callers while the leader is in flight. The durable
+	// record is running with no local owner in THEIR instances → the
+	// documented 503 idempotency_recovery_required, never a re-execution.
+	for i := 1; i < callers; i++ {
+		idemService, receiptService := newDiffReceiptsIndependentServices(t, ctx)
+		_, err := idemService.DoTx(bg, request, diffReceiptsMakeApplyHandler(receiptService, token, &executions))
+		var contractErr *idempotency.Error
+		if !errors.As(err, &contractErr) || contractErr.Status != 503 || contractErr.Code != "idempotency_recovery_required" {
+			t.Errorf("caller %d during flight: error = %v, want 503 idempotency_recovery_required (durable running record, no local owner)", i, err)
+		}
+	}
+	if got := atomic.LoadInt64(&executions); got != 1 {
+		t.Errorf("executions during flight = %d, want exactly 1 (the durable record gated every independent caller)", got)
+	}
+
+	// Release the leader: it completes the first execution with 200.
+	close(release)
+	var leaderOutcome outcome
+	select {
+	case leaderOutcome = <-leaderDone:
+	case <-time.After(waitBound):
+		t.Fatal("leader did not complete within the bound")
+	}
+	if leaderOutcome.err != nil {
+		t.Fatalf("leader DoTx: %v", leaderOutcome.err)
+	}
+	if leaderOutcome.result.Status != 200 || leaderOutcome.result.Replayed {
+		t.Fatalf("leader = %+v, want first-execution 200", leaderOutcome.result)
+	}
+	originalSummary := append([]byte(nil), leaderOutcome.result.Summary...)
+
+	// Phase 2: independent callers after completion replay the ORIGINAL
+	// status and the BYTE-IDENTICAL summary from the durable record — their
+	// in-flight maps are empty, so the replay provably comes from the
+	// database, not from a shared process-local map.
 	var wg sync.WaitGroup
-	wg.Add(callers)
+	replayDone := make(chan struct{})
 	for i := 0; i < callers; i++ {
-		go func() {
+		wg.Add(1)
+		go func(index int) {
 			defer wg.Done()
-			result, err := fixture.idem.DoTx(bg, request, handler)
+			idemService, receiptService := newDiffReceiptsIndependentServices(t, ctx)
+			result, err := idemService.DoTx(bg, request, diffReceiptsMakeApplyHandler(receiptService, token, &executions))
 			if err != nil {
-				atomic.AddInt64(&failures, 1)
-				t.Errorf("DoTx: %v", err)
+				t.Errorf("replay caller %d: %v", index, err)
 				return
 			}
-			if result.Replayed {
-				atomic.AddInt64(&replays, 1)
+			if !result.Replayed || result.Status != 200 {
+				t.Errorf("replay caller %d = %+v, want replayed 200", index, result)
+				return
 			}
-		}()
+			if string(result.Summary) != string(originalSummary) {
+				t.Errorf("replay caller %d summary = %s, want the byte-identical original %s", index, result.Summary, originalSummary)
+			}
+		}(i)
 	}
-	deadline := time.Now().Add(15 * time.Second)
-	for fixture.idem.WaiterCount() < callers-1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	go func() {
+		wg.Wait()
+		close(replayDone)
+	}()
+	select {
+	case <-replayDone:
+	case <-time.After(waitBound):
+		t.Fatal("replay callers did not finish within the bound")
 	}
-	if got := fixture.idem.WaiterCount(); got != callers-1 {
-		t.Errorf("waiters = %d, want %d", got, callers-1)
-	}
-	close(release)
-	wg.Wait()
-	if executions != 1 {
-		t.Errorf("executions = %d, want exactly 1", executions)
-	}
-	if replays != callers-1 {
-		t.Errorf("replays = %d, want %d", replays, callers-1)
-	}
-	if failures != 0 {
-		t.Errorf("failures = %d", failures)
+	if got := atomic.LoadInt64(&executions); got != 1 {
+		t.Errorf("executions = %d, want exactly 1 across all %d independent callers", got, callers+1)
 	}
 	record, err := fixture.receipts.Lookup(bg, token)
 	if err != nil {
@@ -781,10 +1073,14 @@ func diffReceiptsConcurrentRetriesSingleFlight(t *testing.T, ctx *Context) {
 
 // diffReceiptsControllableClockRetentionExpiry proves the controllable-clock
 // retention/expiry matrix on the leg backend (API-008, DFF-004, ADR-0011
-// section 5):
+// section 5), with cleanup INVOKED at the boundaries (P4-003 fix round,
+// finding 7: row survival without cleanup invoked proves nothing):
 //   - the fixed 900-second receipt validity is never extended by the 400-day
-//     default record retention: long after expiry the metadata row is still
-//     retained, yet a fresh first-time consumption is 409 receipt_expired;
+//     default record retention: cleanup at the retention horizon retains the
+//     row, yet a fresh first-time consumption is 409 receipt_expired;
+//   - the receipt-row cleanup boundary is exact: immediately before the
+//     horizon the row survives, at the horizon it is deleted, and after
+//     removal the token is an unknown 400 invalid_receipt;
 //   - at idempotency expiry (ULID timestamp + 400 days) the same key is 410
 //     idempotency_key_expired without re-execution — one instant before the
 //     boundary it still replays, and after cleanup removed the record the
@@ -794,12 +1090,23 @@ func diffReceiptsControllableClockRetentionExpiry(t *testing.T, ctx *Context) {
 	fixture := newDiffReceiptsFixture(t, ctx, token)
 	bg := context.Background()
 	diffReceiptsSeedRevisionCounter(t, ctx)
-	if _, err := fixture.receipts.Issue(bg, diffReceiptsCopyBinding()); err != nil {
+	issued, err := fixture.receipts.Issue(bg, diffReceiptsCopyBinding())
+	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
 
-	// (a) Fixed 900-second validity vs 400-day record retention.
+	// (a) Fixed 900-second validity vs 400-day record retention, with cleanup
+	// INVOKED at the retention horizon (now minus the 400-day retention):
+	// the row is correctly retained, yet a fresh first-time consumption is
+	// 409 receipt_expired.
 	ctx.Clock.Advance(400 * 24 * time.Hour)
+	removed, err := fixture.receipts.Store().CleanupExpired(bg, ctx.Clock.Now().Add(-400*24*time.Hour))
+	if err != nil {
+		t.Fatalf("CleanupExpired(retention horizon): %v", err)
+	}
+	if removed != 0 {
+		t.Errorf("cleanup at the retention horizon removed %d rows, want 0 (the row is within retention)", removed)
+	}
 	record, err := fixture.receipts.Lookup(bg, token)
 	if err != nil {
 		t.Fatalf("Lookup: %v", err)
@@ -810,7 +1117,7 @@ func diffReceiptsControllableClockRetentionExpiry(t *testing.T, ctx *Context) {
 	freshKey := ctx.NextULID().String()
 	freshRequest := diffReceiptsApplyRequest(t, "user:u1", freshKey, token)
 	var freshExecutions int64
-	fresh, err := fixture.idem.DoTx(bg, freshRequest, diffReceiptsMakeApplyHandler(fixture, token, &freshExecutions))
+	fresh, err := fixture.idem.DoTx(bg, freshRequest, diffReceiptsMakeApplyHandler(fixture.receipts, token, &freshExecutions))
 	if err != nil {
 		t.Fatalf("fresh-key DoTx: %v", err)
 	}
@@ -818,7 +1125,60 @@ func diffReceiptsControllableClockRetentionExpiry(t *testing.T, ctx *Context) {
 		t.Errorf("retained-but-expired receipt = %+v, want recorded 409 receipt_expired", fresh)
 	}
 
-	// (b) Idempotency expiry boundary on a fresh, valid receipt. The clock
+	// (b) The receipt-row cleanup boundary is exact, with cleanup invoked
+	// immediately before / at / after the horizon. The issued receipt's
+	// expires_at is issuedAt + 900s.
+	expiresAt := issued.Record.ExpiresAt
+	before, err := fixture.receipts.Store().CleanupExpired(bg, expiresAt.Add(-time.Millisecond))
+	if err != nil {
+		t.Fatalf("CleanupExpired(before): %v", err)
+	}
+	if before != 0 {
+		t.Errorf("cleanup immediately before the horizon removed %d, want 0", before)
+	}
+	if record, err := fixture.receipts.Lookup(bg, token); err != nil || record == nil {
+		t.Errorf("row survival check immediately before the horizon: record=%v err=%v, want present", record, err)
+	}
+	at, err := fixture.receipts.Store().CleanupExpired(bg, expiresAt)
+	if err != nil {
+		t.Fatalf("CleanupExpired(at): %v", err)
+	}
+	if at != 1 {
+		t.Errorf("cleanup at the horizon removed %d, want exactly 1 (the boundary is inclusive)", at)
+	}
+	if record, err := fixture.receipts.Lookup(bg, token); err != nil || record != nil {
+		t.Errorf("row after cleanup at the horizon: record=%v err=%v, want removed", record, err)
+	}
+	// After removal the token is unknown: a fresh key presenting it is a
+	// recorded 400 invalid_receipt — the registry answers without executing
+	// the domain write.
+	goneKey := ctx.NextULID().String()
+	goneRequest := diffReceiptsApplyRequest(t, "user:u1", goneKey, token)
+	var goneExecutions int64
+	gone, err := fixture.idem.DoTx(bg, goneRequest, diffReceiptsMakeApplyHandler(fixture.receipts, token, &goneExecutions))
+	if err != nil {
+		t.Fatalf("gone-token DoTx: %v", err)
+	}
+	if gone.Status != 400 || gone.Record.FailureCode != "invalid_receipt" {
+		t.Errorf("removed-token result = %+v, want recorded 400 invalid_receipt", gone)
+	}
+	// And a row expiring after the horizon is deleted when cleanup runs past
+	// it (the after-boundary leg).
+	laterToken := diffReceiptsToken("M")
+	laterFixture := newDiffReceiptsFixture(t, ctx, laterToken)
+	laterIssued, err := laterFixture.receipts.Issue(bg, diffReceiptsCopyBinding())
+	if err != nil {
+		t.Fatalf("Issue(later): %v", err)
+	}
+	after, err := laterFixture.receipts.Store().CleanupExpired(bg, laterIssued.Record.ExpiresAt.Add(time.Millisecond))
+	if err != nil {
+		t.Fatalf("CleanupExpired(after): %v", err)
+	}
+	if after < 1 {
+		t.Errorf("cleanup after the horizon removed %d, want at least 1", after)
+	}
+
+	// (c) Idempotency expiry boundary on a fresh, valid receipt. The clock
 	// only moves FORWARD from here (the deterministic ULID generator keeps
 	// its high-water timestamp, so a backwards reset would mint future-dated
 	// keys and trip the 300-second clock-skew rule).
@@ -830,7 +1190,7 @@ func diffReceiptsControllableClockRetentionExpiry(t *testing.T, ctx *Context) {
 	key := ctx.NextULID().String()
 	request := diffReceiptsApplyRequest(t, "user:u1", key, validToken)
 	var executions int64
-	handler := diffReceiptsMakeApplyHandler(validFixture, validToken, &executions)
+	handler := diffReceiptsMakeApplyHandler(validFixture.receipts, validToken, &executions)
 	if _, err := validFixture.idem.DoTx(bg, request, handler); err != nil {
 		t.Fatalf("first DoTx: %v", err)
 	}
@@ -841,12 +1201,12 @@ func diffReceiptsControllableClockRetentionExpiry(t *testing.T, ctx *Context) {
 	expiry := validFixture.idem.Policy().ExpiryAt(keyULID)
 	// One instant before the boundary still replays.
 	ctx.Clock.Set(expiry.Add(-time.Millisecond))
-	before, err := validFixture.idem.DoTx(bg, request, handler)
+	beforeExpiry, err := validFixture.idem.DoTx(bg, request, handler)
 	if err != nil {
 		t.Fatalf("just-before-expiry DoTx: %v", err)
 	}
-	if !before.Replayed {
-		t.Errorf("just before expiry = %+v, want replay", before)
+	if !beforeExpiry.Replayed {
+		t.Errorf("just before expiry = %+v, want replay", beforeExpiry)
 	}
 	// Exactly at the boundary: 410, no re-execution.
 	ctx.Clock.Set(expiry)
@@ -863,19 +1223,19 @@ func diffReceiptsControllableClockRetentionExpiry(t *testing.T, ctx *Context) {
 	// in this scenario minted keys at the same clock instant, so their
 	// records share this expiry instant and are collected too — the
 	// assertion pins the TARGET record's removal, not a global count.)
-	removed, err := validFixture.idem.Store().CleanupExpired(bg, expiry)
+	removedIdem, err := validFixture.idem.Store().CleanupExpired(bg, expiry)
 	if err != nil {
 		t.Fatalf("CleanupExpired: %v", err)
 	}
-	if removed < 1 {
-		t.Errorf("cleanup removed %d, want at least 1", removed)
+	if removedIdem < 1 {
+		t.Errorf("cleanup removed %d, want at least 1", removedIdem)
 	}
-	gone, err := validFixture.idem.Store().Get(bg, request.Scope, key)
+	goneRecord, err := validFixture.idem.Store().Get(bg, request.Scope, key)
 	if err != nil {
 		t.Fatalf("Get after cleanup: %v", err)
 	}
-	if gone != nil {
-		t.Errorf("record still exists after cleanup: %+v", gone)
+	if goneRecord != nil {
+		t.Errorf("record still exists after cleanup: %+v", goneRecord)
 	}
 	_, err = validFixture.idem.DoTx(bg, request, handler)
 	if !errors.As(err, &contractErr) || contractErr.Status != 410 {
@@ -884,98 +1244,6 @@ func diffReceiptsControllableClockRetentionExpiry(t *testing.T, ctx *Context) {
 	if executions != 1 {
 		t.Errorf("executions = %d after cleanup, want 1 (expired keys never re-execute)", executions)
 	}
-}
-
-// ---- service-level fixture (real P2 stack + receipts wired) ----
-
-// diffReceiptsServiceFixture bundles the real P2 stack (through
-// newCRUDFixture) with a second translations.Service that has the P4-003
-// receipts primitive wired in, over the same leg database.
-type diffReceiptsServiceFixture struct {
-	crud     *crudFixture
-	service  *translations.Service
-	receipts *receipts.Service
-}
-
-func newDiffReceiptsServiceFixture(t *testing.T, ctx *Context) *diffReceiptsServiceFixture {
-	t.Helper()
-	crud := newCRUDFixture(t, ctx) // applies the production migrations
-	receiptService, err := receipts.NewService(ctx.DB, ctx.Backend,
-		receipts.WithServiceClock(ctx.Clock.Now))
-	if err != nil {
-		t.Fatalf("NewService(receipts): %v", err)
-	}
-	storeOptions := []domain.StoreOption{
-		domain.WithClock(ctx.Clock.Now),
-		domain.WithIDGenerator(crud.newID),
-	}
-	service, err := translations.NewService(translations.Config{
-		DB:           ctx.DB,
-		Rebind:       ctx.Backend,
-		StoreOptions: storeOptions,
-		Applications: crud.applications,
-		Languages:    crud.languages,
-		Namespaces:   crud.namespaces,
-		Environments: crud.environments,
-		Engine:       crud.engine,
-		Idempotency:  crud.idem,
-		Receipts:     receiptService,
-		Audit:        crud.audit,
-	})
-	if err != nil {
-		t.Fatalf("NewService(translations): %v", err)
-	}
-	return &diffReceiptsServiceFixture{crud: crud, service: service, receipts: receiptService}
-}
-
-// diffReceiptsSeedPair seeds one ordered dev→prod pair through the P2-006
-// store.
-func diffReceiptsSeedPair(t *testing.T, fixture *diffReceiptsServiceFixture, applicationID string) {
-	t.Helper()
-	bg := context.Background()
-	seed := func(env, ns, key, locale, value string) {
-		t.Helper()
-		if _, err := fixture.crud.translations.PutValue(bg, applicationID, env, ns, key, locale, value); err != nil {
-			t.Fatalf("seed %s/%s/%s/%s: %v", env, ns, key, locale, err)
-		}
-	}
-	seed("dev", "app", "created", "en", "new")
-	seed("dev", "app", "shared", "en", "source")
-	seed("prod", "app", "shared", "en", "target")
-	seed("prod", "app", "deleted", "en", "old")
-}
-
-// diffReceiptsCurrentValidation builds the receipts.Validation a
-// first-time consumption presents, derived from one fresh service diff read
-// plus independent per-namespace revision reads — the same current state an
-// apply would revalidate inside its transaction.
-func diffReceiptsCurrentValidation(t *testing.T, ctx *Context, fixture *diffReceiptsServiceFixture, applicationID string, diff translations.EnvironmentDiff, operation string) receipts.Validation {
-	t.Helper()
-	bg := context.Background()
-	namespaceRevisions := make(map[string]string, len(diff.Namespaces))
-	for _, namespace := range diff.Namespaces {
-		revision, err := domain.NamespaceContentRevisionOn(bg, ctx.DB, ctx.Backend, applicationID, diff.TargetEnvironment, namespace)
-		if err != nil {
-			t.Fatalf("NamespaceContentRevisionOn(%s): %v", namespace, err)
-		}
-		namespaceRevisions[namespace] = strconv.FormatInt(revision, 10)
-	}
-	validation := receipts.Validation{
-		Operation:                 operation,
-		ApplicationSlug:           diff.Application,
-		TargetEnvironment:         diff.TargetEnvironment,
-		ScopeNamespaces:           append([]string(nil), diff.Namespaces...),
-		ScopeLocales:              append([]string(nil), diff.Locales...),
-		TargetContentRevision:     diff.TargetVector.ContentRevision,
-		NamespaceContentRevisions: namespaceRevisions,
-		StructureRevision:         diff.TargetVector.StructureRevision,
-		ChangeSetHash:             diff.ChangeSetHash,
-	}
-	if operation != receipts.OperationApplyExactReplace {
-		validation.SourceEnvironment = diff.SourceEnvironment
-		validation.SourceContentRevision = diff.SourceVector.ContentRevision
-	}
-	return validation
 }
 
 // diffReceiptsEnvironmentOnlyReorderInvalidates proves the DOM-011 reorder
@@ -993,14 +1261,7 @@ func diffReceiptsEnvironmentOnlyReorderInvalidates(t *testing.T, ctx *Context) {
 	actor := actorFor(user)
 	diffReceiptsSeedPair(t, fixture, application.ID)
 
-	preview, err := fixture.service.PreviewDiff(bg, actor, translations.PreviewDiffCommand{
-		ApplicationSlug:       application.Slug,
-		SourceEnvironmentSlug: "dev",
-		TargetEnvironmentSlug: "prod",
-	})
-	if err != nil {
-		t.Fatalf("PreviewDiff: %v", err)
-	}
+	preview := diffReceiptsPreview(t, ctx, fixture, actor, application.Slug)
 	token := preview.Receipt.Token
 	before := preview.Diff
 
@@ -1033,9 +1294,10 @@ func diffReceiptsEnvironmentOnlyReorderInvalidates(t *testing.T, ctx *Context) {
 	}
 
 	// The issued receipt is now stale — specifically on the structure
-	// revision binding.
+	// revision binding. The read-only Check path is used: the assertion must
+	// not consume the receipt (ruling 5).
 	current := diffReceiptsCurrentValidation(t, ctx, fixture, application.ID, after, receipts.OperationDiffPreview)
-	_, err = fixture.service.ValidatePreviewReceipt(bg, nil, token, current)
+	_, err = fixture.service.CheckPreviewReceipt(bg, token, current)
 	requireServiceError(t, err, 409, "receipt_stale", "receipt after environment-only reorder")
 	if !strings.Contains(err.Error(), "structure revision") {
 		t.Errorf("error = %v, want the structure-revision mismatch to be reported", err)
@@ -1045,9 +1307,10 @@ func diffReceiptsEnvironmentOnlyReorderInvalidates(t *testing.T, ctx *Context) {
 // diffReceiptsAuthorizationBoundaryEnforced proves the authorization
 // boundary of preview receipt issuance against the REAL stack (AUTH-003,
 // DFF-004): PreviewDiff requires content.read at whole-environment scope on
-// BOTH sides, fail-closed — a caller without grants is denied and NO receipt
-// row is written; a caller with grants obtains a receipt whose binding
-// matches the diff.
+// BOTH sides, fail-closed — a caller without grants is denied and NEITHER a
+// receipt row NOR an idempotency record is written (authorization precedes
+// the idempotency primitive); a caller with grants obtains a receipt whose
+// binding matches the diff.
 func diffReceiptsAuthorizationBoundaryEnforced(t *testing.T, ctx *Context) {
 	fixture := newDiffReceiptsServiceFixture(t, ctx)
 	bg := context.Background()
@@ -1062,6 +1325,7 @@ func diffReceiptsAuthorizationBoundaryEnforced(t *testing.T, ctx *Context) {
 		ApplicationSlug:       application.Slug,
 		SourceEnvironmentSlug: "dev",
 		TargetEnvironmentSlug: "prod",
+		IdempotencyKey:        ctx.NextULID().String(),
 	})
 	requireServiceError(t, err, 403, translations.CodePermissionDenied, "preview without grants")
 	var count int
@@ -1071,19 +1335,18 @@ func diffReceiptsAuthorizationBoundaryEnforced(t *testing.T, ctx *Context) {
 	if count != 0 {
 		t.Errorf("receipt records = %d, want 0 for a denied preview", count)
 	}
+	if err := ctx.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM idempotency_records").Scan(&count); err != nil {
+		t.Fatalf("count idempotency records: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("idempotency records = %d, want 0 for a denied preview (authorization precedes the primitive)", count)
+	}
 
 	// A caller holding content.read on the application obtains a receipt
-	// binding the diff (operation diffPreview by default).
+	// binding the diff (operation previewDiff by default).
 	reviewer := fixture.crud.createUser(t, "reviewer@example.com")
 	fixture.crud.grant(t, application.ID, reviewer.ID, "content.read")
-	preview, err := fixture.service.PreviewDiff(bg, actorFor(reviewer), translations.PreviewDiffCommand{
-		ApplicationSlug:       application.Slug,
-		SourceEnvironmentSlug: "dev",
-		TargetEnvironmentSlug: "prod",
-	})
-	if err != nil {
-		t.Fatalf("PreviewDiff(granted): %v", err)
-	}
+	preview := diffReceiptsPreview(t, ctx, fixture, actorFor(reviewer), application.Slug)
 	if !receipts.ValidTokenFormat(preview.Receipt.Token) {
 		t.Errorf("token %q does not match ^r1_[A-Za-z0-9_-]{43}$", preview.Receipt.Token)
 	}
@@ -1093,9 +1356,288 @@ func diffReceiptsAuthorizationBoundaryEnforced(t *testing.T, ctx *Context) {
 		binding.TargetEnvironment != "prod" ||
 		binding.SourceEnvironment != "dev" ||
 		binding.ChangeSetHash != preview.Diff.ChangeSetHash {
-		t.Errorf("binding = %+v, want the diffPreview binding of the dev→prod diff", binding)
+		t.Errorf("binding = %+v, want the previewDiff binding of the dev→prod diff", binding)
 	}
 	if preview.Receipt.Record.ExpiresAt.Sub(preview.Receipt.Record.IssuedAt) != receipts.Validity {
 		t.Errorf("validity = %s, want %s", preview.Receipt.Record.ExpiresAt.Sub(preview.Receipt.Record.IssuedAt), receipts.Validity)
+	}
+}
+
+// ---- cases: idempotent preview issuance (P4-003 fix round, finding 1) ----
+
+// diffReceiptsPreviewReplayRedactsReceipt proves the API-008 integration of
+// preview issuance against the REAL stack (P4-003 fix round, finding 1): an
+// ordinary same-key retry REPLAYS the original status and byte-identical
+// bounded summary with receiptRedacted:true and NEVER a reusable raw token
+// (no fresh receipt row is minted), while a same-key retry with a different
+// payload is 409 idempotency_payload_mismatch.
+func diffReceiptsPreviewReplayRedactsReceipt(t *testing.T, ctx *Context) {
+	fixture := newDiffReceiptsServiceFixture(t, ctx)
+	bg := context.Background()
+	application := fixture.crud.createApplication(t, "acme")
+	fixture.crud.buildStructure(t, application.ID)
+	user := fixture.crud.createUser(t, "reviewer@example.com")
+	fixture.crud.grantReadWrite(t, application.ID, user.ID)
+	actor := actorFor(user)
+	diffReceiptsSeedPair(t, fixture, application.ID)
+
+	key := ctx.NextULID().String()
+	cmd := translations.PreviewDiffCommand{
+		ApplicationSlug:       application.Slug,
+		SourceEnvironmentSlug: "dev",
+		TargetEnvironmentSlug: "prod",
+		IdempotencyKey:        key,
+	}
+	first, err := fixture.service.PreviewDiff(bg, actor, cmd)
+	if err != nil {
+		t.Fatalf("PreviewDiff(first): %v", err)
+	}
+	if first.Replayed || first.Receipt.Token == "" || first.Status != 200 {
+		t.Fatalf("first = %+v, want first-execution 200 with the raw token", first)
+	}
+
+	// An ordinary retry of the same key and payload replays.
+	retry, err := fixture.service.PreviewDiff(bg, actor, cmd)
+	if err != nil {
+		t.Fatalf("PreviewDiff(retry): %v", err)
+	}
+	if !retry.Replayed || !retry.ReceiptRedacted {
+		t.Fatalf("retry = %+v, want replayed with receiptRedacted", retry)
+	}
+	if retry.Receipt.Token != "" {
+		t.Errorf("replay returned a raw receipt token %q; replays must never return a reusable capability", retry.Receipt.Token)
+	}
+	if retry.Status != first.Status || string(retry.Summary) != string(first.Summary) {
+		t.Errorf("replay status/summary = %d/%s, want the original %d/%s", retry.Status, retry.Summary, first.Status, first.Summary)
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(retry.Summary, &summary); err != nil {
+		t.Fatalf("parse replayed summary: %v", err)
+	}
+	if summary["receiptRedacted"] != true {
+		t.Errorf("replayed summary lacks receiptRedacted:true: %s", retry.Summary)
+	}
+	// No fresh receipt was minted by the retry.
+	var count int
+	if err := ctx.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&count); err != nil {
+		t.Fatalf("count receipt records: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("receipt records = %d, want exactly 1 (the retry must not mint a fresh token)", count)
+	}
+
+	// The same key with a different payload is 409
+	// idempotency_payload_mismatch, never a silent replay.
+	changed := cmd
+	changed.Limit = 5
+	_, err = fixture.service.PreviewDiff(bg, actor, changed)
+	var serviceErr *translations.Error
+	if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "idempotency_payload_mismatch" {
+		t.Fatalf("changed-payload error = %v, want 409 idempotency_payload_mismatch", err)
+	}
+}
+
+// diffReceiptsDeclaredRevisionBasisOrdering proves the ADR-0011 section 3
+// step 4 ordering for the preview flow's declared review basis (P4-003 fix
+// round, finding 1): the completed-record lookup precedes the stale revision
+// check, so an own-commit retry replays the original result even after the
+// state moved past the declared revisions, while a FRESH key presenting the
+// same stale declared basis is a recorded 409 diff_snapshot_changed that its
+// own retry replays.
+func diffReceiptsDeclaredRevisionBasisOrdering(t *testing.T, ctx *Context) {
+	fixture := newDiffReceiptsServiceFixture(t, ctx)
+	bg := context.Background()
+	application := fixture.crud.createApplication(t, "acme")
+	fixture.crud.buildStructure(t, application.ID)
+	user := fixture.crud.createUser(t, "reviewer@example.com")
+	fixture.crud.grantReadWrite(t, application.ID, user.ID)
+	actor := actorFor(user)
+	diffReceiptsSeedPair(t, fixture, application.ID)
+
+	probe, err := fixture.service.DiffEnvironments(bg, actor, translations.DiffCommand{
+		ApplicationSlug: application.Slug, SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod",
+	})
+	if err != nil {
+		t.Fatalf("DiffEnvironments: %v", err)
+	}
+	key := ctx.NextULID().String()
+	cmd := translations.PreviewDiffCommand{
+		ApplicationSlug:               application.Slug,
+		SourceEnvironmentSlug:         "dev",
+		TargetEnvironmentSlug:         "prod",
+		IdempotencyKey:                key,
+		ExpectedSourceContentRevision: probe.SourceVector.ContentRevision,
+		ExpectedTargetContentRevision: probe.TargetVector.ContentRevision,
+		ExpectedStructureRevision:     probe.TargetVector.StructureRevision,
+	}
+	first, err := fixture.service.PreviewDiff(bg, actor, cmd)
+	if err != nil {
+		t.Fatalf("PreviewDiff(first): %v", err)
+	}
+	if first.Status != 200 {
+		t.Fatalf("first status = %d, want 200", first.Status)
+	}
+
+	// Move the state past the declared basis with a REAL edit.
+	if _, err := fixture.crud.translations.PutValue(bg, application.ID, "prod", "app", "shared", "en", "moved"); err != nil {
+		t.Fatalf("edit target: %v", err)
+	}
+
+	// The own-commit retry replays the original 200 — the completed record
+	// is looked up BEFORE the stale revision check.
+	retry, err := fixture.service.PreviewDiff(bg, actor, cmd)
+	if err != nil {
+		t.Fatalf("PreviewDiff(retry): %v", err)
+	}
+	if !retry.Replayed || retry.Status != 200 {
+		t.Errorf("retry = %+v, want replayed 200 (completed-record lookup precedes stale checks)", retry)
+	}
+
+	// A FRESH key presenting the same now-stale declared basis is a recorded
+	// 409 diff_snapshot_changed…
+	staleCmd := cmd
+	staleCmd.IdempotencyKey = ctx.NextULID().String()
+	stale, err := fixture.service.PreviewDiff(bg, actor, staleCmd)
+	if err != nil {
+		t.Fatalf("PreviewDiff(stale basis): %v", err)
+	}
+	if stale.Status != 409 || stale.Code != translations.CodeDiffSnapshotChanged {
+		t.Fatalf("stale basis = %+v, want recorded 409 %s", stale, translations.CodeDiffSnapshotChanged)
+	}
+	// …and its own retry replays the recorded 409.
+	staleRetry, err := fixture.service.PreviewDiff(bg, actor, staleCmd)
+	if err != nil {
+		t.Fatalf("PreviewDiff(stale retry): %v", err)
+	}
+	if !staleRetry.Replayed || staleRetry.Status != 409 {
+		t.Errorf("stale retry = %+v, want replayed 409", staleRetry)
+	}
+}
+
+// diffReceiptsTornReadOneSnapshotBinding proves the one-snapshot binding of
+// preview issuance (P4-003 fix round, finding 2) on the leg backend:
+//   - deterministically, the repeatable-read snapshot mechanism the issuance
+//     relies on: inside one repeatable-read transaction, a write that commits
+//     CONCURRENTLY from the pool must not change what the transaction reads;
+//   - under a concurrent writer, every issued receipt's binding satisfies the
+//     single-writer invariant — the bound target content revision equals the
+//     SUM of the bound per-namespace content revisions (every write in this
+//     scenario touches exactly one namespace of the target environment, and
+//     each actual-change write advances the environment revision and that
+//     namespace's revision by exactly one in the same transaction). A torn
+//     read — diff and environment revision from one state, namespace
+//     revisions from another — breaks the invariant.
+func diffReceiptsTornReadOneSnapshotBinding(t *testing.T, ctx *Context) {
+	fixture := newDiffReceiptsServiceFixture(t, ctx)
+	bg := context.Background()
+	application := fixture.crud.createApplication(t, "acme")
+	fixture.crud.buildStructure(t, application.ID)
+	user := fixture.crud.createUser(t, "reviewer@example.com")
+	fixture.crud.grantReadWrite(t, application.ID, user.ID)
+	actor := actorFor(user)
+	diffReceiptsSeedPair(t, fixture, application.ID)
+
+	// (i) Deterministic proof of the snapshot mechanism: a concurrent write
+	// that commits while a repeatable-read transaction is open must not
+	// change what that transaction reads.
+	tx, err := ctx.DB.BeginTx(bg, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin snapshot tx: %v", err)
+	}
+	beforeRevision, err := domain.EnvironmentContentRevisionOn(bg, tx, ctx.Backend, application.ID, "prod")
+	if err != nil {
+		t.Fatalf("read revision inside tx: %v", err)
+	}
+	if _, err := fixture.crud.translations.PutValue(bg, application.ID, "prod", "app", "iso-probe", "en", "v1"); err != nil {
+		t.Fatalf("concurrent write: %v", err)
+	}
+	insideRevision, err := domain.EnvironmentContentRevisionOn(bg, tx, ctx.Backend, application.ID, "prod")
+	if err != nil {
+		t.Fatalf("re-read revision inside tx: %v", err)
+	}
+	if insideRevision != beforeRevision {
+		t.Errorf("repeatable-read snapshot moved inside one transaction: %d → %d (a concurrent commit leaked in)", beforeRevision, insideRevision)
+	}
+	_ = tx.Rollback()
+	outsideRevision, err := domain.EnvironmentContentRevisionOn(bg, ctx.DB, ctx.Backend, application.ID, "prod")
+	if err != nil {
+		t.Fatalf("read revision outside tx: %v", err)
+	}
+	if outsideRevision != beforeRevision+1 {
+		t.Errorf("post-write read outside the snapshot = %d, want %d (the concurrent write must be visible outside)", outsideRevision, beforeRevision+1)
+	}
+
+	// (ii) Under a concurrent writer, every issued receipt satisfies the
+	// single-writer invariant. The writer paces its writes (a short sleep
+	// between them): the SQLite adapter serializes writers through immediate
+	// transactions with a 5s busy timeout, so a zero-pause hot loop would
+	// starve the preview's own write transactions rather than exercise the
+	// binding; the invariant needs writes to land between preview reads,
+	// which any interleaving provides. The stop channel is closed via defer
+	// so a failing assertion still stops the writer before the leg's
+	// cleanup closes the database.
+	const previews = 24
+	stop := make(chan struct{})
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := fixture.crud.translations.PutValue(bg, application.ID, "prod", "app", fmt.Sprintf("conc-%d", i), "en", fmt.Sprintf("v%d", i)); err != nil {
+				select {
+				case <-stop:
+					return // teardown race: the test is already ending
+				default:
+				}
+				t.Errorf("concurrent writer PutValue: %v", err)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	defer func() {
+		close(stop)
+		writerDone := make(chan struct{})
+		go func() {
+			writerWG.Wait()
+			close(writerDone)
+		}()
+		select {
+		case <-writerDone:
+		case <-time.After(30 * time.Second):
+			t.Error("concurrent writer did not stop within the bound")
+		}
+	}()
+	for i := 0; i < previews; i++ {
+		result, err := fixture.service.PreviewDiff(bg, actor, translations.PreviewDiffCommand{
+			ApplicationSlug:       application.Slug,
+			SourceEnvironmentSlug: "dev",
+			TargetEnvironmentSlug: "prod",
+			IdempotencyKey:        ctx.NextULID().String(),
+		})
+		if err != nil {
+			t.Fatalf("PreviewDiff(%d) under concurrent write: %v", i, err)
+		}
+		binding := result.Receipt.Record.Binding
+		target, err := strconv.ParseInt(binding.TargetContentRevision, 10, 64)
+		if err != nil {
+			t.Fatalf("parse bound target revision %q: %v", binding.TargetContentRevision, err)
+		}
+		var namespaceSum int64
+		for namespace, revision := range binding.NamespaceContentRevisions {
+			parsed, err := strconv.ParseInt(revision, 10, 64)
+			if err != nil {
+				t.Fatalf("parse bound namespace revision %s=%q: %v", namespace, revision, err)
+			}
+			namespaceSum += parsed
+		}
+		if target != namespaceSum {
+			t.Errorf("preview %d: TORN binding — target content revision %d != Σ namespace revisions %d %v (diff and namespace revisions came from different states)", i, target, namespaceSum, binding.NamespaceContentRevisions)
+		}
 	}
 }

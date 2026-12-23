@@ -68,6 +68,7 @@ import (
 	"github.com/sempeters/i18n/internal/canonical"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/idempotency"
+	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/snapshotfile"
 	"github.com/sempeters/i18n/internal/translations"
 )
@@ -125,6 +126,15 @@ const (
 	// ALREADY-REGISTERED rate_limited code (429, retryable, Retry-After
 	// required per docs/contract/error-codes-v1.json).
 	CodeRateLimited = "rate_limited"
+	// P4-003 fix round (finding 4): the receipt-flow contract codes the
+	// service propagates directly in receipt flows (ValidatePreviewReceipt /
+	// CheckPreviewReceipt / preview issuance rejections carry the receipts
+	// package's registry codes through the service layer). All are registered
+	// in docs/contract/error-codes-v1.json; this package adds no new codes.
+	CodeInvalidReceipt      = "invalid_receipt"
+	CodeReceiptStale        = "receipt_stale"
+	CodeReceiptExpired      = "receipt_expired"
+	CodeReceiptHashMismatch = "receipt_hash_mismatch"
 )
 
 // Fixed error-envelope messages. They are package constants so every call
@@ -306,6 +316,14 @@ func staticMessage(code string) string {
 		return "the request rate limit is exceeded; retry after the indicated delay"
 	case CodeUnsupportedMediaType:
 		return "the request media type is not accepted; use the versioned canonical JSON or NDJSON media type"
+	case CodeInvalidReceipt:
+		return "the receipt token is not valid"
+	case CodeReceiptStale:
+		return "the receipt no longer matches the current state; request a fresh preview"
+	case CodeReceiptExpired:
+		return "the receipt has expired; request a fresh preview"
+	case CodeReceiptHashMismatch:
+		return "the receipt does not match the presented payload; request a fresh preview"
 	default:
 		return messageInternalError
 	}
@@ -331,16 +349,21 @@ func staticMessage(code string) string {
 //     storage-unavailable sentinels because a deadline firing during a
 //     database operation wraps the context error inside a storage-error
 //     chain, and the timeout is the root cause (P3-008 round-1 TESTS).
-//  4. Either storage-unavailable sentinel maps to a retryable 503
+//  4. Either storage-unavailable sentinel — domain, idempotency, or
+//     receipts (P4-003 fix round, finding 4) — maps to a retryable 503
 //     database_unavailable (ADR-0026 D2) via errors.Is on the WHOLE wrapped
 //     chain — checked BEFORE the *translations.Error branch (P2-009 round-1
 //     F4): the service wraps every handler error in a *translations.Error,
 //     so a service-code-first order made this branch unreachable for
 //     service-originated infrastructure failures and they surfaced as 500
 //     internal_error instead of the mandated 503.
-//  5. A *translations.Error maps its service-namespace code onto the
-//     registry via mapServiceCode.
-//  6. Anything else is a 500.
+//  5. A raw *receipts.Error (P4-003 fix round, finding 4) carries its
+//     registered status/code directly — defense in depth for any path that
+//     leaks the primitive's error unwrapped.
+//  6. A *translations.Error maps its service-namespace code onto the
+//     registry via mapServiceCode (which also passes through the
+//     receipt-flow registry codes the service propagates directly).
+//  7. Anything else is a 500.
 //
 // P3-008 round-1: mapError takes the handler's configured retryAfterSeconds
 // so that every 503 overloaded path (snapshot-storage saturation, handler
@@ -387,7 +410,7 @@ func mapError(err error, retryAfterSeconds int) contractError {
 			Message: staticMessage(CodeOverloaded), Retryable: true, RetryAfterSeconds: retryAfterSeconds,
 		}
 	}
-	if errors.Is(err, domain.ErrStorageUnavailable) || errors.Is(err, idempotency.ErrStorageUnavailable) {
+	if errors.Is(err, domain.ErrStorageUnavailable) || errors.Is(err, idempotency.ErrStorageUnavailable) || errors.Is(err, receipts.ErrStorageUnavailable) {
 		return contractError{
 			Status: http.StatusServiceUnavailable, Code: CodeDatabaseUnavailable,
 			Message: messageDatabaseUnavailable, Retryable: true, RetryAfterSeconds: databaseUnavailableRetryAfterSeconds,
@@ -414,6 +437,21 @@ func mapError(err error, retryAfterSeconds int) contractError {
 		return contractError{
 			Status: http.StatusServiceUnavailable, Code: CodeOverloaded,
 			Message: staticMessage(CodeOverloaded), Retryable: true, RetryAfterSeconds: retryAfterSeconds,
+		}
+	}
+	// P4-003 fix round (finding 4): a raw *receipts.Error that reaches the
+	// HTTP layer unwrapped carries its registered status and code directly
+	// (the service normally wraps receipt rejections into a *translations.Error
+	// preserving status/code, so this branch is defense in depth for any path
+	// that leaks the primitive's error). It is checked AFTER the storage
+	// sentinels so an infrastructure failure inside a receipt flow still maps
+	// to 503 database_unavailable.
+	var receiptErr *receipts.Error
+	if errors.As(err, &receiptErr) {
+		return contractError{
+			Status:  receiptErr.Status,
+			Code:    receiptErr.Code,
+			Message: staticMessage(receiptErr.Code),
 		}
 	}
 	var svcErr *translations.Error
@@ -469,6 +507,23 @@ func mapServiceCode(code string) contractError {
 		return contractError{Status: http.StatusConflict, Code: CodeRevisionConflict, Message: messageDiffSnapshotChanged}
 	case translations.CodeInternalError:
 		return contractError{Status: http.StatusInternalServerError, Code: CodeInternalError, Message: messageInternalError}
+	case CodeInvalidReceipt:
+		// P4-003 fix round (finding 4): the receipt-flow registry codes the
+		// service propagates directly (the receipts package's contract
+		// errors carry their registered status/code through the service
+		// layer). Each maps to its registered status with a fixed message.
+		return contractError{Status: http.StatusBadRequest, Code: CodeInvalidReceipt, Message: staticMessage(CodeInvalidReceipt)}
+	case CodeReceiptStale:
+		return contractError{Status: http.StatusConflict, Code: CodeReceiptStale, Message: staticMessage(CodeReceiptStale)}
+	case CodeReceiptExpired:
+		return contractError{Status: http.StatusConflict, Code: CodeReceiptExpired, Message: staticMessage(CodeReceiptExpired)}
+	case CodeReceiptHashMismatch:
+		return contractError{Status: http.StatusConflict, Code: CodeReceiptHashMismatch, Message: staticMessage(CodeReceiptHashMismatch)}
+	case CodeValidationFailed:
+		// The service emits the registry's validation_failed directly for
+		// receipt-issuance rejections (P4-003 fix-round ruling 2); pass it
+		// through with its registered status instead of collapsing to 500.
+		return contractError{Status: http.StatusBadRequest, Code: CodeValidationFailed, Message: messageValidationFailed}
 	default:
 		// Idempotency contract codes reach here only when they were not
 		// wrapped in an *idempotency.Error (defensive); they are already

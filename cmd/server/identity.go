@@ -15,6 +15,7 @@ import (
 	"github.com/sempeters/i18n/internal/config"
 	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/identity"
+	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/secrets"
 	"github.com/sempeters/i18n/internal/storage/contract"
 )
@@ -34,8 +35,16 @@ type identityStack struct {
 	service     *identity.Service
 	bootstrap   *identity.BootstrapService
 	idempotency *idempotency.Service
-	logout      *identity.LogoutHandler
-	handler     http.Handler
+	// receipts is the P4-003 opaque preview-receipt primitive, constructed
+	// here alongside the shared idempotency service so the API composition
+	// root (newAPIStack) wires it into the translations service and the
+	// retention janitor enforces receipt_records retention (P4-003 fix
+	// round, finding 5: no production code constructed receipts.Service, so
+	// the real server's preview/validate handlers returned 500 and
+	// receipt_records had no retention enforcement).
+	receipts *receipts.Service
+	logout   *identity.LogoutHandler
+	handler  http.Handler
 	// identityHandler is the raw P1-003 *identity.Handler (before it is
 	// combined with the logout route into handler). The P2-014 composition
 	// root uses its RequireCSRF method to wrap cookie-authenticated API
@@ -284,6 +293,15 @@ func newIdentityStack(ctx context.Context, cfg config.Config, handle *contract.H
 	if err != nil {
 		return nil, fmt.Errorf("construct idempotency service: %w", err)
 	}
+	// P4-003 fix round (finding 5): the production composition root must
+	// construct the receipts primitive — the preview/validate handlers fail
+	// closed with a coded 500 without it. The receipt validity is the fixed
+	// 900 seconds (never configured); the record retention horizon comes from
+	// the configured idempotency retention at cleanup time.
+	receiptService, err := receipts.NewService(handle, handle.Backend)
+	if err != nil {
+		return nil, fmt.Errorf("construct receipts service: %w", err)
+	}
 	logoutHandler, err := identity.NewLogoutHandler(handle, handle.Backend, service, policy, idemService,
 		identity.WithLogoutAuditRecorder(bridge))
 	if err != nil {
@@ -298,8 +316,13 @@ func newIdentityStack(ctx context.Context, cfg config.Config, handle *contract.H
 	// logged and never stop the loop: a transient database error must not
 	// permanently disable hygiene. Expiry decisions never depend on the row
 	// being present (they derive from the ULID timestamp), so cleanup never
-	// makes an expired key executable or replayable again.
-	go runIdempotencyRetentionJanitor(ctx, idemService, logoutHandler, identity.DefaultIdempotencyJanitorInterval, func(err error) {
+	// makes an expired key executable or replayable again. P4-003 fix round
+	// (finding 5): the janitor also enforces receipt_records retention —
+	// receipt metadata is retained for the configured idempotency retention
+	// PAST its fixed 900-second validity (the cleanup horizon is now minus
+	// the retention), and validity decisions never depend on row presence, so
+	// cleanup never makes an expired receipt usable.
+	go runIdempotencyRetentionJanitor(ctx, idemService, receiptService, logoutHandler, cfg.Retention.Idempotency, identity.DefaultIdempotencyJanitorInterval, func(err error) {
 		slog.Warn("idempotency retention janitor cleanup failed", "error", err)
 	})
 
@@ -322,6 +345,7 @@ func newIdentityStack(ctx context.Context, cfg config.Config, handle *contract.H
 		service:         service,
 		bootstrap:       bootstrapService,
 		idempotency:     idemService,
+		receipts:        receiptService,
 		logout:          logoutHandler,
 		handler:         authMux,
 		identityHandler: handler,
@@ -329,13 +353,20 @@ func newIdentityStack(ctx context.Context, cfg config.Config, handle *contract.H
 }
 
 // runIdempotencyRetentionJanitor periodically deletes expired idempotency
-// records and logout replay proofs until ctx is canceled (P2-001 review
-// round 1, F3). It runs one cleanup immediately (boot time) and then on every
-// interval tick, mirroring the OIDC flow-state janitor pattern. Cleanup
-// failures are reported through onError (nil drops them) and never stop the
-// loop. Expiry decisions never depend on row presence — they derive from the
-// ULID timestamp — so cleanup never makes an expired key executable again.
-func runIdempotencyRetentionJanitor(ctx context.Context, idem *idempotency.Service, logout *identity.LogoutHandler, interval time.Duration, onError func(error)) {
+// records, logout replay proofs, and expired receipt records until ctx is
+// canceled (P2-001 review round 1, F3; P4-003 fix round, finding 5). It runs
+// one cleanup immediately (boot time) and then on every interval tick,
+// mirroring the OIDC flow-state janitor pattern. Cleanup failures are
+// reported through onError (nil drops them) and never stop the loop. Expiry
+// decisions never depend on row presence — they derive from the ULID
+// timestamp (idempotency) or the stored issued_at/expires_at (receipts) — so
+// cleanup never makes an expired key or receipt executable again.
+//
+// The receipt cleanup horizon is now minus the configured idempotency
+// retention: receipt metadata is retained for that retention PAST its fixed
+// 900-second validity (retention never extends validity), and the store's
+// bounded-batch CleanupExpired does the deletion.
+func runIdempotencyRetentionJanitor(ctx context.Context, idem *idempotency.Service, receiptService *receipts.Service, logout *identity.LogoutHandler, receiptRetention time.Duration, interval time.Duration, onError func(error)) {
 	if interval <= 0 {
 		return
 	}
@@ -346,6 +377,11 @@ func runIdempotencyRetentionJanitor(ctx context.Context, idem *idempotency.Servi
 		}
 		if _, err := logout.CleanupExpiredLogoutProofs(ctx, now); err != nil && onError != nil {
 			onError(fmt.Errorf("logout_replay_records cleanup: %w", err))
+		}
+		if receiptService != nil {
+			if _, err := receiptService.Store().CleanupExpired(ctx, now.Add(-receiptRetention)); err != nil && onError != nil {
+				onError(fmt.Errorf("receipt_records cleanup: %w", err))
+			}
 		}
 	}
 	run()

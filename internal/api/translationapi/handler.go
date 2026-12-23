@@ -233,6 +233,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+translations.RouteDiffValues, h.handleDiffValues)
 	mux.HandleFunc("GET "+translations.RouteDiffKeys, h.handleDiffKeys)
 	mux.HandleFunc("GET "+translations.RouteDiffExport, h.handleDiffExport)
+	// P4-003 fix round (finding 3): the registered diff-preview endpoint
+	// (OpenAPI operationId previewDiff) — the idempotency-integrated
+	// preview issuance that returns the summary counts, the paginated
+	// value details, and the opaque receipt under one snapshot identity.
+	mux.HandleFunc("POST "+translations.RouteDiffPreview, h.handleDiffPreview)
 }
 
 // requestScope is the validated, resolved, and authorized target of one
@@ -381,11 +386,13 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 
 // setReplayHeaders sets the API-008 replay-contract headers required on every
 // recorded outcome (first execution and replay): Idempotency-Replayed,
-// Idempotency-Payload-Hash, and Idempotency-Expires-At.
-func setReplayHeaders(w http.ResponseWriter, replayed bool, result translations.MutationResult) {
+// Idempotency-Payload-Hash, and Idempotency-Expires-At. It takes the record
+// metadata directly so every recorded-outcome flow (mutations and the P4-003
+// preview issuance) shares one header contract.
+func setReplayHeaders(w http.ResponseWriter, replayed bool, record translations.MutationRecordMeta) {
 	w.Header().Set("Idempotency-Replayed", strconv.FormatBool(replayed))
-	w.Header().Set("Idempotency-Payload-Hash", result.Record.PayloadHash)
-	w.Header().Set("Idempotency-Expires-At", formatAPITimestamp(result.Record.ExpiresAt))
+	w.Header().Set("Idempotency-Payload-Hash", record.PayloadHash)
+	w.Header().Set("Idempotency-Expires-At", formatAPITimestamp(record.ExpiresAt))
 }
 
 // recordCompletedAt renders the record's completion instant for the envelope,
@@ -434,7 +441,7 @@ func (h *Handler) writeFirstSuccess(w http.ResponseWriter, operation string, res
 		h.errors.write(w, http.StatusInternalServerError, CodeInternalError, messageInternalError, false, 0)
 		return
 	}
-	setReplayHeaders(w, false, result)
+	setReplayHeaders(w, false, result.Record)
 	h.errors.writeCanonicalJSON(w, result.Status, map[string]any{
 		"schemaVersion": 1,
 		"kind":          "mutation-result",
@@ -464,7 +471,7 @@ func (h *Handler) writeRecordedFailure(w http.ResponseWriter, result translation
 	// recorded status is always a failure status (P2-009 round-1 quality
 	// minor 6: the former defensive re-derivation was unreachable).
 	status := result.Status
-	setReplayHeaders(w, false, result)
+	setReplayHeaders(w, false, result.Record)
 	h.errors.write(w, status, ce.Code, ce.Message, ce.Retryable, ce.RetryAfterSeconds)
 }
 
@@ -478,7 +485,7 @@ func (h *Handler) writeReplayEnvelope(w http.ResponseWriter, operation string, r
 		h.errors.write(w, http.StatusInternalServerError, CodeInternalError, messageInternalError, false, 0)
 		return
 	}
-	setReplayHeaders(w, true, result)
+	setReplayHeaders(w, true, result.Record)
 	envelope := map[string]any{
 		"schemaVersion":  1,
 		"kind":           "idempotent-replay",

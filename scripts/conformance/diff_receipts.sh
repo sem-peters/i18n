@@ -45,7 +45,14 @@ trap 'rm -rf "$work_dir"' EXIT
 
 "$go_binary" build -buildvcs=false -o "$work_dir/conformance" ./cmd/conformance
 set +e
-"$work_dir/conformance" -suite "$suite" -summary "$summary_file"
+# P4-003 fix round (finding 9): run the suite's inner `go test` with the race
+# detector and a bounded timeout. The inner test invocation lives inside the
+# conformance adapter binary (cmd/conformance owns its command line), so the
+# wrapper exports the flags through GOFLAGS, which the adapter's leg
+# environment passes through to its `go test` subprocess: a data race now
+# fails the leg and a hung suite fails within the bound instead of blocking
+# the verification forever.
+GOFLAGS="-race -timeout=20m ${GOFLAGS:-}" "$work_dir/conformance" -suite "$suite" -summary "$summary_file"
 status=$?
 set -e
 exit "$status"

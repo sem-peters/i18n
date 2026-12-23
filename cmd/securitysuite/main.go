@@ -33,10 +33,18 @@ import (
 )
 
 const (
-	helperEnv   = "I18N_CONFORMANCE_TEST_HELPER"
-	backendEnv  = "I18N_CONFORMANCE_BACKEND"
-	testName    = "TestSecuritySuite"
-	testCommand = "go test -json -count=1 -run ^TestSecuritySuite$ ./cmd/securitysuite"
+	helperEnv  = "I18N_CONFORMANCE_TEST_HELPER"
+	backendEnv = "I18N_CONFORMANCE_BACKEND"
+	testName   = "TestSecuritySuite"
+	// P4-003 fix round (finding 9): the leg's go test runs with the race
+	// detector and a bounded timeout, so a data race fails the leg and a
+	// hung suite fails within a bound instead of blocking the verification
+	// forever. The conformance wrapper scripts export the same flags through
+	// GOFLAGS for the conformance adapter (cmd/conformance owns its own
+	// command line).
+	legTestRace    = "-race"
+	legTestTimeout = "20m"
+	testCommand    = "go test -race -timeout 20m -json -count=1 -run ^TestSecuritySuite$ ./cmd/securitysuite"
 )
 
 type testEvent struct {
@@ -59,10 +67,16 @@ type legResult struct {
 }
 
 type legOutcome struct {
-	result   legResult
-	events   []testEvent
-	exitCode int
-	parseErr error
+	result legResult
+	events []testEvent
+	// rawEvents are the raw go test JSON events, retained for the exact
+	// case-evidence validation (P4-003 fix round, finding 10:
+	// conformance.ValidateRawCaseEvents rejects missing, duplicate,
+	// unexpected, or other-backend case evidence — the process-level
+	// evaluateLeg alone only required ONE passing case event).
+	rawEvents []json.RawMessage
+	exitCode  int
+	parseErr  error
 }
 
 func main() {
@@ -142,7 +156,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			backendResult.Error = &summary.Failure{Code: "postgres_dsn_required", Message: "postgres_dsn_required: set " + conformance.EnvConformancePostgresDSN}
 		} else {
 			outcome := executeLeg(ctx, root, *suiteName, backend, dsn, goBinary, stderr)
-			passed, code, message := evaluateLeg(outcome, backend)
+			passed, code, message := evaluateLegWithCaseEvidence(outcome, backend, suite)
 			backendResult.Result = marshalResult(outcome.result)
 			if passed {
 				backendResult.Status = summary.StatusPassed
@@ -183,7 +197,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // executeLeg runs one backend leg in a subprocess and captures the raw go
 // test JSON events.
 func executeLeg(ctx context.Context, root, suiteName, backend, dsn, goBinary string, console io.Writer) legOutcome {
-	command := exec.CommandContext(ctx, goBinary, "test", "-json", "-count=1", "-run", "^"+testName+"$", "./cmd/securitysuite")
+	command := exec.CommandContext(ctx, goBinary, "test", legTestRace, "-timeout", legTestTimeout, "-json", "-count=1", "-run", "^"+testName+"$", "./cmd/securitysuite")
 	command.Dir = root
 	command.Env = helperEnvironment(suiteName, backend, dsn)
 	var stdout, stderr bytes.Buffer
@@ -199,7 +213,7 @@ func executeLeg(ctx context.Context, root, suiteName, backend, dsn, goBinary str
 		}
 	}
 
-	events, parseErr := parseTestEvents(stdout.Bytes())
+	events, rawEvents, parseErr := parseTestEvents(stdout.Bytes())
 	for _, event := range events {
 		if event.Output != "" {
 			_, _ = fmt.Fprint(console, redact(event.Output, dsn))
@@ -219,7 +233,7 @@ func executeLeg(ctx context.Context, root, suiteName, backend, dsn, goBinary str
 	if runErr != nil {
 		result.RunError = redact(runErr.Error(), dsn)
 	}
-	return legOutcome{result: result, events: events, exitCode: exitCode, parseErr: parseErr}
+	return legOutcome{result: result, events: events, rawEvents: rawEvents, exitCode: exitCode, parseErr: parseErr}
 }
 
 // helperEnvironment builds the leg environment: only the canonical harness
@@ -254,21 +268,29 @@ func helperEnvironment(suiteName, backend, dsn string) []string {
 	)
 }
 
-// parseTestEvents decodes the raw go test JSON stream.
-func parseTestEvents(data []byte) ([]testEvent, error) {
+// parseTestEvents decodes the raw go test JSON stream, returning both the
+// decoded events and the raw JSON messages (the latter feed the exact
+// case-evidence validation).
+func parseTestEvents(data []byte) ([]testEvent, []json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	var events []testEvent
+	var rawEvents []json.RawMessage
 	for {
-		var event testEvent
-		if err := decoder.Decode(&event); err != nil {
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return events, fmt.Errorf("decode go test JSON: %w", err)
+			return events, rawEvents, fmt.Errorf("decode go test JSON: %w", err)
 		}
+		var event testEvent
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return events, rawEvents, fmt.Errorf("decode go test event: %w", err)
+		}
+		rawEvents = append(rawEvents, raw)
 		events = append(events, event)
 	}
-	return events, nil
+	return events, rawEvents, nil
 }
 
 // passedCases returns the sorted case-level pass event names for the backend
@@ -314,6 +336,32 @@ func evaluateLeg(outcome legOutcome, backend string) (bool, string, string) {
 	}
 	if !rootPass || !backendPass || !casePass {
 		return false, "security_test_not_run", "passing root, backend, and case events are required; the leg may not have run"
+	}
+	return true, "", ""
+}
+
+// evaluateLegWithCaseEvidence combines the process-level leg evaluation with
+// the exact case-evidence completeness check (P4-003 fix round, finding 10 —
+// the mirror of cmd/conformance's evaluateLegWithCaseEvidence). evaluateLeg
+// only required that SOME case passed; conformance.ValidateRawCaseEvents
+// additionally requires that EVERY expected case passed exactly once for this
+// backend, rejecting missing, unexpected, duplicate, or other-backend case
+// evidence. Previously the security wrapper delegated to an adapter that
+// required only one passing case event and never called
+// ValidateRawCaseEvents, so missing/duplicate/unexpected diff_receipts cases
+// were not rejected.
+//
+// The two checks live in one function so the wiring has teeth: a
+// command-level test feeds an outcome whose process leg passed but whose case
+// evidence is incomplete and asserts the combined evaluation fails. Deleting
+// the case-evidence check from this function flips that test red.
+func evaluateLegWithCaseEvidence(outcome legOutcome, backend string, suite conformance.Suite) (bool, string, string) {
+	passed, code, message := evaluateLeg(outcome, backend)
+	if !passed {
+		return passed, code, message
+	}
+	if err := conformance.ValidateRawCaseEvents(outcome.rawEvents, testName, backend, suite); err != nil {
+		return false, "case_evidence_incomplete", "case evidence incomplete: " + err.Error()
 	}
 	return true, "", ""
 }

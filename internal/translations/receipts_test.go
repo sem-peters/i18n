@@ -2,6 +2,7 @@ package translations
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -19,12 +20,12 @@ import (
 
 // This file adds the `make test` regression net for the P4-003
 // preview-receipt integration (DFF-004, DOM-011, API-008): the service-level
-// PreviewDiff issuance and ValidatePreviewReceipt revalidation over the real
-// stack on SQLite always and PostgreSQL when I18N_CONFORMANCE_POSTGRES_DSN is
-// set (the same dual-backend discipline as the rest of this package). The
-// comprehensive dual-backend acceptance evidence lives in the conformance
-// suite (`make conformance SUITE=diff_receipts` and `make security
-// SUITE=diff_receipts`).
+// PreviewDiff issuance and ValidatePreviewReceipt/CheckPreviewReceipt
+// revalidation over the real stack on SQLite always and PostgreSQL when
+// I18N_CONFORMANCE_POSTGRES_DSN is set (the same dual-backend discipline as
+// the rest of this package). The comprehensive dual-backend acceptance
+// evidence lives in the conformance suite (`make conformance SUITE=diff_receipts`
+// and `make security SUITE=diff_receipts`).
 
 // newReceiptsTestFixture builds the P4-003 stack over the leg database: the
 // same stores and engine as newTestFixture plus the internal/receipts
@@ -92,6 +93,17 @@ func newReceiptsTestFixture(t *testing.T, handle *contract.Handle) *testFixture 
 	}
 }
 
+// nextPreviewKey mints the next deterministic idempotency key for one
+// preview request.
+func nextPreviewKey(t *testing.T, fixture *testFixture) string {
+	t.Helper()
+	key, err := fixture.ulids.NewULIDString()
+	if err != nil {
+		t.Fatalf("NewULIDString: %v", err)
+	}
+	return key
+}
+
 // seedReceiptDiff seeds one ordered dev→prod pair through the P2-006 store.
 func seedReceiptDiff(t *testing.T, fixture *testFixture, applicationID string) {
 	t.Helper()
@@ -111,7 +123,9 @@ func seedReceiptDiff(t *testing.T, fixture *testFixture, applicationID string) {
 // currentValidationFromDiff builds the receipts.Validation a first-time
 // consumption presents, derived from one fresh diff read plus independent
 // per-namespace revision reads — the same current state an apply would
-// revalidate inside its transaction.
+// revalidate inside its transaction. P4-003 fix round (ruling 3): the
+// validation carries the TRUTHFUL change counts recomputed from the same
+// diff, because consumption enforces the bound counts.
 func currentValidationFromDiff(t *testing.T, fixture *testFixture, handle *contract.Handle, applicationID string, diff EnvironmentDiff, operation string) receipts.Validation {
 	t.Helper()
 	bg := context.Background()
@@ -133,6 +147,15 @@ func currentValidationFromDiff(t *testing.T, fixture *testFixture, handle *contr
 		NamespaceContentRevisions: namespaceRevisions,
 		StructureRevision:         diff.TargetVector.StructureRevision,
 		ChangeSetHash:             diff.ChangeSetHash,
+		ChangeCounts: receipts.ChangeCounts{
+			CreatedKeys:    diff.Result.CreatedKeys,
+			ModifiedKeys:   diff.Result.ModifiedKeys,
+			DeletedKeys:    diff.Result.DeletedKeys,
+			CreatedValues:  diff.Result.CreatedValues,
+			ModifiedValues: diff.Result.ModifiedValues,
+			DeletedValues:  diff.Result.DeletedValues,
+			MissingValues:  diff.Result.MissingValues,
+		},
 	}
 	if operation != receipts.OperationApplyExactReplace {
 		validation.SourceEnvironment = diff.SourceEnvironment
@@ -159,9 +182,13 @@ func TestPreviewDiffIssuesBoundReceipt(t *testing.T) {
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
 			})
 			if err != nil {
 				t.Fatalf("PreviewDiff: %v", err)
+			}
+			if result.Replayed || result.ReceiptRedacted || result.Status != 200 {
+				t.Fatalf("first execution = %+v, want first-execution 200 with the raw receipt", result)
 			}
 			token := result.Receipt.Token
 			if !receipts.ValidTokenFormat(token) {
@@ -242,6 +269,7 @@ func TestPreviewDiffCopyPreviewBindsApplyCopy(t *testing.T) {
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
 				Operation:             receipts.OperationApplyCopy,
+				IdempotencyKey:        nextPreviewKey(t, fixture),
 			})
 			if err != nil {
 				t.Fatalf("PreviewDiff: %v", err)
@@ -264,8 +292,10 @@ func TestPreviewDiffCopyPreviewBindsApplyCopy(t *testing.T) {
 // gate of PreviewDiff: the exact-replace preview (P4-007 scope — it diffs
 // the desired payload against the target, not a source environment), the
 // preview request operationIds (never bound into a receipt), and unknown
-// operations are all 400 invalid_argument, and a desired-payload hash on a
-// copy/diff receipt is rejected at issuance.
+// operations are all 400 invalid_argument (the service-flow code, mapped to
+// the wire's validation_failed), and a desired-payload hash on a copy/diff
+// receipt is rejected with the registry-valid 400 validation_failed issuance
+// code (P4-003 fix-round ruling 2).
 func TestPreviewDiffRejectsInvalidOperations(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {
@@ -279,12 +309,13 @@ func TestPreviewDiffRejectsInvalidOperations(t *testing.T) {
 				name      string
 				operation string
 				payload   string
+				wantCode  string
 			}{
-				{"exact-replace preview is P4-007 scope", receipts.OperationApplyExactReplace, "sha256:" + strings.Repeat("b", 64)},
-				{"preview request operationId previewCopy", receipts.OperationPreviewCopy, ""},
-				{"preview request operationId previewExactReplace", receipts.OperationPreviewExactReplace, ""},
-				{"unknown operation", "applyExactReplce", ""},
-				{"desired-payload hash on a diff receipt", receipts.OperationDiffPreview, "sha256:" + strings.Repeat("b", 64)},
+				{"exact-replace preview is P4-007 scope", receipts.OperationApplyExactReplace, "sha256:" + strings.Repeat("b", 64), CodeInvalidArgument},
+				{"preview request operationId previewCopy", receipts.OperationPreviewCopy, "", CodeInvalidArgument},
+				{"preview request operationId previewExactReplace", receipts.OperationPreviewExactReplace, "", CodeInvalidArgument},
+				{"unknown operation", "applyExactReplce", "", CodeInvalidArgument},
+				{"desired-payload hash on a diff receipt", receipts.OperationDiffPreview, "sha256:" + strings.Repeat("b", 64), "validation_failed"},
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -294,10 +325,11 @@ func TestPreviewDiffRejectsInvalidOperations(t *testing.T) {
 						TargetEnvironmentSlug: "prod",
 						Operation:             tc.operation,
 						DesiredPayloadHash:    tc.payload,
+						IdempotencyKey:        nextPreviewKey(t, fixture),
 					})
 					var serviceErr *Error
-					if !errors.As(err, &serviceErr) || serviceErr.Status != 400 || serviceErr.Code != CodeInvalidArgument {
-						t.Fatalf("error = %v, want 400 invalid_argument", err)
+					if !errors.As(err, &serviceErr) || serviceErr.Status != 400 || serviceErr.Code != tc.wantCode {
+						t.Fatalf("error = %v, want 400 %s", err, tc.wantCode)
 					}
 				})
 			}
@@ -306,11 +338,14 @@ func TestPreviewDiffRejectsInvalidOperations(t *testing.T) {
 }
 
 // TestValidatePreviewReceiptRoundTripAndCrossFlow proves the service-level
-// revalidation entry point over the real stack on both backends: a matching
-// current state validates, a cross-flow operation presentation is 409
-// receipt_stale (exact operation binding, P4-003 ruling), a revision edit
-// after issuance is 409 receipt_stale, and validation inside a transaction
-// consumes the receipt so a second first-time consumption is 409
+// revalidation entry points over the real stack on both backends: a matching
+// current state passes the read-only check, a cross-flow operation
+// presentation is 409 receipt_stale (exact operation binding, P4-003 ruling),
+// a revision edit after issuance is 409 receipt_stale, consumption attempts
+// with the recomputed EDITED state remain rejected (P4-003 fix round,
+// finding 8: known-stale input can never consume a receipt), and successful
+// consumption uses a FRESH receipt against matching current state inside a
+// transaction, after which a second first-time consumption is 409
 // receipt_stale.
 func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
@@ -325,24 +360,25 @@ func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
 			})
 			if err != nil {
 				t.Fatalf("PreviewDiff: %v", err)
 			}
 			token := result.Receipt.Token
 
-			// Matching current state validates (no transaction: no
-			// consumption mark).
+			// Matching current state passes the READ-ONLY check (no
+			// consumption mark — CheckPreviewReceipt never consumes).
 			current := currentValidationFromDiff(t, fixture, handle, application.ID, result.Diff, receipts.OperationDiffPreview)
-			if _, err := fixture.service.ValidatePreviewReceipt(bg, nil, token, current); err != nil {
-				t.Fatalf("ValidatePreviewReceipt: %v", err)
+			if _, err := fixture.service.CheckPreviewReceipt(bg, token, current); err != nil {
+				t.Fatalf("CheckPreviewReceipt: %v", err)
 			}
 
 			// Cross-flow consumption is forbidden: the diff-preview receipt
 			// must not authorize a copy apply (P4-003 ruling, ADR-0053).
 			crossFlow := current
 			crossFlow.Operation = receipts.OperationApplyCopy
-			_, err = fixture.service.ValidatePreviewReceipt(bg, nil, token, crossFlow)
+			_, err = fixture.service.CheckPreviewReceipt(bg, token, crossFlow)
 			var serviceErr *Error
 			if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "receipt_stale" {
 				t.Fatalf("cross-flow error = %v, want 409 receipt_stale", err)
@@ -359,27 +395,256 @@ func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 				t.Fatalf("DiffEnvironments after edit: %v", err)
 			}
 			stale := currentValidationFromDiff(t, fixture, handle, application.ID, edited, receipts.OperationDiffPreview)
-			_, err = fixture.service.ValidatePreviewReceipt(bg, nil, token, stale)
+			_, err = fixture.service.CheckPreviewReceipt(bg, token, stale)
 			if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "receipt_stale" {
 				t.Fatalf("stale error = %v, want 409 receipt_stale", err)
 			}
 
-			// Validation inside a transaction consumes the receipt; a second
-			// first-time consumption is 409 receipt_stale.
+			// Finding 8: a consumption attempt presenting the recomputed
+			// EDITED state inside a transaction must remain rejected — known-
+			// stale input can never consume a receipt — and the rolled-back
+			// transaction leaves the receipt unconsumed.
 			tx, err := handle.DB.BeginTx(bg, nil)
 			if err != nil {
 				t.Fatalf("begin tx: %v", err)
 			}
-			if _, err := fixture.service.ValidatePreviewReceipt(bg, tx, token, current); err != nil {
+			_, err = fixture.service.ValidatePreviewReceipt(bg, tx, token, stale)
+			_ = tx.Rollback()
+			if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "receipt_stale" {
+				t.Fatalf("stale consumption error = %v, want 409 receipt_stale", err)
+			}
+			record, err := fixture.service.CheckPreviewReceipt(bg, token, current)
+			if err != nil {
+				t.Fatalf("receipt was consumed by the rejected attempt: %v", err)
+			}
+			if record.ConsumedAt != nil {
+				t.Fatalf("receipt consumed by a rejected attempt: %+v", record.ConsumedAt)
+			}
+
+			// Successful consumption uses a FRESH receipt issued against the
+			// current (edited) state, consumed inside a transaction whose
+			// current state matches.
+			fresh, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
+			})
+			if err != nil {
+				t.Fatalf("PreviewDiff(fresh): %v", err)
+			}
+			freshCurrent := currentValidationFromDiff(t, fixture, handle, application.ID, fresh.Diff, receipts.OperationDiffPreview)
+			tx, err = handle.DB.BeginTx(bg, nil)
+			if err != nil {
+				t.Fatalf("begin tx: %v", err)
+			}
+			if _, err := fixture.service.ValidatePreviewReceipt(bg, tx, fresh.Receipt.Token, freshCurrent); err != nil {
 				_ = tx.Rollback()
 				t.Fatalf("ValidatePreviewReceipt in tx: %v", err)
 			}
 			if err := tx.Commit(); err != nil {
 				t.Fatalf("commit: %v", err)
 			}
-			_, err = fixture.service.ValidatePreviewReceipt(bg, nil, token, current)
+			// A second first-time consumption of the consumed receipt is 409
+			// receipt_stale.
+			_, err = fixture.service.CheckPreviewReceipt(bg, fresh.Receipt.Token, freshCurrent)
 			if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "receipt_stale" {
 				t.Fatalf("consumed error = %v, want 409 receipt_stale", err)
+			}
+		})
+	}
+}
+
+// TestPreviewDiffIdempotentReplayRedactsReceipt proves the API-008 integration
+// of preview issuance (P4-003 fix round, finding 1) over the real stack on
+// both backends: an ordinary same-key retry REPLAYS the original status and
+// byte-identical bounded summary with receiptRedacted:true and NEVER a
+// reusable raw token (no fresh receipt row is minted), while a same-key
+// retry with a different payload is 409 idempotency_payload_mismatch.
+func TestPreviewDiffIdempotentReplayRedactsReceipt(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newReceiptsTestFixture(t, handle)
+			bg := context.Background()
+			application, _, actor := fixture.setup(t)
+			seedReceiptDiff(t, fixture, application.ID)
+
+			key := nextPreviewKey(t, fixture)
+			cmd := PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        key,
+			}
+			first, err := fixture.service.PreviewDiff(bg, actor, cmd)
+			if err != nil {
+				t.Fatalf("PreviewDiff(first): %v", err)
+			}
+			if first.Replayed || first.Receipt.Token == "" {
+				t.Fatalf("first = %+v, want first execution with the raw token", first)
+			}
+
+			// An ordinary retry of the same key and payload replays.
+			retry, err := fixture.service.PreviewDiff(bg, actor, cmd)
+			if err != nil {
+				t.Fatalf("PreviewDiff(retry): %v", err)
+			}
+			if !retry.Replayed || !retry.ReceiptRedacted {
+				t.Fatalf("retry = %+v, want replayed with receiptRedacted", retry)
+			}
+			if retry.Receipt.Token != "" {
+				t.Errorf("replay returned a raw receipt token %q; replays must never return a reusable capability", retry.Receipt.Token)
+			}
+			if retry.Status != first.Status || string(retry.Summary) != string(first.Summary) {
+				t.Errorf("replay status/summary = %d/%s, want the original %d/%s", retry.Status, retry.Summary, first.Status, first.Summary)
+			}
+			var summary map[string]any
+			if err := json.Unmarshal(retry.Summary, &summary); err != nil {
+				t.Fatalf("parse replayed summary: %v", err)
+			}
+			if summary["receiptRedacted"] != true {
+				t.Errorf("replayed summary lacks receiptRedacted:true: %s", retry.Summary)
+			}
+			// No fresh receipt was minted by the retry.
+			var count int
+			if err := handle.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&count); err != nil {
+				t.Fatalf("count receipt records: %v", err)
+			}
+			if count != 1 {
+				t.Errorf("receipt records = %d, want exactly 1 (the retry must not mint a fresh token)", count)
+			}
+
+			// The same key with a different payload is 409
+			// idempotency_payload_mismatch, never a silent replay.
+			changed := cmd
+			changed.Limit = 5
+			_, err = fixture.service.PreviewDiff(bg, actor, changed)
+			var serviceErr *Error
+			if !errors.As(err, &serviceErr) || serviceErr.Status != 409 || serviceErr.Code != "idempotency_payload_mismatch" {
+				t.Fatalf("changed-payload error = %v, want 409 idempotency_payload_mismatch", err)
+			}
+		})
+	}
+}
+
+// TestPreviewDiffDeclaredRevisionBasisOrdering proves the ADR-0011 section 3
+// step 4 ordering for the declared review basis (P4-003 fix round, finding 1):
+// the completed-record lookup precedes the stale revision check, so an
+// own-commit retry replays the original result even after the state moved
+// past the declared revisions, while a FRESH key presenting the same stale
+// declared basis is a recorded 409 diff_snapshot_changed that its own retry
+// replays.
+func TestPreviewDiffDeclaredRevisionBasisOrdering(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newReceiptsTestFixture(t, handle)
+			bg := context.Background()
+			application, _, actor := fixture.setup(t)
+			seedReceiptDiff(t, fixture, application.ID)
+
+			probe, err := fixture.service.DiffEnvironments(bg, actor, DiffCommand{
+				ApplicationSlug: application.Slug, SourceEnvironmentSlug: "dev", TargetEnvironmentSlug: "prod",
+			})
+			if err != nil {
+				t.Fatalf("DiffEnvironments: %v", err)
+			}
+			key := nextPreviewKey(t, fixture)
+			cmd := PreviewDiffCommand{
+				ApplicationSlug:               application.Slug,
+				SourceEnvironmentSlug:         "dev",
+				TargetEnvironmentSlug:         "prod",
+				IdempotencyKey:                key,
+				ExpectedSourceContentRevision: probe.SourceVector.ContentRevision,
+				ExpectedTargetContentRevision: probe.TargetVector.ContentRevision,
+				ExpectedStructureRevision:     probe.TargetVector.StructureRevision,
+			}
+			first, err := fixture.service.PreviewDiff(bg, actor, cmd)
+			if err != nil {
+				t.Fatalf("PreviewDiff(first): %v", err)
+			}
+			if first.Status != 200 {
+				t.Fatalf("first status = %d, want 200", first.Status)
+			}
+
+			// Move the state past the declared basis.
+			if _, err := fixture.store.PutValue(bg, application.ID, "prod", "app", "shared", "en", "moved"); err != nil {
+				t.Fatalf("edit target: %v", err)
+			}
+
+			// The own-commit retry replays the original 200 — the completed
+			// record is looked up BEFORE the stale revision check.
+			retry, err := fixture.service.PreviewDiff(bg, actor, cmd)
+			if err != nil {
+				t.Fatalf("PreviewDiff(retry): %v", err)
+			}
+			if !retry.Replayed || retry.Status != 200 {
+				t.Errorf("retry = %+v, want replayed 200 (completed-record lookup precedes stale checks)", retry)
+			}
+
+			// A FRESH key presenting the same now-stale declared basis is a
+			// recorded 409 diff_snapshot_changed…
+			staleCmd := cmd
+			staleCmd.IdempotencyKey = nextPreviewKey(t, fixture)
+			stale, err := fixture.service.PreviewDiff(bg, actor, staleCmd)
+			if err != nil {
+				t.Fatalf("PreviewDiff(stale basis): %v", err)
+			}
+			if stale.Status != 409 || stale.Code != CodeDiffSnapshotChanged {
+				t.Fatalf("stale basis = %+v, want recorded 409 %s", stale, CodeDiffSnapshotChanged)
+			}
+			if stale.Err() == nil {
+				t.Error("stale basis result.Err() = nil, want a 409 error")
+			}
+			// …and its own retry replays the recorded 409.
+			staleRetry, err := fixture.service.PreviewDiff(bg, actor, staleCmd)
+			if err != nil {
+				t.Fatalf("PreviewDiff(stale retry): %v", err)
+			}
+			if !staleRetry.Replayed || staleRetry.Status != 409 {
+				t.Errorf("stale retry = %+v, want replayed 409", staleRetry)
+			}
+		})
+	}
+}
+
+// TestPreviewDiffExpiredKeyDoesNotReexecute proves the 410 half of the API-008
+// integration (P4-003 fix round, finding 1): after idempotency expiry the same
+// key is 410 idempotency_key_expired WITHOUT re-execution — no fresh receipt
+// row is minted.
+func TestPreviewDiffExpiredKeyDoesNotReexecute(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newReceiptsTestFixture(t, handle)
+			bg := context.Background()
+			application, _, actor := fixture.setup(t)
+			seedReceiptDiff(t, fixture, application.ID)
+
+			key := nextPreviewKey(t, fixture)
+			cmd := PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        key,
+			}
+			if _, err := fixture.service.PreviewDiff(bg, actor, cmd); err != nil {
+				t.Fatalf("PreviewDiff(first): %v", err)
+			}
+			// Advance past the ULID timestamp + 400-day default retention.
+			fixture.clock.Advance(400*24*time.Hour + time.Minute)
+			_, err := fixture.service.PreviewDiff(bg, actor, cmd)
+			var serviceErr *Error
+			if !errors.As(err, &serviceErr) || serviceErr.Status != 410 || serviceErr.Code != "idempotency_key_expired" {
+				t.Fatalf("expired-key error = %v, want 410 idempotency_key_expired", err)
+			}
+			var count int
+			if err := handle.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&count); err != nil {
+				t.Fatalf("count receipt records: %v", err)
+			}
+			if count != 1 {
+				t.Errorf("receipt records = %d, want exactly 1 (expiry must not re-execute)", count)
 			}
 		})
 	}
@@ -388,7 +653,7 @@ func TestValidatePreviewReceiptRoundTripAndCrossFlow(t *testing.T) {
 // TestPreviewDiffAuthorizationFailClosed proves PreviewDiff keeps the
 // DiffEnvironments authorization boundary: content.read at whole-environment
 // scope on BOTH sides, fail-closed — a caller without grants is denied
-// before any receipt is issued.
+// before any receipt is issued and before the idempotency primitive runs.
 func TestPreviewDiffAuthorizationFailClosed(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {
@@ -407,18 +672,26 @@ func TestPreviewDiffAuthorizationFailClosed(t *testing.T) {
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
 			})
 			var serviceErr *Error
 			if !errors.As(err, &serviceErr) || serviceErr.Status != 403 {
 				t.Fatalf("error = %v, want 403 forbidden", err)
 			}
-			// No receipt record was issued for the denied caller.
+			// No receipt record was issued for the denied caller, and the
+			// denial never reached the idempotency primitive.
 			var count int
 			if err := handle.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM receipt_records").Scan(&count); err != nil {
 				t.Fatalf("count receipt records: %v", err)
 			}
 			if count != 0 {
 				t.Errorf("receipt records = %d, want 0 for a denied preview", count)
+			}
+			if err := handle.DB.QueryRowContext(bg, "SELECT COUNT(*) FROM idempotency_records").Scan(&count); err != nil {
+				t.Fatalf("count idempotency records: %v", err)
+			}
+			if count != 0 {
+				t.Errorf("idempotency records = %d, want 0 for a denied preview (authorization precedes the primitive)", count)
 			}
 		})
 	}
@@ -440,6 +713,7 @@ func TestPreviewDiffReceiptsNotConfigured(t *testing.T) {
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
 				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture),
 			})
 			var serviceErr *Error
 			if !errors.As(err, &serviceErr) || serviceErr.Status != 500 || serviceErr.Code != CodeInternalError {

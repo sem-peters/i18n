@@ -753,6 +753,6 @@ func assertReplayHeaders(t *testing.T, recorder *httptest.ResponseRecorder, want
 // TestSetReplayHeaders pins the header triple directly.
 func TestSetReplayHeaders(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	setReplayHeaders(recorder, true, testMutationResult(http.StatusOK, "", true, testSuccessSummary))
+	setReplayHeaders(recorder, true, testMutationResult(http.StatusOK, "", true, testSuccessSummary).Record)
 	assertReplayHeaders(t, recorder, "true")
 }

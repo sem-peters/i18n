@@ -360,19 +360,15 @@ func (s *Service) DiffSummary(ctx context.Context, actor Actor, cmd DiffCommand)
 	}, nil
 }
 
-// DiffValues serves one deterministic keyset page of the value-level delta
-// details (P4-002). The details arrive sorted by (namespace, key, locale)
-// ascending ASCII from the P4-001 computation; the page continues strictly
-// after the cursor position and carries the snapshot identity, so a full
-// pagination session over an unchanged state yields every detail exactly
-// once, in order, all under one snapshot revision. A cursor whose snapshot
-// fingerprint no longer matches the fresh state is rejected 409
-// diff_snapshot_changed.
-func (s *Service) DiffValues(ctx context.Context, actor Actor, cmd DiffCommand, cursor string, limit int) (DiffValuePage, error) {
-	diff, position, pageSize, err := s.presentDiff(ctx, actor, cmd, DiffKindValues, cursor, limit)
-	if err != nil {
-		return DiffValuePage{}, err
-	}
+// paginateDiffValues slices one deterministic keyset page of the value-level
+// delta details out of one computed diff: the details arrive sorted by
+// (namespace, key, locale) ascending ASCII from the P4-001 computation, the
+// page continues strictly after the cursor position, and the next cursor
+// binds the query and the snapshot fingerprint so the next page continues the
+// SAME snapshot or is rejected. It is pure (no database state), so the P4-002
+// DiffValues presentation and the P4-003 preview issuance details page share
+// exactly one paging implementation.
+func paginateDiffValues(diff EnvironmentDiff, position *diffCursor, pageSize int) ([]domain.DiffValueDetail, string, error) {
 	details := diff.Result.Values
 	if position != nil {
 		start := sort.Search(len(details), func(i int) bool {
@@ -394,7 +390,7 @@ func (s *Service) DiffValues(ctx context.Context, actor Actor, cmd DiffCommand, 
 	nextCursor := ""
 	if len(details) > len(page) && len(page) > 0 {
 		last := page[len(page)-1]
-		nextCursor, err = encodeDiffCursor(diffCursor{
+		encoded, err := encodeDiffCursor(diffCursor{
 			Kind:        DiffKindValues,
 			Application: diff.Application,
 			Source:      diff.SourceEnvironment,
@@ -405,8 +401,29 @@ func (s *Service) DiffValues(ctx context.Context, actor Actor, cmd DiffCommand, 
 			Locale:      last.Locale,
 		})
 		if err != nil {
-			return DiffValuePage{}, newError(500, CodeInternalError, err)
+			return nil, "", newError(500, CodeInternalError, err)
 		}
+		nextCursor = encoded
+	}
+	return page, nextCursor, nil
+}
+
+// DiffValues serves one deterministic keyset page of the value-level delta
+// details (P4-002). The details arrive sorted by (namespace, key, locale)
+// ascending ASCII from the P4-001 computation; the page continues strictly
+// after the cursor position and carries the snapshot identity, so a full
+// pagination session over an unchanged state yields every detail exactly
+// once, in order, all under one snapshot revision. A cursor whose snapshot
+// fingerprint no longer matches the fresh state is rejected 409
+// diff_snapshot_changed.
+func (s *Service) DiffValues(ctx context.Context, actor Actor, cmd DiffCommand, cursor string, limit int) (DiffValuePage, error) {
+	diff, position, pageSize, err := s.presentDiff(ctx, actor, cmd, DiffKindValues, cursor, limit)
+	if err != nil {
+		return DiffValuePage{}, err
+	}
+	page, nextCursor, err := paginateDiffValues(diff, position, pageSize)
+	if err != nil {
+		return DiffValuePage{}, err
 	}
 	return DiffValuePage{
 		Values:        page,
