@@ -1065,7 +1065,7 @@
         "tags": [
           "diffs"
         ],
-        "description": "Previews a directional source-to-target diff between distinct environments in the same application; no cross-application route exists. Returns value-level creation/deletion/modification details, key summaries, deterministic pagination, changeSetHash, bound source/target/structure revisions, and a receipt valid for exactly 15 minutes (900 seconds). Missing versus empty remains distinct. A completed matching idempotent replay occurs before receipt/revision staleness checks. The registered revision fields (sourceContentRevision, targetContentRevision, structureRevision) are REQUIRED declared review basis (R-G, ADR-0053): a stale declaration is a recorded 409 diff_snapshot_changed checked before the expensive content reads (R-Q). The optional namespaceSlug filter narrows the diff scope to one namespace and order=desc reverses the deterministic pagination order (R-H). The response summary and details use the registered DiffSummary/DiffDetail shapes (R-G). The issued receipt authorizes the receipt-bound review session: subsequent paginated page requests (previewDiffValues/previewDiffKeys) and the full export (previewDiffExport) REQUIRE it in X-I18N-Receipt, and a cursor presented to this operation likewise requires it (R-F). Contract skeleton only; this operationId and path do not claim a handler or requirement is implemented or complete.",
+        "description": "Previews a directional source-to-target diff between distinct environments in the same application; no cross-application route exists. Returns value-level creation/deletion/modification details, key summaries, deterministic pagination, changeSetHash, bound source/target/structure revisions, and a receipt valid for exactly 15 minutes (900 seconds). Missing versus empty remains distinct. A completed matching idempotent replay occurs before receipt/revision staleness checks. The registered revision fields (sourceContentRevision, targetContentRevision, structureRevision) are REQUIRED declared review basis: a stale declaration is a recorded 409 revision_conflict (the registered wire code; the internal service code survives only inside the replay summary state field, never as a wire error code) checked before the expensive content reads. The optional namespaceSlug filter narrows the diff scope to one namespace and order=desc reverses the deterministic pagination order. The response summary and details use the registered DiffSummary/DiffDetail shapes. The issued receipt authorizes the receipt-bound review session: subsequent paginated page requests (previewDiffValues/previewDiffKeys) and the full export (previewDiffExport) REQUIRE it in X-I18N-Receipt, and a cursor presented to this operation likewise requires it. An idempotent replay never returns the receipt token (replays carry receiptRedacted and never a reusable capability), so a client that loses the first preview response cannot recover the review session via the same Idempotency-Key and must issue a fresh preview with a fresh ULID. Contract skeleton only; this operationId and path do not claim a handler or requirement is implemented or complete.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/DiffPreviewResult"
@@ -1124,7 +1124,7 @@
             "name": "X-I18N-Receipt",
             "in": "header",
             "required": false,
-            "description": "Conditionally REQUIRED: when the cursor query parameter continues a review session, the X-I18N-Receipt capability that issued the cursor must be presented (R-F, ADR-0053); it is validated read-only and hashed into the API-008 envelope under receipt. First-page requests (no cursor) must not present it.",
+            "description": "Conditionally REQUIRED: when the cursor query parameter continues a review session, the X-I18N-Receipt capability that issued the cursor must be presented; it is validated read-only and hashed into the API-008 envelope under receipt. First-page requests (no cursor) must not present it.",
             "schema": {
               "type": "string",
               "pattern": "^r1_[A-Za-z0-9_-]{43}$"
@@ -4813,7 +4813,7 @@
         "tags": [
           "diffs"
         ],
-        "description": "Serves one deterministic paginated page of the value-level delta details of the diff-review session a diff preview issued (coordinator ruling R-F, ADR-0053). The X-I18N-Receipt header is REQUIRED: the receipt is validated read-only (never consumed), the fixed 15-minute window is enforced (expired is 409 receipt_expired), and the page is paginated within the receipt's bound snapshot — a moved state is 409 receipt_stale. The cursor binds the receipt identity and expiry; a cursor issued under a different receipt is 400. Cursor validation runs before authorization (grant-independent 400). Requires content.read at whole-environment scope on both sides, fail-closed.",
+        "description": "Serves one deterministic paginated page of the value-level delta details of the diff-review session a diff preview issued. The X-I18N-Receipt header is REQUIRED: the receipt is validated read-only (never consumed), the fixed 15-minute window is enforced (expired is 409 receipt_expired), and the page is paginated within the receipt's bound snapshot — a moved state is 409 receipt_stale. The cursor binds the receipt identity and expiry; a cursor issued under a different receipt is 400. Cursor validation runs before authorization (grant-independent 400). Requires content.read at whole-environment scope on both sides, fail-closed.",
         "parameters": [
           {
             "$ref": "#/components/parameters/SourceQuery"
@@ -4889,7 +4889,7 @@
         "tags": [
           "diffs"
         ],
-        "description": "Serves one deterministic paginated page of the key-level summaries of the diff-review session a diff preview issued (coordinator ruling R-F, ADR-0053). Same receipt requirement, read-only validation, fixed 15-minute window, bound-snapshot pagination, and cursor receipt binding as previewDiffValues.",
+        "description": "Serves one deterministic paginated page of the key-level summaries of the diff-review session a diff preview issued. Same receipt requirement, read-only validation, fixed 15-minute window, bound-snapshot pagination, and cursor receipt binding as previewDiffValues.",
         "parameters": [
           {
             "$ref": "#/components/parameters/SourceQuery"
@@ -4965,7 +4965,7 @@
         "tags": [
           "diffs"
         ],
-        "description": "Serves the receipt-bound FULL diff export of the review session a diff preview issued — the full-export-with-receipt presentation (coordinator ruling R-F, ADR-0053). The X-I18N-Receipt header is REQUIRED: the receipt is validated read-only (never consumed) with the fixed 15-minute window enforced, and the export renders the receipt's bound snapshot — a moved state is 409 receipt_stale. Requires content.read at whole-environment scope on both sides, fail-closed.",
+        "description": "Serves the receipt-bound FULL diff export of the review session a diff preview issued — the full-export-with-receipt presentation. The X-I18N-Receipt header is REQUIRED: the receipt is validated read-only (never consumed) with the fixed 15-minute window enforced, and the export renders the receipt's bound snapshot — a moved state is 409 receipt_stale. Requires content.read at whole-environment scope on both sides, fail-closed.",
         "parameters": [
           {
             "$ref": "#/components/parameters/SourceQuery"
@@ -5123,7 +5123,7 @@
         "name": "X-I18N-Receipt",
         "in": "header",
         "required": true,
-        "description": "Opaque stateful preview capability required for copy and exact-replace apply and for the receipt-bound diff-review presentations (paginated value/key pages and the full export of the review session a diff preview issued; coordinator ruling R-F, ADR-0053). The token is r1_ plus exactly 43 unpadded base64url characters from 256 random bits; only its SHA-256 hash is stored. Its exact value is included as receipt in the API-008 canonical request envelope. The raw token is returned only on first preview; replay marks receiptRedacted and never returns the capability. Presentations validate it read-only and never consume it; validity is fixed at 900 seconds.",
+        "description": "Opaque stateful preview capability required for copy and exact-replace apply and for the receipt-bound diff-review presentations (paginated value/key pages and the full export of the review session a diff preview issued). The token is r1_ plus exactly 43 unpadded base64url characters from 256 random bits; only its SHA-256 hash is stored. Its exact value is included as receipt in the API-008 canonical request envelope. The raw token is returned only on first preview; replay marks receiptRedacted and never returns the capability. Presentations validate it read-only and never consume it; validity is fixed at 900 seconds.",
         "schema": {
           "type": "string",
           "pattern": "^r1_[A-Za-z0-9_-]{43}$"
@@ -5278,7 +5278,7 @@
         "name": "namespaceSlug",
         "in": "query",
         "required": false,
-        "description": "Optional namespace filter narrowing the diff scope to one namespace of the application (coordinator ruling R-H, ADR-0053). Must match the filter the review receipt's bound scope was issued with; a mismatch is 409 receipt_stale.",
+        "description": "Optional namespace filter narrowing the diff scope to one namespace of the application. Must match the filter the review receipt's bound scope was issued with; a mismatch is 409 receipt_stale.",
         "schema": {
           "type": "string",
           "minLength": 1
@@ -7171,7 +7171,7 @@
           "structureRevision",
           "changeSetHash"
         ],
-        "description": "One receipt-bound paginated page of value-level delta details of the diff-review session (R-F, ADR-0053). Requires the X-I18N-Receipt capability the preview issued; it is validated read-only and never consumed. The page is paginated within the receipt's bound snapshot; the cursor binds the receipt identity and expiry."
+        "description": "One receipt-bound paginated page of value-level delta details of the diff-review session. Requires the X-I18N-Receipt capability the preview issued; it is validated read-only and never consumed. The page is paginated within the receipt's bound snapshot; the cursor binds the receipt identity and expiry."
       },
       "DiffPreviewKeyPage": {
         "type": "object",
@@ -7239,7 +7239,7 @@
           "structureRevision",
           "changeSetHash"
         ],
-        "description": "One receipt-bound paginated page of key-level summaries of the diff-review session (R-F, ADR-0053). Same receipt and bound-snapshot semantics as DiffPreviewValuePage."
+        "description": "One receipt-bound paginated page of key-level summaries of the diff-review session. Same receipt and bound-snapshot semantics as DiffPreviewValuePage."
       },
       "DiffPreviewExport": {
         "type": "object",
@@ -7323,7 +7323,7 @@
           "structureRevision",
           "changeSetHash"
         ],
-        "description": "The receipt-bound full diff export of the review session (R-F, ADR-0053) — the full-export-with-receipt presentation. Requires the X-I18N-Receipt capability the preview issued; it is validated read-only with the fixed 15-minute window enforced, and the export renders the receipt's bound snapshot (a moved state is 409 receipt_stale)."
+        "description": "The receipt-bound full diff export of the review session — the full-export-with-receipt presentation. Requires the X-I18N-Receipt capability the preview issued; it is validated read-only with the fixed 15-minute window enforced, and the export renders the receipt's bound snapshot (a moved state is 409 receipt_stale)."
       }
     },
     "responses": {
