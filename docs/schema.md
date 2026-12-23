@@ -34,6 +34,7 @@ SELECT version, name, applied_at FROM schema_migrations ORDER BY version;
 | 13 | `role_assignment_index` | supporting index for the role-assignment foreign keys (P2-002 review round 1) |
 | 14 | `api_keys` | `application_api_keys`, `application_api_key_grants`, `application_api_key_role_assignments` (P2-004) |
 | 15 | `api_key_fk_indexes` | supporting indexes for the API-key child-table foreign keys — `application_api_key_grants_key (api_key_id, application_id, scope)`, `application_api_key_role_assignments_key (api_key_id, application_id, role_slug)` (P2-004 review round 1, perf M2) |
+| 16 | `outbox` | `outbox_streams`, `outbox_events` — the generic transactional outbox primitive (P4-005, RT-003, ADR-0050) |
 
 Plus `schema_migrations` (version, name, applied_at), created and maintained
 by the storage migrator itself.
@@ -184,6 +185,26 @@ The 1 MiB per-value limit, the 10,000-value/32 MiB bulk-upsert limit
 (DOM-009) belong to the domain primitives (P2-006), not to DDL, because
 byte-length semantics differ between backends (`length()` counts characters,
 not bytes, on both). The DDL carries structural constraints only.
+
+### Transactional outbox (generic primitive, P4-005 — migration 16)
+
+- **`outbox_streams`** — the generic per-stream sequence high-water mark
+  (ADR-0017 §7.1's `realtime_sequence_domain` with a caller-defined stream
+  key): `stream_id` (PK), `last_sequence`. Rows are created lazily by the
+  `internal/outbox` appender inside the caller's transaction on a stream's
+  first append — the migration seeds nothing. Sequence allocation is an
+  atomic increment of this row in the same transaction as the mutation, so
+  committed sequences are unique, monotonic, and gap-free per stream on both
+  backends. These rows sit outside every resource cascade and all compaction
+  (ADR-0017 §7.2).
+- **`outbox_events`** — the durable ordered replay records: `stream_id`,
+  `sequence`, `event_type`, `occurred_at` (TEXT RFC3339Nano UTC), `payload`;
+  PK (`stream_id`, `sequence`) enforces per-stream sequence uniqueness and
+  serves the ordered replay read (`stream_id = ? AND sequence > ? ORDER BY
+  sequence`) as a pure index condition. Stream identity, event type, and
+  payload are caller-defined and opaque — the primitive embeds no
+  copy-planning or `environment-replaced` policy (ADR-0050). There is
+  deliberately no foreign key to `outbox_streams` and no cascade.
 
 ### Deliberately absent (prohibited shell rows)
 

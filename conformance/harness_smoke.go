@@ -98,6 +98,7 @@ var SuiteManifest = map[string]func() Suite{
 	"request_scopes":             RequestScopesSuite,
 	"exact_replace_contract":     ExactReplaceContractSuite,
 	"bulk_overload":              BulkOverloadSuite,
+	"outbox_primitive":           OutboxPrimitiveSuite,
 	"diff_taxonomy":              DiffTaxonomySuite,
 }
 

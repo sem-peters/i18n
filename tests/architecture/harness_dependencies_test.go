@@ -33,6 +33,7 @@ var productionHarnessRootFixtures = []string{
 	modulePath + "/internal/config",
 	modulePath + "/internal/domain",
 	modulePath + "/internal/jobs",
+	modulePath + "/internal/outbox",
 	modulePath + "/internal/port",
 	modulePath + "/internal/provider/google",
 	modulePath + "/internal/realtime",

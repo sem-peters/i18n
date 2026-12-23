@@ -359,6 +359,8 @@ func ExpectedTables() []string {
 		"logout_replay_records",
 		"oidc_flow_states",
 		"oidc_identities",
+		"outbox_events",
+		"outbox_streams",
 		HistoryTable,
 		"session_csrf_tokens",
 		"sessions",

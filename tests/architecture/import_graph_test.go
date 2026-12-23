@@ -28,6 +28,7 @@ const (
 	benchmarkRoot    = modulePath + "/benchmark"
 	translationsRoot = modulePath + "/internal/translations"
 	auditRoot        = modulePath + "/internal/audit"
+	outboxRoot       = modulePath + "/internal/outbox"
 )
 
 type listedError struct {
@@ -193,6 +194,60 @@ func TestProhibitedEdge_TranslationsLayering(t *testing.T) {
 	}
 }
 
+// TestProhibitedEdge_OutboxPrimitiveGenericity pins the P4-005 genericity
+// rule (ADR-0050) directly against prohibitedEdge, so the claim "no
+// copy-planning or environment-replaced policy is embedded in the primitive"
+// is CI-enforced structurally rather than documentation-only: the outbox
+// primitive may depend only on the standard library and the driver-neutral
+// storage contract, never on adapters, drivers, or any feature package.
+func TestProhibitedEdge_OutboxPrimitiveGenericity(t *testing.T) {
+	cases := []struct {
+		name string
+		from string
+		to   string
+		want string // "" means the edge is allowed
+	}{
+		// Allowed: the primitive composes the driver-neutral contract and
+		// uses database/sql only for transaction demarcation (the same
+		// pattern as internal/audit's appender and internal/translations).
+		{name: "storage contract", from: outboxRoot, to: storageContract, want: ""},
+		{name: "database/sql tx demarcation", from: outboxRoot, to: "database/sql", want: ""},
+		{name: "stdlib", from: outboxRoot, to: "time", want: ""},
+		// Prohibited: concrete adapters and drivers.
+		{name: "sqlite adapter", from: outboxRoot, to: sqliteAdapter, want: "driver and adapter neutral"},
+		{name: "postgres adapter", from: outboxRoot, to: postgresAdapter, want: "driver and adapter neutral"},
+		{name: "sqlite driver", from: outboxRoot, to: "modernc.org/sqlite", want: "driver and adapter neutral"},
+		{name: "postgres driver", from: outboxRoot, to: "github.com/jackc/pgx/v5", want: "driver and adapter neutral"},
+		// Prohibited: every feature package, present or future — the rule
+		// allows only the storage contract inside the module.
+		{name: "domain", from: outboxRoot, to: modulePath + "/internal/domain", want: "must not import feature packages"},
+		{name: "translations", from: outboxRoot, to: translationsRoot, want: "must not import feature packages"},
+		{name: "api layer", from: outboxRoot, to: modulePath + "/internal/api", want: "must not import feature packages"},
+		{name: "realtime layer", from: outboxRoot, to: modulePath + "/internal/realtime", want: "must not import feature packages"},
+		{name: "jobs layer", from: outboxRoot, to: modulePath + "/internal/jobs", want: "must not import feature packages"},
+		{name: "audit", from: outboxRoot, to: auditRoot, want: "must not import feature packages"},
+		{name: "storage facade", from: outboxRoot, to: storageRoot, want: "must not import feature packages"},
+		{name: "future copy-planning package", from: outboxRoot, to: modulePath + "/internal/copy", want: "must not import feature packages"},
+		{name: "future environment-replaced policy package", from: outboxRoot, to: modulePath + "/internal/environments", want: "must not import feature packages"},
+		{name: "testutil", from: outboxRoot, to: testutilRoot, want: "must not import feature packages"},
+		// Allowed: consumers may import the primitive (the rule restricts
+		// only the primitive's own outgoing edges).
+		{name: "conformance harness to outbox", from: modulePath + "/conformance", to: outboxRoot, want: ""},
+	}
+	for _, c := range cases {
+		got := prohibitedEdge(c.from, c.to)
+		if c.want == "" {
+			if got != "" {
+				t.Errorf("%s: prohibitedEdge(%s -> %s) = %q, want allowed", c.name, c.from, c.to, got)
+			}
+			continue
+		}
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%s: prohibitedEdge(%s -> %s) = %q, want a reason containing %q", c.name, c.from, c.to, got, c.want)
+		}
+	}
+}
+
 // TestProhibitedEdge_PublicClientBoundary proves the ADR-0002 public-client
 // boundary rule (MAJOR-4, P2-011 round 1). The rule must cover BOTH the CLI
 // command root and the api/client package, and must use within() semantics so
@@ -318,6 +373,20 @@ func prohibitedEdge(from, to string) string {
 		}
 		if within(to, auditRoot) {
 			return "translations defines the audit contract port; internal/audit depends on it, never the reverse"
+		}
+	}
+	// P4-005 (ADR-0050): the generic transactional outbox primitive must stay
+	// driver and adapter neutral and must not import ANY feature package —
+	// the only allowed in-module dependency is the driver-neutral storage
+	// contract — so no copy-planning, environment-replaced, or other feature
+	// policy can leak into the primitive through an import. Test-file imports
+	// are excluded from the graph, so package tests may still use adapters.
+	if within(from, outboxRoot) {
+		if isAdapter(to) || isConcreteDriver(to) {
+			return "the generic outbox primitive must remain driver and adapter neutral"
+		}
+		if within(to, modulePath+"/internal") && !within(to, storageContract) {
+			return "the generic outbox primitive must not import feature packages; only the driver-neutral storage contract is allowed (ADR-0050)"
 		}
 	}
 	if within(from, modulePath+"/internal/api") && (to == "database/sql" || isAdapter(to) || isConcreteDriver(to)) {

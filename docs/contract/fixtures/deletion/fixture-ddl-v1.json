@@ -1728,6 +1728,58 @@
               "onDelete": "CASCADE"
             }
           ]
+        },
+        {
+          "name": "outbox_streams",
+          "columns": [
+            {
+              "name": "stream_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "last_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "stream_id"
+          ]
+        },
+        {
+          "name": "outbox_events",
+          "columns": [
+            {
+              "name": "stream_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "event_type",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "occurred_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "payload",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "stream_id",
+            "sequence"
+          ]
         }
       ]
     },
@@ -3450,6 +3502,58 @@
               ],
               "onDelete": "CASCADE"
             }
+          ]
+        },
+        {
+          "name": "outbox_streams",
+          "columns": [
+            {
+              "name": "stream_id",
+              "type": "TEXT",
+              "notNull": false
+            },
+            {
+              "name": "last_sequence",
+              "type": "BIGINT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "stream_id"
+          ]
+        },
+        {
+          "name": "outbox_events",
+          "columns": [
+            {
+              "name": "stream_id",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "sequence",
+              "type": "BIGINT",
+              "notNull": true
+            },
+            {
+              "name": "event_type",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "occurred_at",
+              "type": "TEXT",
+              "notNull": true
+            },
+            {
+              "name": "payload",
+              "type": "TEXT",
+              "notNull": true
+            }
+          ],
+          "primaryKey": [
+            "stream_id",
+            "sequence"
           ]
         }
       ]
