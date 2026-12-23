@@ -100,6 +100,7 @@ var SuiteManifest = map[string]func() Suite{
 	"bulk_overload":              BulkOverloadSuite,
 	"outbox_primitive":           OutboxPrimitiveSuite,
 	"diff_taxonomy":              DiffTaxonomySuite,
+	"diff_presentations":         DiffPresentationsSuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {

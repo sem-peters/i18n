@@ -91,7 +91,16 @@ const (
 	CodeTranslationValueTooLarge = "translation_value_too_large"
 	CodeValueVersionConflict     = "value_version_conflict"
 	CodeBulkUpsertLimitExceeded  = "bulk_limit_exceeded"
-	CodeInternalError            = "internal_error"
+	// CodeDiffSnapshotChanged is the P4-002 paginated-diff staleness
+	// rejection: a presentation cursor's bound snapshot fingerprint (the
+	// revision vectors plus the change-set hash) no longer matches the fresh
+	// one-snapshot state, so the pagination session is rejected and the
+	// client restarts from the first page. The HTTP layer maps it onto the
+	// ALREADY-REGISTERED contract code revision_conflict (409 — "a value,
+	// content, or structure revision no longer matches",
+	// docs/contract/error-codes-v1.json); no new contract code is added.
+	CodeDiffSnapshotChanged = "diff_snapshot_changed"
+	CodeInternalError       = "internal_error"
 )
 
 // Error is one service-level failure: an HTTP status mapping, a stable

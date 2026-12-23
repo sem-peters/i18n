@@ -226,6 +226,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// (API-007). Same GET/HEAD semantics as the canonical exports.
 	mux.HandleFunc("GET "+translations.RouteLocaleExport, h.handleExportLocale)
 	mux.HandleFunc("GET "+translations.RouteNamespaceLocaleExport, h.handleExportNamespaceLocale)
+	// P4-002: the directional diff presentation endpoints (DFF-002,
+	// API-001) — summary counts, paginated value details, key summaries,
+	// and the full diff export, all under one snapshot identity.
+	mux.HandleFunc("GET "+translations.RouteDiffSummary, h.handleDiffSummary)
+	mux.HandleFunc("GET "+translations.RouteDiffValues, h.handleDiffValues)
+	mux.HandleFunc("GET "+translations.RouteDiffKeys, h.handleDiffKeys)
+	mux.HandleFunc("GET "+translations.RouteDiffExport, h.handleDiffExport)
 }
 
 // requestScope is the validated, resolved, and authorized target of one

@@ -1,0 +1,480 @@
+package translations
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/sempeters/i18n/internal/canonical"
+	"github.com/sempeters/i18n/internal/domain"
+)
+
+// This file implements the diff presentation layer of implementation plan
+// P4-002 (requirements DFF-002, API-001) over the P4-001 directional diff
+// (Service.DiffEnvironments in diff.go). It owns the four read presentations
+// — summary counts, deterministic paginated value details, key summaries,
+// and the full diff export — and the pagination-cursor contract that makes
+// them share ONE snapshot revision. The HTTP wire rendering of these
+// presentations lives in internal/api/translationapi (diff.go); the preview
+// receipt binding is P4-003 scope and deliberately NOT defined here.
+//
+// # One snapshot revision across all four presentations
+//
+// Every presentation method derives its answer from ONE DiffEnvironments
+// call, which reads both environments inside ONE read-only repeatable-read
+// transaction (the P4-001 guarantee). Every presentation response carries
+// the same snapshot identity — the source and target revision vectors plus
+// the deterministic change-set hash — so a client can verify that the
+// summary, the detail pages, the key summaries, and the export it consumed
+// all describe a single database state.
+//
+// Pagination across requests keeps that guarantee through the cursor: each
+// cursor binds (a) the exact query that produced it (presentation kind,
+// application, source, target) and (b) a snapshot fingerprint over the
+// revision vectors and the change-set hash of the state it was issued from.
+// A paginated request recomputes the diff in its own one-snapshot
+// transaction and rejects the cursor with 409 diff_snapshot_changed when
+// the fingerprint no longer matches — any content or structure change on
+// either side invalidates the pagination session, so pages from two
+// different database states are never mixed into one review. The client
+// restarts from the first page against the fresh state.
+//
+// # Determinism
+//
+// The P4-001 domain computation emits value details sorted by (namespace,
+// key, locale) ascending ASCII and key summaries sorted by (namespace, key)
+// ascending ASCII on both backends. Pagination is keyset pagination over
+// those sorted slices (the DOM-012 ListCells pattern): the cursor carries
+// the last returned position and the next page continues strictly after it.
+// Repeated pagination of an unchanged state therefore produces byte-identical
+// pages on both backends.
+
+// Canonical route templates for the P4-002 diff presentation endpoints
+// (DFF-002, API-001). They follow the same conventions as the Route*
+// constants in service.go and export.go: lowerCamelCase placeholder names
+// and direct use as net/http ServeMux patterns so the mounted route and the
+// published route are the same string. The ordered pair identity (source,
+// target) travels in the closed query parameter set (source, target), never
+// in the path — a diff is a derived read over two environments, not a
+// sub-resource of either one, and the query shape keeps the four
+// presentations under one route family.
+const (
+	// RouteDiffSummary serves the aggregate change counts of one directional
+	// diff (OpenAPI operationId diffSummary).
+	RouteDiffSummary = "/v1/applications/{applicationSlug}/diffs/summary"
+	// RouteDiffValues serves one deterministic keyset page of the
+	// value-level delta details (OpenAPI operationId diffValues).
+	RouteDiffValues = "/v1/applications/{applicationSlug}/diffs/values"
+	// RouteDiffKeys serves one deterministic keyset page of the key-level
+	// summaries (OpenAPI operationId diffKeys).
+	RouteDiffKeys = "/v1/applications/{applicationSlug}/diffs/keys"
+	// RouteDiffExport serves the complete diff document — counts, every
+	// value-level detail, and every key-level summary — in one response
+	// (OpenAPI operationId diffExport).
+	RouteDiffExport = "/v1/applications/{applicationSlug}/diffs/export"
+)
+
+// Operation IDs for the P4-002 diff presentation reads (ADR-0010 grammar:
+// camelCase). Reads never touch the API-008 primitive, so these name only
+// the read operations. They are deliberately NOT added to the pinned
+// Operations() registry in operations.go: that registry is ratified against
+// the OpenAPI document by the canonical_translation_api suite (12 entries,
+// 65 document operations), and publishing the diff presentation routes in
+// the confirmed public contract is the P7-006 public-confirmation scope
+// (ADR-0052 records the decision).
+const (
+	OperationDiffSummary = "diffSummary"
+	OperationDiffValues  = "diffValues"
+	OperationDiffKeys    = "diffKeys"
+	OperationDiffExport  = "diffExport"
+)
+
+const (
+	// DefaultDiffPageSize is used when limit is 0 (exported so the HTTP
+	// layer's query validation references the same bounds instead of
+	// duplicating the magic numbers — the P2-009 round-1 pattern).
+	DefaultDiffPageSize = 100
+	// MaxDiffPageSize bounds one page so a single call cannot return an
+	// unbounded result set.
+	MaxDiffPageSize = 1000
+)
+
+// Diff presentation kinds bind a cursor to the endpoint family that issued
+// it: a value-detail cursor is meaningless against the key summaries and is
+// rejected rather than misapplied. They are exported so the HTTP layer
+// validates the cursor grant-independently against the same kind constant
+// the service checks (the P2-009 round-1 F2 ValidateCellCursor pattern).
+const (
+	DiffKindValues = "values"
+	DiffKindKeys   = "keys"
+)
+
+// DiffSummaryResult is the summary-counts presentation of one directional
+// diff (P4-002): the closed common-v1 change-count vocabulary plus the
+// unchanged counterparts, the shared structure dimensions, and the snapshot
+// identity every presentation carries.
+type DiffSummaryResult struct {
+	Application       string
+	SourceEnvironment string
+	TargetEnvironment string
+	Locales           []string
+	Namespaces        []string
+	CreatedKeys       int
+	ModifiedKeys      int
+	DeletedKeys       int
+	UnchangedKeys     int
+	CreatedValues     int
+	ModifiedValues    int
+	DeletedValues     int
+	MissingValues     int
+	UnchangedValues   int
+	SourceVector      canonical.RevisionVector
+	TargetVector      canonical.RevisionVector
+	ChangeSetHash     string
+}
+
+// DiffValuePage is one deterministic keyset page of the value-level delta
+// details. NextCursor is opaque and empty when no further page exists; it
+// binds the query and the snapshot fingerprint so the next page continues
+// the SAME snapshot or is rejected.
+type DiffValuePage struct {
+	Values        []domain.DiffValueDetail
+	NextCursor    string
+	SourceVector  canonical.RevisionVector
+	TargetVector  canonical.RevisionVector
+	ChangeSetHash string
+}
+
+// DiffKeyPage is one deterministic keyset page of the key-level summaries.
+// NextCursor semantics are identical to DiffValuePage.
+type DiffKeyPage struct {
+	Keys          []domain.DiffKeySummary
+	NextCursor    string
+	SourceVector  canonical.RevisionVector
+	TargetVector  canonical.RevisionVector
+	ChangeSetHash string
+}
+
+// DiffExportResult is the full diff export presentation (P4-002): the
+// complete directional diff of one snapshot — identity, structure
+// dimensions, aggregate counts, every value-level detail, and every
+// key-level summary — under the snapshot identity. It is exactly the
+// P4-001 EnvironmentDiff; the export presentation adds no derived data, it
+// renders the one-snapshot computation in full so a client can verify the
+// paginated presentations against it.
+type DiffExportResult struct {
+	Diff EnvironmentDiff
+}
+
+// diffCursor is the decoded pagination position of one diff presentation
+// page: the query identity (kind, application, source, target), the
+// snapshot fingerprint of the state the cursor was issued from, and the
+// keyset position (the last returned entry's identity).
+type diffCursor struct {
+	Kind        string `json:"kind"`
+	Application string `json:"application"`
+	Source      string `json:"source"`
+	Target      string `json:"target"`
+	Snapshot    string `json:"snapshot"`
+	Namespace   string `json:"namespace"`
+	Key         string `json:"key"`
+	Locale      string `json:"locale"` // values pages only; empty on keys pages
+}
+
+// diffSnapshotFingerprint binds a cursor to the exact database state it was
+// issued from: a short hash over the length-prefixed concatenation of the
+// change-set hash and both sides' complete revision vectors (the
+// DOM-012 queryFingerprint pattern). The change-set hash alone does not
+// pin the state — a write that leaves the taxonomy identical still advances
+// a content revision, and "share one snapshot revision" requires the
+// revisions themselves to match — so the vectors are bound alongside it.
+// The fingerprint is a pure function of one EnvironmentDiff, so both
+// backends compute it identically for identical states.
+func diffSnapshotFingerprint(diff EnvironmentDiff) string {
+	var b strings.Builder
+	for _, part := range []string{
+		diff.ChangeSetHash,
+		diff.SourceVector.ContentRevision,
+		diff.SourceVector.StructureRevision,
+		diff.SourceVector.ExportStructureHash,
+		diff.TargetVector.ContentRevision,
+		diff.TargetVector.StructureRevision,
+		diff.TargetVector.ExportStructureHash,
+	} {
+		fmt.Fprintf(&b, "%d:%s|", len(part), part)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:8])
+}
+
+// encodeDiffCursor renders the opaque pagination token.
+func encodeDiffCursor(cursor diffCursor) (string, error) {
+	raw, err := json.Marshal(cursor)
+	if err != nil {
+		return "", fmt.Errorf("encode diff cursor: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// decodeDiffCursor parses the opaque pagination token. A malformed cursor
+// is a 400 invalid_argument, never a silent restart from the first page.
+func decodeDiffCursor(raw string) (diffCursor, error) {
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: %w", err))
+	}
+	var cursor diffCursor
+	if err := json.Unmarshal(decoded, &cursor); err != nil {
+		return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: %w", err))
+	}
+	if cursor.Kind == "" || cursor.Application == "" || cursor.Source == "" ||
+		cursor.Target == "" || cursor.Snapshot == "" || cursor.Namespace == "" || cursor.Key == "" {
+		return diffCursor{}, newError(400, CodeInvalidArgument, fmt.Errorf("cursor: incomplete position"))
+	}
+	return cursor, nil
+}
+
+// ValidateDiffCursor checks one opaque diff pagination token grant-
+// independently: an empty token is valid (no cursor), otherwise the token
+// must decode to a complete position AND carry the exact query identity
+// (presentation kind, application, source, target) it is presented against
+// — a cursor presented against a different endpoint or ordered pair is
+// rejected rather than paginating the wrong result set from a meaningless
+// position. The snapshot-fingerprint half of the binding is deliberately
+// NOT checked here: it requires recomputing the diff, which only happens
+// inside the authorized service call (a staleness answer must never be
+// reachable before authorization).
+//
+// P2-009 round-1 F2 pattern: exported so the HTTP layer validates the
+// cursor BEFORE the authorization gate — a malformed or query-mismatched
+// cursor answers 400 for every caller, never a grant-dependent 403/404
+// that would leak which validation rule fired. The query identity is a pure
+// function of the presented cursor and the public query parameters, so
+// pre-gate validation discloses nothing. The service re-validates
+// identically as defense in depth.
+func ValidateDiffCursor(raw, kind string, cmd DiffCommand) error {
+	if raw == "" {
+		return nil
+	}
+	cursor, err := decodeDiffCursor(raw)
+	if err != nil {
+		return err
+	}
+	if cursor.Kind != kind || cursor.Application != cmd.ApplicationSlug ||
+		cursor.Source != cmd.SourceEnvironmentSlug || cursor.Target != cmd.TargetEnvironmentSlug {
+		return newError(400, CodeInvalidArgument,
+			fmt.Errorf("cursor does not match this diff query (kind/application/source/target mismatch)"))
+	}
+	return nil
+}
+
+// validateDiffPageLimit normalizes and validates one page-size request: 0
+// selects the default, a negative or over-max value is a malformed request.
+func validateDiffPageLimit(limit int) (int, error) {
+	switch {
+	case limit == 0:
+		return DefaultDiffPageSize, nil
+	case limit < 0 || limit > MaxDiffPageSize:
+		return 0, newError(400, CodeInvalidArgument, fmt.Errorf("limit %d outside 0..%d", limit, MaxDiffPageSize))
+	default:
+		return limit, nil
+	}
+}
+
+// presentDiff runs the shared first half of every paginated presentation:
+// grant-independent validation (command shape, page limit, cursor shape and
+// query binding — the same validate-before-authorize order DiffEnvironments
+// applies), then the ONE-snapshot diff computation, then the cursor's
+// snapshot-fingerprint check against the fresh state. It returns the fresh
+// diff and the decoded cursor position (nil on a first-page request).
+func (s *Service) presentDiff(ctx context.Context, actor Actor, cmd DiffCommand, kind, cursor string, limit int) (EnvironmentDiff, *diffCursor, int, error) {
+	if err := validateDiffCommand(actor, cmd); err != nil {
+		return EnvironmentDiff{}, nil, 0, err
+	}
+	pageSize, err := validateDiffPageLimit(limit)
+	if err != nil {
+		return EnvironmentDiff{}, nil, 0, err
+	}
+	var position *diffCursor
+	if cursor != "" {
+		if err := ValidateDiffCursor(cursor, kind, cmd); err != nil {
+			return EnvironmentDiff{}, nil, 0, err
+		}
+		decoded, err := decodeDiffCursor(cursor)
+		if err != nil {
+			return EnvironmentDiff{}, nil, 0, err // unreachable: ValidateDiffCursor decoded it
+		}
+		position = &decoded
+	}
+	diff, err := s.DiffEnvironments(ctx, actor, cmd)
+	if err != nil {
+		return EnvironmentDiff{}, nil, 0, err
+	}
+	if position != nil && position.Snapshot != diffSnapshotFingerprint(diff) {
+		// The state either side of the pair changed since this cursor was
+		// issued — any content write on either environment or any structure
+		// change advances a bound revision. Pages from two database states
+		// must never mix into one review, so the pagination session is
+		// rejected and the client restarts from the first page (the DFF-004
+		// stale-state model: 409, fresh review required).
+		return EnvironmentDiff{}, nil, 0, newError(409, CodeDiffSnapshotChanged,
+			fmt.Errorf("the diff snapshot changed since this cursor was issued"))
+	}
+	return diff, position, pageSize, nil
+}
+
+// DiffSummary serves the summary-counts presentation of one directional
+// diff (P4-002): the aggregate change counts, the shared structure
+// dimensions, and the snapshot identity, all derived from ONE
+// DiffEnvironments snapshot. Authorization is identical to the underlying
+// diff (content.read at whole-environment scope on BOTH sides, fail-closed).
+func (s *Service) DiffSummary(ctx context.Context, actor Actor, cmd DiffCommand) (DiffSummaryResult, error) {
+	diff, err := s.DiffEnvironments(ctx, actor, cmd)
+	if err != nil {
+		return DiffSummaryResult{}, err
+	}
+	result := diff.Result
+	return DiffSummaryResult{
+		Application:       diff.Application,
+		SourceEnvironment: diff.SourceEnvironment,
+		TargetEnvironment: diff.TargetEnvironment,
+		Locales:           diff.Locales,
+		Namespaces:        diff.Namespaces,
+		CreatedKeys:       result.CreatedKeys,
+		ModifiedKeys:      result.ModifiedKeys,
+		DeletedKeys:       result.DeletedKeys,
+		UnchangedKeys:     result.UnchangedKeys,
+		CreatedValues:     result.CreatedValues,
+		ModifiedValues:    result.ModifiedValues,
+		DeletedValues:     result.DeletedValues,
+		MissingValues:     result.MissingValues,
+		UnchangedValues:   result.UnchangedValues,
+		SourceVector:      diff.SourceVector,
+		TargetVector:      diff.TargetVector,
+		ChangeSetHash:     diff.ChangeSetHash,
+	}, nil
+}
+
+// DiffValues serves one deterministic keyset page of the value-level delta
+// details (P4-002). The details arrive sorted by (namespace, key, locale)
+// ascending ASCII from the P4-001 computation; the page continues strictly
+// after the cursor position and carries the snapshot identity, so a full
+// pagination session over an unchanged state yields every detail exactly
+// once, in order, all under one snapshot revision. A cursor whose snapshot
+// fingerprint no longer matches the fresh state is rejected 409
+// diff_snapshot_changed.
+func (s *Service) DiffValues(ctx context.Context, actor Actor, cmd DiffCommand, cursor string, limit int) (DiffValuePage, error) {
+	diff, position, pageSize, err := s.presentDiff(ctx, actor, cmd, DiffKindValues, cursor, limit)
+	if err != nil {
+		return DiffValuePage{}, err
+	}
+	details := diff.Result.Values
+	if position != nil {
+		start := sort.Search(len(details), func(i int) bool {
+			detail := details[i]
+			if detail.NamespaceSlug != position.Namespace {
+				return detail.NamespaceSlug > position.Namespace
+			}
+			if detail.Key != position.Key {
+				return detail.Key > position.Key
+			}
+			return detail.Locale > position.Locale
+		})
+		details = details[start:]
+	}
+	page := details
+	if len(page) > pageSize {
+		page = page[:pageSize]
+	}
+	nextCursor := ""
+	if len(details) > len(page) && len(page) > 0 {
+		last := page[len(page)-1]
+		nextCursor, err = encodeDiffCursor(diffCursor{
+			Kind:        DiffKindValues,
+			Application: diff.Application,
+			Source:      diff.SourceEnvironment,
+			Target:      diff.TargetEnvironment,
+			Snapshot:    diffSnapshotFingerprint(diff),
+			Namespace:   last.NamespaceSlug,
+			Key:         last.Key,
+			Locale:      last.Locale,
+		})
+		if err != nil {
+			return DiffValuePage{}, newError(500, CodeInternalError, err)
+		}
+	}
+	return DiffValuePage{
+		Values:        page,
+		NextCursor:    nextCursor,
+		SourceVector:  diff.SourceVector,
+		TargetVector:  diff.TargetVector,
+		ChangeSetHash: diff.ChangeSetHash,
+	}, nil
+}
+
+// DiffKeys serves one deterministic keyset page of the key-level summaries
+// (P4-002). The summaries arrive sorted by (namespace, key) ascending ASCII
+// from the P4-001 computation; pagination and snapshot binding are
+// identical to DiffValues.
+func (s *Service) DiffKeys(ctx context.Context, actor Actor, cmd DiffCommand, cursor string, limit int) (DiffKeyPage, error) {
+	diff, position, pageSize, err := s.presentDiff(ctx, actor, cmd, DiffKindKeys, cursor, limit)
+	if err != nil {
+		return DiffKeyPage{}, err
+	}
+	summaries := diff.Result.Keys
+	if position != nil {
+		start := sort.Search(len(summaries), func(i int) bool {
+			summary := summaries[i]
+			if summary.NamespaceSlug != position.Namespace {
+				return summary.NamespaceSlug > position.Namespace
+			}
+			return summary.Key > position.Key
+		})
+		summaries = summaries[start:]
+	}
+	page := summaries
+	if len(page) > pageSize {
+		page = page[:pageSize]
+	}
+	nextCursor := ""
+	if len(summaries) > len(page) && len(page) > 0 {
+		last := page[len(page)-1]
+		nextCursor, err = encodeDiffCursor(diffCursor{
+			Kind:        DiffKindKeys,
+			Application: diff.Application,
+			Source:      diff.SourceEnvironment,
+			Target:      diff.TargetEnvironment,
+			Snapshot:    diffSnapshotFingerprint(diff),
+			Namespace:   last.NamespaceSlug,
+			Key:         last.Key,
+		})
+		if err != nil {
+			return DiffKeyPage{}, newError(500, CodeInternalError, err)
+		}
+	}
+	return DiffKeyPage{
+		Keys:          page,
+		NextCursor:    nextCursor,
+		SourceVector:  diff.SourceVector,
+		TargetVector:  diff.TargetVector,
+		ChangeSetHash: diff.ChangeSetHash,
+	}, nil
+}
+
+// DiffExport serves the full diff export presentation (P4-002): the
+// complete one-snapshot diff — identity, structure dimensions, counts,
+// every value-level detail, and every key-level summary — so a client can
+// verify the summary and the paginated pages against the full document.
+// Authorization and snapshot semantics are identical to DiffEnvironments.
+func (s *Service) DiffExport(ctx context.Context, actor Actor, cmd DiffCommand) (DiffExportResult, error) {
+	diff, err := s.DiffEnvironments(ctx, actor, cmd)
+	if err != nil {
+		return DiffExportResult{}, err
+	}
+	return DiffExportResult{Diff: diff}, nil
+}
