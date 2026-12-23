@@ -433,8 +433,16 @@ func markStorageFailure(op string, err error) error {
 //
 // The operation gate is a service-flow rule (400 invalid_argument, mapped to
 // the wire's validation_failed): empty or OperationPreviewDiff issue a
-// diff-review receipt; OperationApplyPreviousCopy issues a copy-preview
-// receipt binding the applyPreviousCopy operation it authorizes;
+// diff-review receipt — the ONLY operation this flow may bind into a NEW
+// receipt. OperationApplyPreviousCopy is rejected on first-page
+// (cursor-absent) issuance with the registry-valid 400 validation_failed
+// (P4-004 fix round ruling F-2(c), ADR-0054): copy-preview issuance composes
+// PlanPreviousCopy — which enforces the DFF-003 immediate-predecessor rule
+// in-snapshot — and issues from the plan's binding (P4-006), never through
+// this flow. Cursor CONTINUATIONS of an already-issued copy-review session
+// pass the gate and are gated on the presented receipt instead: it is
+// revalidated read-only against the applyPreviousCopy binding, and a token
+// that was never issued fails that check fail-closed.
 // OperationApplyExactReplace is rejected because a correct exact-replace
 // preview diffs the canonical desired payload against the target (no source
 // environment), which is P4-007 scope, not this source→target diff; preview
@@ -925,11 +933,17 @@ func (s *Service) revalidateBoundRevisions(ctx context.Context, tx *sql.Tx, appl
 // stale check, and returns 409 on a payload-hash mismatch.
 //
 // The command operation selects the receipt's EXACT bound operation
-// (ADR-0053): empty or OperationPreviewDiff issues a diff-review receipt;
-// OperationApplyPreviousCopy issues a copy-preview receipt binding the
-// applyPreviousCopy operation it authorizes. OperationApplyExactReplace is
-// rejected (P4-007 scope); preview request operationIds and unknown
-// operations are rejected.
+// (ADR-0053), subject to the P4-004 fix round F-2(c) issuance guard
+// (ADR-0054): empty or OperationPreviewDiff issues a diff-review receipt —
+// the only operation this flow may bind into a NEW receipt; first-page
+// (cursor-absent) issuance carrying OperationApplyPreviousCopy is rejected
+// 400 validation_failed (copy previews compose PlanPreviousCopy and issue
+// from the plan's binding, P4-006), while cursor continuations of an
+// already-issued copy-review session keep working, gated on the presented
+// receipt being revalidated read-only against the applyPreviousCopy binding
+// (a never-issued token fails that check fail-closed).
+// OperationApplyExactReplace is rejected (P4-007 scope); preview request
+// operationIds and unknown operations are rejected.
 func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffCommand) (PreviewDiffResult, error) {
 	if s.receipts == nil {
 		return PreviewDiffResult{}, newError(500, CodeInternalError, fmt.Errorf("receipts service is not configured"))

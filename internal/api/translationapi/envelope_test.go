@@ -71,6 +71,10 @@ func TestMapServiceCode(t *testing.T) {
 		{translations.CodeInvalidTranslationValue, http.StatusBadRequest, CodeValidationFailed},
 		{translations.CodeTranslationValueTooLarge, http.StatusRequestEntityTooLarge, CodeValueTooLarge},
 		{translations.CodeValueVersionConflict, http.StatusConflict, CodeRevisionConflict},
+		// P4-004 fix round ruling m6: the copy-plan in-snapshot predecessor
+		// re-verification failure maps onto the registered 409
+		// revision_conflict with its copy-specific fixed message.
+		{translations.CodeCopyPredecessorChanged, http.StatusConflict, CodeRevisionConflict},
 		{translations.CodeInternalError, http.StatusInternalServerError, CodeInternalError},
 		// Idempotency contract codes pass through with their registered status.
 		{CodeInvalidIdempotencyKey, http.StatusBadRequest, CodeInvalidIdempotencyKey},
