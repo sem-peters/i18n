@@ -2,8 +2,8 @@
 
 - **Status:** Ratified by the plan owner (round-1 review). §5 (DOM-013 decoded-size accounting: raw string bytes, not JSON wire text) is RATIFIED — the 10K-item cap and 1 MiB/value cap still bound memory, and the HTTP wire-body bound is P3-005 scope.
 - **Date:** 2026-12-22
-- **Requirements:** DOM-007, DOM-008, DOM-009, DOM-011, DOM-013 (contributions; completion remains with P9-009 traceability)
-- **Tasks/Evidence:** P2-006. Task reference only; no requirement is marked complete.
+- **Requirements:** DOM-007, DOM-008, DOM-009, DOM-011, DOM-013
+- **Tasks/Evidence:** P2-006. Task reference only; no requirement is marked complete. DOM-013 (contributions; completion remains with P9-009 traceability).
 
 ## Context
 

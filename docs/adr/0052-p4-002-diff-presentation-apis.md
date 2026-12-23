@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P4-002 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** DFF-002, API-001. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P4-002. Depends on P4-001 (directional diff computation, ADR-0051) — complete. Evidence: `make conformance SUITE=diff_presentations` (11 cases) passing on SQLite and PostgreSQL, and `internal/translations` service unit tests on both backends (`-race -p 1`). Preview receipts binding these presentations' snapshot identity are P4-003 scope (DFF-004).
+- **Requirements:** DFF-002, API-001
+- **Tasks/Evidence:** P4-002. Depends on P4-001 (directional diff computation, ADR-0051) — complete. Evidence: `make conformance SUITE=diff_presentations` (11 cases) passing on SQLite and PostgreSQL, and `internal/translations` service unit tests on both backends (`-race -p 1`). Preview receipts binding these presentations' snapshot identity are P4-003 scope (DFF-004). Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

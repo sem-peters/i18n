@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-009 implementing agent, round-1 revised 2026-12-22). The ADR-0010 route reconciliation in section 2 was **ratified by coordinator decision in the round-1 review**; the round-1 findings (0 PASS / 6 FAIL) are disposed in section 9.
 - **Date:** 2026-12-22 (round-1 revisions 2026-12-22)
-- **Requirements:** API-001, API-006, API-008, AUTH-003 (case-level evidence also tags AUTH-009, DOM-007..DOM-013, RT-001). Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P2-009. Depends on P2-005 (reqscope gates), P2-007 (translation service), P2-008 (base-version CAS), all complete.
+- **Requirements:** API-001, API-006, API-008, AUTH-003
+- **Tasks/Evidence:** P2-009. Depends on P2-005 (reqscope gates), P2-007 (translation service), P2-008 (base-version CAS), all complete. AUTH-003 (case-level evidence also tags AUTH-009, DOM-007..DOM-013, RT-001). Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

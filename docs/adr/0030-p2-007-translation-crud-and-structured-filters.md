@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-007 implementing agent); plan-owner ratification pending.
 - **Date:** 2026-12-22
-- **Requirements:** DOM-007, DOM-010, DOM-012, API-008 (contributions; completion remains with P9-009 traceability). Case-level evidence also tags DOM-008, DOM-009, DOM-011, AUTH-003, OPS-004.
-- **Tasks/Evidence:** P2-007. Task reference only; no requirement is marked complete.
+- **Requirements:** DOM-007, DOM-010, DOM-012, API-008
+- **Tasks/Evidence:** P2-007. Task reference only; no requirement is marked complete. API-008 (contributions; completion remains with P9-009 traceability). Case-level evidence also tags DOM-008, DOM-009, DOM-011, AUTH-003, OPS-004.
 
 ## Context
 

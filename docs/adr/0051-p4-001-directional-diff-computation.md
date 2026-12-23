@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P4-001 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** DFF-001, DFF-002. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P4-001. Depends on P2-006 (translation storage) and P3-001 (consistent snapshot reads) — both complete. Evidence: `make conformance SUITE=diff_taxonomy` (11 cases) passing on SQLite and PostgreSQL, `internal/domain` pure-computation unit tests, and `internal/translations` service tests on both backends (`-race -p 1`). The golden change-set hash was additionally cross-verified during implementation with an independent Python SHA-256 computation over hand-transcribed canonical document bytes (not derived from the Go implementation). Live receipt binding against these vectors is P4-003 scope; the HTTP presentation routes, pagination, and diff export are P4-002 scope.
+- **Requirements:** DFF-001, DFF-002
+- **Tasks/Evidence:** P4-001. Depends on P2-006 (translation storage) and P3-001 (consistent snapshot reads) — both complete. Evidence: `make conformance SUITE=diff_taxonomy` (11 cases) passing on SQLite and PostgreSQL, `internal/domain` pure-computation unit tests, and `internal/translations` service tests on both backends (`-race -p 1`). The golden change-set hash was additionally cross-verified during implementation with an independent Python SHA-256 computation over hand-transcribed canonical document bytes (not derived from the Go implementation). Live receipt binding against these vectors is P4-003 scope; the HTTP presentation routes, pagination, and diff export are P4-002 scope. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

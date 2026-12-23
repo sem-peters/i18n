@@ -2,8 +2,8 @@
 
 - **Status:** Ratified by the plan owner (round-1 review). §3 (exact-replace capability: content.read + content.write + environment.exact-replace at environment scope) is RATIFIED as the stricter fail-closed check. §7 check-order below matches the implemented code and fixture tests (round-1 F13).
 - **Date:** 2026-12-23
-- **Requirements:** AUTH-002, AUTH-003, AUTH-010, API-008 (contributions; completion remains with P9-009 traceability)
-- **Tasks/Evidence:** P2-001. Task reference only; no requirement is marked complete.
+- **Requirements:** AUTH-002, AUTH-003, AUTH-010, API-008
+- **Tasks/Evidence:** P2-001. Task reference only; no requirement is marked complete. API-008 (contributions; completion remains with P9-009 traceability).
 
 ## Context
 

@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-004 implementing agent); plan-owner ratification pending.
 - **Date:** 2026-12-22
-- **Requirements:** AUTH-004 (API-key clause), AUTH-007, AUTH-008, API-008 (contributions; completion remains with P9-009 traceability).
-- **Tasks/Evidence:** P2-004. Task reference only; no requirement is marked complete.
+- **Requirements:** AUTH-004, AUTH-007, AUTH-008, API-008
+- **Tasks/Evidence:** P2-004. Task reference only; no requirement is marked complete. AUTH-004 (API-key clause). API-008 (contributions; completion remains with P9-009 traceability).
 
 ## Context
 

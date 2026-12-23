@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-012 implementing agent, round-1 revised 2026-12-22, round-2 cleanup revised 2026-12-23). Plan-owner ratification pending; no requirement is marked complete — completion remains with P9-009 traceability.
 - **Date:** 2026-12-22 (round-1 revisions 2026-12-22; round-2 cleanup 2026-12-23)
-- **Requirements:** OPS-004 (case-level evidence also tags API-001, API-008). Task reference only.
-- **Tasks/Evidence:** P2-012. Depends on P2-009 (canonical translation endpoints) and P1-005 (early durable AuditAppender), both complete. Discharges the ADR-0030 section 6 durable-auditing deferral; dispositions the ADR-0030 section 6 no-op-suppression deferral (section 5 below). Round-1 review (5 PASS / 1 FAIL) dispositions are recorded in section 7.
+- **Requirements:** OPS-004
+- **Tasks/Evidence:** P2-012. Depends on P2-009 (canonical translation endpoints) and P1-005 (early durable AuditAppender), both complete. Discharges the ADR-0030 section 6 durable-auditing deferral; dispositions the ADR-0030 section 6 no-op-suppression deferral (section 5 below). Round-1 review (5 PASS / 1 FAIL) dispositions are recorded in section 7. OPS-004 (case-level evidence also tags API-001, API-008). Task reference only.
 
 ## Context
 

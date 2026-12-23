@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P3-005 implementing agent, round-2 revised 2026-12-23). Round-1 review (2 PASS / 4 FAIL) and round-2 review (1 PASS / 5 FAIL) dispositions incorporated in sections 6-7.
 - **Date:** 2026-12-23 (round-1 revisions 2026-12-23, round-2 revisions 2026-12-23)
-- **Requirements:** API-004, API-006, API-008, DOM-013 (case-level evidence also tags AUTH-003, DOM-009, DOM-011). Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P3-005. Depends on P2-009 (canonical endpoints), P2-012 (mutation auditing), P2-008 (base-version CAS), P2-006 (bulk storage primitive), all complete.
+- **Requirements:** API-004, API-006, API-008, DOM-013
+- **Tasks/Evidence:** P3-005. Depends on P2-009 (canonical endpoints), P2-012 (mutation auditing), P2-008 (base-version CAS), P2-006 (bulk storage primitive), all complete. DOM-013 (case-level evidence also tags AUTH-003, DOM-009, DOM-011). Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-013 implementing agent, 2026-12-22).
 - **Date:** 2026-12-22
-- **Requirements:** DOM-003, AUTH-004, AUTH-010, OPS-004, API-001, API-008. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P2-013. Depends on P2-001 (auth engine + idempotency), P2-002 (roles + grants), P2-009 (canonical translation endpoints), P1-005 (audit appender), P1-006 (application/membership/grant primitives), P1-007 (languages), P1-008 (namespaces), P1-009 (environments) — all complete.
+- **Requirements:** DOM-003, AUTH-004, AUTH-010, OPS-004, API-001, API-008
+- **Tasks/Evidence:** P2-013. Depends on P2-001 (auth engine + idempotency), P2-002 (roles + grants), P2-009 (canonical translation endpoints), P1-005 (audit appender), P1-006 (application/membership/grant primitives), P1-007 (languages), P1-008 (namespaces), P1-009 (environments) — all complete. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

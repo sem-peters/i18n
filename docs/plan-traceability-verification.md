@@ -4,6 +4,8 @@
 **Result:** **PASS for static plan/addendum graph, catalog, manifest, and semantic-rejection checks only.**  
 **Evidence limit:** No implementation, production codec/read-view, real SQLite/PostgreSQL backend, security, performance, or phase-gate acceptance was executed. No task or requirement is marked complete and no checkbox was changed.
 
+> **Current status (2026-12-23 repair addendum):** the PASS above is the historical 2026-12-22 report result, not the current repository state. `make traceability-check` currently fails on pre-existing blockers. The 2026-12-23 docs-only repair, its root-cause investigation, and the precise remaining blockers are recorded in section 9. That repair marked no task or requirement complete and changed no checkbox.
+
 ## 1. Actual inputs and outputs
 
 The results below come from the current files and the passing outputs listed here:
@@ -207,3 +209,156 @@ diff -u \
 wc -l /tmp/opencode/plan-traceability/plan-traceability-verification.final.diff
 sha256sum /tmp/opencode/plan-traceability/plan-traceability-verification.final.diff
 ```
+
+## 9. 2026-12-23 traceability-check repair (docs-only) — changes, root cause, decisions, remaining blockers
+
+This section is a dated addendum to the historical 2026-12-22 report above. It records a
+pre-existing-breakage repair of `make traceability-check`. No task or requirement was marked
+complete, no plan checkbox was checked or unchecked, and no validator/tooling file was modified.
+
+### 9.1 What was changed
+
+- 23 ADRs in `docs/adr/` — `0028`–`0048`, `0051`, `0052` — had `- **Requirements:**` header lines
+  whose comma-separated entries carried trailing prose/parentheticals and task-shaped IDs
+  (e.g. `API-008 (contributions; completion remains with P9-009 traceability)`,
+  `AUTH-004 (API-key clause)`, `DOM-007..DOM-013`, `RT-001). Task reference only`).
+  Each line was normalized to **bare comma-separated requirement IDs only**, exactly matching the
+  plan `**REQ:**` catalog of the ADR's own task (cross-checked task by task against
+  `docs/implementation-plan.md`).
+- All removed prose was **moved verbatim** onto the same file's `- **Tasks/Evidence:**` line
+  (parentheticals kept attached to the ID they annotated; trailing sentences kept as sentences).
+  No information was deleted. Only lines 5–6 of each file changed (verified by diff).
+- ADR-0053 and newer were not touched (already bare). ADR-0049/0050 use the `- **Task:**` form and
+  never errored. ADRs 0001–0027 were not touched (their `;`-suffixed prose already parses cleanly).
+
+Measured effect (both validators run directly against the current files):
+
+| Measure | Base (before repair) | After ADR repair |
+|---|---:|---:|
+| Main validator errors | 24 | 3 |
+| — `task-id-in-adr-requirements` (P9-009 on Requirements lines) | 21 | 0 |
+| — `missing-required-task-boundary` / `missing-controlling-rule` (plan/addendum drift, §9.4) | 2 | 2 |
+| — `verification-evidence-required` (report evidence block, §9.4) | 1 | 1 |
+| Main validator `adrCatalogIssueCount` | 21 | 0 |
+| Supplemental analysis errors | 29 | 1 |
+| — `invalid-requirement-catalog-entry` (ADR Requirements lines) | 28 | 0 |
+| Supplemental `ok` with verification not requested | false | **true (0 errors)** |
+| `make traceability-check` blockers | 36 | 7 (all pre-existing codes; none new) |
+
+### 9.2 Root-cause investigation: `validator-analysis-input-hash-mismatch`
+
+- Not a stale cache, not different inputs, not an ordering issue: in the base run the plan and
+  specification SHA-256 values were **identical** on both sides
+  (plan `a9f10d0a…392171`, specification `22b5314e…85db6d` in both the main validator's
+  `inputHashes` and the supplemental analysis's `plan.sha256`/`specification.sha256`).
+- The blocker fired only on the addendum comparison. The wrapper's assessment compares
+  `validator.inputHashes.addendumSha256` against `analysis.verification.addendumSha256`, and
+  `analysis.verification` was `null` because the supplemental's `checkVerificationEvidence` bailed
+  out at "verification report lacks a plan-traceability-evidence JSON block" — and the retained
+  negative-evidence fixture `scripts/phase-gate/tests/fixtures/plan-traceability-negative-evidence.json`
+  is **absent from the repository** (the `fixtures/` directory does not exist; the file is not
+  git-tracked). Comparing a hash against `null` produced the mismatch blocker.
+- Conclusion: the hash-mismatch blocker is **consequential to the missing verification-evidence
+  chain**, not an independent input divergence. It clears only when a truthful PASS evidence chain
+  exists (§9.4 item 3); no tooling change was made or needed.
+
+### 9.3 Decisions and why
+
+1. **No edits to `docs/implementation-plan.md` or `docs/implementation-plan-addendum.md`.** They are
+   outside this repair task's authorized file set (`docs/adr/*.md`,
+   `docs/plan-traceability-verification.md`, plus tooling only for a genuine root-cause bug), they
+   are plan-owner/coordinator governing documents, and the coordinator convention is "do not
+   reformat the plan document". The two remaining validator errors located there are data drift
+   that only the plan owner should resolve (§9.4 items 1–2).
+2. **No validator or tooling changes.** Investigation found no root-cause bug in
+   `docs/validate-plan-traceability.js`, `scripts/traceability-check.sh`, or
+   `scripts/phase-gate/verification-lib.cjs`: both validators correctly flag real data drift.
+   Re-wording their hard-coded expectations to match drifted text would weaken the invariants,
+   which this repair is explicitly forbidden to do.
+3. **No `plan-traceability-evidence` JSON block was added to this report.** A valid block requires
+   `status: "PASS"` plus a hash-matched retained negative-evidence fixture. The fixture is absent,
+   and the harness that generates it (`scripts/phase-gate/tests/traceability-validation-test.cjs`)
+   currently aborts at its first assertion ("unchecked current plan must remain valid") because of
+   the plan/addendum drift in §9.4 — confirmed by running it (exit 1, AssertionError at line 165).
+   Declaring PASS now would be a false attestation; declaring any other status, or a block without
+   the fixture, would replace the single current `verification-evidence-required` error with several
+   **new** error codes (`invalid-verification-evidence`, `verification-hash-mismatch`,
+   `invalid-negative-evidence`), i.e. new errors versus the base state.
+4. **No checkbox and no completion claims.** `checkedTaskIds` remains `[]`; requirement completion
+   belongs to P9-009 only.
+
+### 9.4 Remaining blockers (precise) and unblock path
+
+1. **`missing-required-task-boundary` — P1-002, field `done`, value `audit schema`.** The
+   validator hard-expects `expectText('P1-002', 'audit schema', 'done')`, but P1-002's Done-when
+   text says "audit foundations" (the hyphenated "audit-schema" appears only in its Verify field).
+   The 2026-12-22 report (§3) records P1-002 as "production DDL/migrations and audit schema only",
+   so the committed plan wording drifted from the validator's pinned expectation. **Owner:** plan
+   owner — restore the "audit schema" wording in P1-002's Done-when (or deliberately re-pin the
+   validator expectation with plan-owner sign-off). Not fixed here: file outside the authorized set.
+2. **`missing-controlling-rule` — `preserved-p2-007-delete`.** The validator requires an addendum
+   line matching `/P2-007 environment-local \`deleteTranslation\`/`. No current line matches:
+   addendum line 11 says "P2-007 environment-local translation deletes"
+   (`deleteTranslationKey`/`deleteTranslationValue`, ratified from the contract-only placeholder
+   `deleteTranslation`) and line 67 says "Existing P2-007 environment-local delete is preserved".
+   **Owner:** plan owner/coordinator — restore a line with the expected literal wording (or
+   re-word the validator rule with coordinator sign-off). Not fixed here: file outside the
+   authorized set.
+3. **`verification-evidence-required` — report lacks a valid `plan-traceability-evidence` JSON
+   block**, because the retained negative-evidence fixture
+   `scripts/phase-gate/tests/fixtures/plan-traceability-negative-evidence.json` does not exist.
+   **Unblock path, in order:** (a) plan owner resolves items 1–2 above; (b) regenerate the fixture
+   with `TRACEABILITY_EVIDENCE_OUTPUT=scripts/phase-gate/tests/fixtures/plan-traceability-negative-evidence.json node scripts/phase-gate/tests/traceability-validation-test.cjs`
+   (it must exit 0 with `status: PASS`; today it aborts at its first assertion because of items 1–2);
+   (c) add the `plan-traceability-evidence` JSON block (in its HTML-comment form) to this report
+   with `status: "PASS"`
+   and the then-current SHA-256 of plan/specification/addendum/validator/verification-lib/wrapper/
+   negative-evidence; (d) re-run `make traceability-check`. Not fixed here: the fixture path is
+   outside the authorized set and a PASS attestation would currently be false.
+4. **Consequential blockers that clear automatically once items 1–3 are resolved:**
+   `plan-validator-failed`, `plan-validator-status`, `plan-validator-errors`,
+   `verification-evidence-required` (assessment-level), `validator-analysis-input-hash-mismatch`
+   (see §9.2), `supplemental-traceability-failed`. `plan-validator-adr-catalog` is **already
+   cleared** by the ADR repair in §9.1.
+
+### 9.5 Current pinned-file identities (2026-12-23, post-repair)
+
+The verification-evidence schema pins the files below (ADR files are **not** pinned, so the §9.1
+ADR repair invalidates no pinned hash):
+
+| File | SHA-256 |
+|---|---|
+| `docs/implementation-plan.md` | `a9f10d0af613bf8aa51f8cd20ceff1cd18f340afce2388dc34cc87404a392171` |
+| `docs/specification.md` | `22b5314e9fcb2492fbd4c6e5de5d3fda9192f7e421a62d10a77d03fb6a85db6d` |
+| `docs/implementation-plan-addendum.md` | `9bc05ccc7fa5ad10a8362dddc832fb352ff9fb67cde5cc638c4ad3d8fcfd6850` |
+| `docs/validate-plan-traceability.js` | `5ba76f2e995c0d2d04af9dceaa7af8202dfe99ea44e164f2b967696e2c2b9ecd` |
+| `scripts/phase-gate/verification-lib.cjs` | `1faedecc73fc7597e0cb68f189fd625ad6cd618a09fe4c319254164c7ff08f40` |
+| `scripts/traceability-check.sh` | `fe46d756bb0cdf0e0891c3f3258a24d99774c0c26702e903cfa92c3e4addb92e` |
+| `scripts/phase-gate/tests/traceability-validation-test.cjs` | `15cde07dc82bb34d6b47b6b73445ba5d0360596f6d5d43b47a2e6f9d9c25df01` |
+| `scripts/phase-gate/tests/fixtures/plan-traceability-negative-evidence.json` | **absent** (see §9.4 item 3) |
+
+Note: the historical hashes in §2 of this report (e.g. plan `b5481786…`, addendum `ed303534…`,
+validator `6e5f0e10…`) describe the 2026-12-22 report-time working tree, which differs from the
+committed bytes above; that historical table was left untouched.
+
+### 9.6 Final `make traceability-check` result (2026-12-23, post-repair)
+
+`make traceability-check` still exits non-zero — exclusively due to the remaining blockers in
+§9.4 (plan/addendum drift owned by the plan owner, and the absent negative-evidence fixture).
+Blockers went from **36 (base) to 7 (final)**; every remaining blocker code already existed in the
+base state and **no new error codes were introduced**. Eliminated: all 28
+`invalid-requirement-catalog-entry` and the 1 `plan-validator-adr-catalog`. The verbatim final
+output is retained in the repair session record (`.tmp/final-traceability-output.txt`, gitignored);
+the final blocker inventory is:
+
+- `plan-validator-failed`, `plan-validator-status`, `plan-validator-errors` — the main validator
+  still exits 1 with exactly 3 errors: `missing-required-task-boundary` (P1-002 `audit schema`),
+  `missing-controlling-rule` (`preserved-p2-007-delete`), `verification-evidence-required`
+  (report evidence block); its `adrCatalogIssueCount` is now 0;
+- `verification-evidence-required` ×2 — the main validator and the supplemental analysis each
+  report the missing report evidence block (the supplemental's only remaining error; its ADR
+  catalog is now clean and it returns `ok: true` when verification is not requested);
+- `validator-analysis-input-hash-mismatch` — consequential, see §9.2 (plan/specification hashes
+  match on both sides; only the addendum-vs-`null` comparison fires);
+- `supplemental-traceability-failed` — consequential to the supplemental's single
+  verification-evidence error.

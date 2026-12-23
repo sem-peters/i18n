@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-011 implementing agent, 2026-12-23). Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 - **Date:** 2026-12-23
-- **Requirements:** CLT-002, CLT-003, CLT-004, CLT-005, API-008 (contributions; case-level evidence also tags API-001, DOM-009, DOM-012, AUTH-003).
-- **Tasks/Evidence:** P2-011. Depends on P1-004, P2-004 (API keys), P2-009 (canonical translation endpoints), all complete.
+- **Requirements:** CLT-002, CLT-003, CLT-004, CLT-005, API-008
+- **Tasks/Evidence:** P2-011. Depends on P1-004, P2-004 (API keys), P2-009 (canonical translation endpoints), all complete. API-008 (contributions; case-level evidence also tags API-001, DOM-009, DOM-012, AUTH-003).
 
 ## Context
 

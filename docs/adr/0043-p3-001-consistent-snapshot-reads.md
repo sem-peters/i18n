@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P3-001 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** API-002, DOM-011, DFF-004. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P3-001. Depends on P2-006 (translation storage) and P2-009 (canonical endpoints) — both complete. Evidence: `make conformance SUITE=snapshot_reads` (16 cases) passing on SQLite and PostgreSQL, plus golden actual-byte fixtures in `docs/contract/fixtures/snapshots/` whose hash chain (exportStructureHash → representationSha256 → ETag v1) was additionally cross-verified with an independent Python SHA-256 computation during implementation. Live copy-receipt verification against these vectors is P4-003 scope; disk-backed snapshot materialization is P3-002 scope; the convenience locale-JSON representation is P3-004 scope.
+- **Requirements:** API-002, DOM-011, DFF-004
+- **Tasks/Evidence:** P3-001. Depends on P2-006 (translation storage) and P2-009 (canonical endpoints) — both complete. Evidence: `make conformance SUITE=snapshot_reads` (16 cases) passing on SQLite and PostgreSQL, plus golden actual-byte fixtures in `docs/contract/fixtures/snapshots/` whose hash chain (exportStructureHash → representationSha256 → ETag v1) was additionally cross-verified with an independent Python SHA-256 computation during implementation. Live copy-receipt verification against these vectors is P4-003 scope; disk-backed snapshot materialization is P3-002 scope; the convenience locale-JSON representation is P3-004 scope. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

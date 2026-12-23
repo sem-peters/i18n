@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-002 implementing agent); round-1 review findings F1–F4 and minors addressed; plan-owner ratification pending.
 - **Date:** 2026-12-22 (round-1 review fixes same day)
-- **Requirements:** AUTH-004, API-008 (contributions; completion remains with P9-009 traceability). AUTH-002/AUTH-003/AUTH-005 evidence is contributed where the cases exercise them.
-- **Tasks/Evidence:** P2-002. Task reference only; no requirement is marked complete.
+- **Requirements:** AUTH-004, API-008
+- **Tasks/Evidence:** P2-002. Task reference only; no requirement is marked complete. API-008 (contributions; completion remains with P9-009 traceability). AUTH-002/AUTH-003/AUTH-005 evidence is contributed where the cases exercise them.
 
 ## Context
 

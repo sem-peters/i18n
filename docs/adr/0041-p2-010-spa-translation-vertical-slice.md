@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-010 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** CLT-001, CLT-003, CLT-006, API-008. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P2-010. Depends on P2-009 (canonical translation endpoints), P2-014 (structure endpoints + composition root), P2-011 (CLI slice patterns) — all complete. Evidence: `make e2e SUITE=spa_translation_slice` (6 cases) and `make e2e SUITE=spa_write_idempotency` (7 cases), both passing on SQLite and PostgreSQL, plus 126 web unit tests (vitest), automated axe-core WCAG 2.2 A/AA scans with zero violations (sign-in form, grid, filtered grid, conflict alert), and the accessibility assertions within them. Round-1 through round-4 review dispositions are recorded below.
+- **Requirements:** CLT-001, CLT-003, CLT-006, API-008
+- **Tasks/Evidence:** P2-010. Depends on P2-009 (canonical translation endpoints), P2-014 (structure endpoints + composition root), P2-011 (CLI slice patterns) — all complete. Evidence: `make e2e SUITE=spa_translation_slice` (6 cases) and `make e2e SUITE=spa_write_idempotency` (7 cases), both passing on SQLite and PostgreSQL, plus 126 web unit tests (vitest), automated axe-core WCAG 2.2 A/AA scans with zero violations (sign-in form, grid, filtered grid, conflict alert), and the accessibility assertions within them. Round-1 through round-4 review dispositions are recorded below. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

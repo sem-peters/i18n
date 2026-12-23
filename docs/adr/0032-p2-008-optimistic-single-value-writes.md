@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-008 implementing agent); plan-owner ratification pending.
 - **Date:** 2026-12-22
-- **Requirements:** RT-001, DOM-011, API-008 (contributions; completion remains with P9-009 traceability).
-- **Tasks/Evidence:** P2-008. Task reference only; no requirement is marked complete.
+- **Requirements:** RT-001, DOM-011, API-008
+- **Tasks/Evidence:** P2-008. Task reference only; no requirement is marked complete. API-008 (contributions; completion remains with P9-009 traceability).
 
 ## Context
 

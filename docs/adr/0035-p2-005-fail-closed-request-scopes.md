@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-005 implementing agent); plan-owner ratification pending. Round-1 review (0 PASS / 6 FAIL) dispositions incorporated; see section 8.
 - **Date:** 2026-12-22 (round-1 revisions 2026-12-22)
-- **Requirements:** AUTH-009, API-001 (contributions; completion remains with P9-009 traceability). Case-level evidence also tags AUTH-001, AUTH-003, AUTH-007, AUTH-008, AUTH-010, SEC-003.
-- **Tasks/Evidence:** P2-005. Task reference only; no requirement is marked complete.
+- **Requirements:** AUTH-009, API-001
+- **Tasks/Evidence:** P2-005. Task reference only; no requirement is marked complete. API-001 (contributions; completion remains with P9-009 traceability). Case-level evidence also tags AUTH-001, AUTH-003, AUTH-007, AUTH-008, AUTH-010, SEC-003.
 
 ## Context
 

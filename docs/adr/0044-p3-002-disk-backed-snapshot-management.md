@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P3-002 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** API-003, SEC-004. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P3-002. Depends on P3-001 (complete). Evidence: `make conformance SUITE=snapshot_files` (8 cases) passing on SQLite and PostgreSQL; `make benchmark SUITE=slow_export_clients` passing on both backends; `make conformance SUITE=snapshot_reads` (P3-001, 16 cases) still passing on both backends after the handler rewiring; `internal/snapshotfile`, `internal/translations`, and `internal/api/translationapi` unit tests passing. Round-1 review dispositions (2 MAJOR perf findings + test gaps) are recorded below and re-verified in round 2.
+- **Requirements:** API-003, SEC-004
+- **Tasks/Evidence:** P3-002. Depends on P3-001 (complete). Evidence: `make conformance SUITE=snapshot_files` (8 cases) passing on SQLite and PostgreSQL; `make benchmark SUITE=slow_export_clients` passing on both backends; `make conformance SUITE=snapshot_reads` (P3-001, 16 cases) still passing on both backends after the handler rewiring; `internal/snapshotfile`, `internal/translations`, and `internal/api/translationapi` unit tests passing. Round-1 review dispositions (2 MAJOR perf findings + test gaps) are recorded below and re-verified in round 2. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

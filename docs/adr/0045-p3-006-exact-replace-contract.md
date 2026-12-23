@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P3-006 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** API-005, API-008, AUTH-003, DFF-004, DFF-007, DOM-011. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P3-006. Depends on P2-005 (fail-closed request scopes) and P3-005 (atomic bulk upsert) — both complete. Evidence: `make security SUITE=exact_replace_contract` (22 cases) passing on SQLite and PostgreSQL, OpenAPI spectral lint, and `make test` exact-replace golden apply/rollback/retry fixture validation via `docs/contract/tests/validate-contract.pl`.
+- **Requirements:** API-005, API-008, AUTH-003, DFF-004, DFF-007, DOM-011
+- **Tasks/Evidence:** P3-006. Depends on P2-005 (fail-closed request scopes) and P3-005 (atomic bulk upsert) — both complete. Evidence: `make security SUITE=exact_replace_contract` (22 cases) passing on SQLite and PostgreSQL, OpenAPI spectral lint, and `make test` exact-replace golden apply/rollback/retry fixture validation via `docs/contract/tests/validate-contract.pl`. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P3-004 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** API-007. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P3-004. Depends on P3-003 (complete, ADR-0046), P3-002 (complete, ADR-0044), and P3-001 (complete, ADR-0043). Evidence: `make conformance SUITE=locale_json_exports` (11 cases) passing on SQLite and PostgreSQL; `make conformance SUITE=canonical_exports`, `make conformance SUITE=snapshot_reads`, `make conformance SUITE=snapshot_files`, and `make conformance SUITE=canonical_translation_api` still passing; `internal/translations`, `internal/api/translationapi`, and `internal/canonical` unit tests passing.
+- **Requirements:** API-007
+- **Tasks/Evidence:** P3-004. Depends on P3-003 (complete, ADR-0046), P3-002 (complete, ADR-0044), and P3-001 (complete, ADR-0043). Evidence: `make conformance SUITE=locale_json_exports` (11 cases) passing on SQLite and PostgreSQL; `make conformance SUITE=canonical_exports`, `make conformance SUITE=snapshot_reads`, `make conformance SUITE=snapshot_files`, and `make conformance SUITE=canonical_translation_api` still passing; `internal/translations`, `internal/api/translationapi`, and `internal/canonical` unit tests passing. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

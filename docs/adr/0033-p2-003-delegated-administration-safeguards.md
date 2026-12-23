@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-003 implementing agent); plan-owner ratification pending.
 - **Date:** 2026-12-22
-- **Requirements:** AUTH-005, AUTH-006, API-008, OPS-004 (contributions; completion remains with P9-009 traceability). AUTH-010 evidence is contributed where the instance-escalation case exercises the marker boundary.
-- **Tasks/Evidence:** P2-003. Task reference only; no requirement is marked complete.
+- **Requirements:** AUTH-005, AUTH-006, API-008, OPS-004
+- **Tasks/Evidence:** P2-003. Task reference only; no requirement is marked complete. OPS-004 (contributions; completion remains with P9-009 traceability). AUTH-010 evidence is contributed where the instance-escalation case exercises the marker boundary.
 
 ## Context
 

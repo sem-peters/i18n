@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P2-014 implementing agent, 2026-12-23).
 - **Date:** 2026-12-23
-- **Requirements:** API-001, API-008, AUTH-003, DOM-001, DOM-004, DOM-005, DOM-006. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P2-014. Depends on P2-005 (request scopes), P2-009 (canonical translation endpoints), P2-013 (application creation), P1-007 (languages), P1-008 (namespaces), P1-009 (environments) — all complete. This ADR also discharges the production composition-root wiring obligations that ADR-0036 §10, ADR-0037 §4/Consequences, and ADR-0038 Consequences explicitly assigned to P2-014.
+- **Requirements:** API-001, API-008, AUTH-003, DOM-001, DOM-004, DOM-005, DOM-006
+- **Tasks/Evidence:** P2-014. Depends on P2-005 (request scopes), P2-009 (canonical translation endpoints), P2-013 (application creation), P1-007 (languages), P1-008 (namespaces), P1-009 (environments) — all complete. This ADR also discharges the production composition-root wiring obligations that ADR-0036 §10, ADR-0037 §4/Consequences, and ADR-0038 Consequences explicitly assigned to P2-014. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 

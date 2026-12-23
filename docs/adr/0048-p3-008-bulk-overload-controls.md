@@ -2,8 +2,8 @@
 
 - **Status:** Decided (P3-008 implementing agent, round-2 revised 2026-12-23). Round-1 review (3 PASS / 3 FAIL) and round-2 review (4 PASS / 1 FAIL perf / 1 pending quality) dispositions incorporated below.
 - **Date:** 2026-12-23 (round-1 revisions 2026-12-23, round-2 revisions 2026-12-23)
-- **Requirements:** SEC-004, PERF-002. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
-- **Tasks/Evidence:** P3-008. Depends on P3-002 (disk-backed snapshots) and P3-005 (atomic bulk upsert) — both complete. Evidence: `make security SUITE=bulk_overload` (11 cases) passing on SQLite and PostgreSQL; `make benchmark SUITE=bulk_overload_compat` passing on both backends; `internal/config`, `internal/overload`, `internal/domain`, `internal/translations`, `internal/api/translationapi`, and `cmd/server` unit tests passing; `internal/overload/overload_benchmark_test.go` regression benchmarks at 1k/10k subjects.
+- **Requirements:** SEC-004, PERF-002
+- **Tasks/Evidence:** P3-008. Depends on P3-002 (disk-backed snapshots) and P3-005 (atomic bulk upsert) — both complete. Evidence: `make security SUITE=bulk_overload` (11 cases) passing on SQLite and PostgreSQL; `make benchmark SUITE=bulk_overload_compat` passing on both backends; `internal/config`, `internal/overload`, `internal/domain`, `internal/translations`, `internal/api/translationapi`, and `cmd/server` unit tests passing; `internal/overload/overload_benchmark_test.go` regression benchmarks at 1k/10k subjects. Task reference only; no requirement is marked complete — completion remains with P9-009 traceability.
 
 ## Context
 
