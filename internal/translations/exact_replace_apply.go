@@ -355,8 +355,11 @@ func (s *Service) ApplyExactReplace(ctx context.Context, actor Actor, cmd ExactR
 		// handler aborts the execution — the domain transaction rolls back,
 		// the running record is removed, and the 403 returns FRESH. A
 		// same-key retry re-elects and re-executes instead of replaying a
-		// recorded 403. Infrastructure errors (not denials) still propagate
-		// to recovery — fail-closed.
+		// recorded 403. Infrastructure (storage-sentinel) errors are
+		// abort-classified by the DoTx call-site wrapper (D-42): a known-
+		// rollback storage failure returns fresh as 503 database_unavailable
+		// with the key un-poisoned; plain handler errors still propagate to
+		// recovery — fail-closed.
 		if err := s.authorizeOnTx(handlerCtx, tx, actor, authz.Request{
 			Action:        authz.ActionExactReplace,
 			ApplicationID: application.ID,
@@ -549,7 +552,15 @@ func (s *Service) ApplyExactReplace(ctx context.Context, actor Actor, cmd ExactR
 		}, nil
 	}
 
-	result, err := s.idem.DoTx(ctx, request, handler)
+	// The handler is wrapped so any storage-sentinel error it returns is
+	// abort-classified (D-42): inside the DoTx callback every error return is
+	// a KNOWN-rollback window (contract.WithTx rolls back on callback errors;
+	// commit errors are classified separately by the primitive), so a storage
+	// failure here verifiably committed nothing and must map to a fresh
+	// retryable 503 database_unavailable with the key NOT poisoned — never
+	// recovery_required. Plain handler errors keep the designed
+	// recovery_required semantics.
+	result, err := s.idem.DoTx(ctx, request, wrapKnownRollbackStorageFailures(handler))
 	if err != nil {
 		// G-2: an in-transaction authorization denial aborted WITHOUT
 		// recording — return the handler's own 403 FRESH (never a recorded

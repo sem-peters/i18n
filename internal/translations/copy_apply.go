@@ -1545,7 +1545,16 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 		}, nil
 	}
 
-	result, err := s.idem.DoTx(ctx, request, handler)
+	// The handler is wrapped so any storage-sentinel error it returns is
+	// abort-classified (D-42, the P4-007 follow-up ruling; the two apply flows
+	// must agree): inside the DoTx callback every error return is a
+	// KNOWN-rollback window (contract.WithTx rolls back on callback errors;
+	// commit errors are classified separately by the primitive), so a storage
+	// failure here verifiably committed nothing and must map to a fresh
+	// retryable 503 database_unavailable with the key NOT poisoned — never
+	// recovery_required. Plain handler errors keep the designed
+	// recovery_required semantics.
+	result, err := s.idem.DoTx(ctx, request, wrapKnownRollbackStorageFailures(handler))
 	if err != nil {
 		// G-2: an in-transaction authorization denial aborted WITHOUT
 		// recording — return the handler's own 403 FRESH (never a recorded

@@ -1,6 +1,6 @@
 # ADR 0056: P4-007 canonical exact replace (preview issuance, R-A atomic apply, exact_replace suite)
 
-- **Status:** Decided (P4-007 implementing agent, 2026-12-24; second session after mid-task context compaction — decisions D-01..D-15 kept, proving-test defects and two contract-classification gaps fixed forward as D-16..D-21; fix round after coordinator review — rulings B-1, M-1..M-8 + minors implemented as D-23..D-41, summarized inline below).
+- **Status:** Decided (P4-007 implementing agent, 2026-12-24; second session after mid-task context compaction — decisions D-01..D-15 kept, proving-test defects and two contract-classification gaps fixed forward as D-16..D-21; fix round after coordinator review — rulings B-1, M-1..M-8 + minors implemented as D-23..D-41; coordinator follow-up — the M-8b known-rollback window analysis and fix implemented as D-42, summarized inline below).
 - **Date:** 2026-12-24
 - **Task:** P4-007 (REQ API-005, API-008, AUTH-003, DFF-004, DFF-005, DFF-006, DFF-007, RT-003)
 - **Requirements:** API-005, API-008, AUTH-003, DFF-004, DFF-005, DFF-006, DFF-007, RT-003
@@ -23,7 +23,7 @@ fidelity, hygiene) are implemented from the start. The coordinator's P4-007 fix-
 (B-1 exact locale-set validation, M-1 ruled request ordering + dedicated body bound + memory
 instrumentation, M-2 O(V) validate-once, M-3 single-pass parse+hash, M-4 statement-count pin,
 M-5 REST snapshot refresh, M-6 continuation matrix, M-7 route-family isolation + in-tx denial
-headers, M-8 attack-matrix completeness, minors) are implemented in the fix round — D-23..D-41.
+headers, M-8 attack-matrix completeness, minors) are implemented in the fix round — D-23..D-41; the coordinator follow-up (M-8b known-rollback storage-failure window fix on both apply flows, copy-previous openapi continuation wording) is D-42.
 
 ## Decisions
 
@@ -231,16 +231,33 @@ idempotency rejections). Implemented exactly:
   phase B (A/B race) still surfaces the phase-B backstop as a fresh 400 — the common and
   matrix-modeled shapes are recorded; (d) when a receipt is expired AND the state moved, the
   revision revalidation (phase C step order) classifies first — no registered case pins that
-  combination; (e) **failure-injection classification divergence (M-8b, fix round, D-32)**: a
-  storage failure injected MID-APPLY (inside the write tx, after the execution started) surfaces
-  as 503 `idempotency_recovery_required` (retryable=false, NO Retry-After — the registry's
-  "uncertain running operation requires reconciliation; never auto-reexecute"), NOT
-  `database_unavailable`: `mapError`'s idempotency.Error branch precedes the storage-sentinel
-  branch, so the in-tx uncertain-outcome wrapping wins — the ruling's expected
-  sentinel→`database_unavailable` mechanism does not hold mid-execution. The pre-execution leg
-  (phase-A/B storage failure before the primitive) DOES surface 503 `database_unavailable`
-  (retryable=true, Retry-After present); both legs are pinned by the suite's failure-injection
-  case.
+  combination; (e) **failure-injection window analysis and classification (M-8b, fix round D-32,
+  coordinator follow-up D-42)**: the mid-apply injection fires INSIDE the DoTx handler, so the
+  error returns from the `contract.WithTx` callback — a **KNOWN-rollback window** ("Callback,
+  begin, and before-commit failures roll back", `internal/storage/contract/tx.go`; commit errors
+  are classified separately by the primitive as `CommitOutcomeUnknown`/`PostCommitError`). The
+  first fix round recorded this as a divergence (the primitive's catch-all branch marked
+  `recovery_required` for every non-cancellation handler error, poisoning the key); the
+  coordinator's follow-up ruled that a known-rollback storage failure must map to a fresh
+  retryable 503 `database_unavailable` with the key NOT poisoned, and only the ambiguous
+  post-commit window maps to `recovery_required`. Implemented (D-42): both apply flows wrap
+  their DoTx handler so any error carrying a storage-unavailable sentinel (the domain/receipts/
+  idempotency family `mapError` checks) returns `idempotency.AbortWithoutRecord` — the primitive
+  removes the durable running record (fail-closed fallback to `MarkRecoveryRequired`) and returns
+  the cause fresh, the service's existing `AbortError` unwrap returns it, and `mapError`'s
+  storage-sentinel branch answers 503 `database_unavailable` (retryable=true, Retry-After
+  present). The primitive itself is untouched: its import graph (stdlib + canonical +
+  storage/contract only) cannot see domain sentinels, so the flow declares the semantics through
+  the existing G-2 mechanism. Plain non-storage handler errors keep the designed
+  `recovery_required` semantics (pinned by the registered write_idempotency
+  `recovery_required_no_reexecution` case and `TestDoTxRollbackThenRecovery_API008`); the
+  ambiguous post-commit window keeps `recovery_required` (pinned by
+  `internal/idempotency/cancellation_test.go`). Proven by the suite's failure-injection case
+  (service + HTTP legs: 503 `database_unavailable` + zero writes + unconsumed receipt + SAME-KEY
+  retry re-executes; mutation-checked by removing the wrap) and by
+  `TestCopyApplyKnownRollbackStorageFailureMapsFresh` on the copy flow — the two apply flows
+  agree. The pre-execution leg (phase-A/B storage failure before the primitive) also surfaces 503
+  `database_unavailable`.
 
 ### 5. Receipts, idempotency, event policy (D-06, D-12)
 
@@ -337,9 +354,10 @@ idempotency rejections). Implemented exactly:
 - The P3-006 contract suite's two pins now assert the implemented truth (D-07); the suite remains
   22 cases and passes on both backends.
 - Residuals / accepted deviations are recorded in §4 (parser-fresh omitted-locale, preview-fresh
-  completeness, the A/B-race fresh edge, the expired-and-moved ordering, the mid-apply
-  failure-injection classification) — each with its registered source or absence-of-source
-  rationale.
+  completeness, the A/B-race fresh edge, the expired-and-moved ordering) — each with its
+  registered source or absence-of-source rationale. The mid-apply failure-injection
+  classification is no longer a deviation: D-42's window analysis showed the injection is a
+  known-rollback window and fixed the mapping (§4(e)).
 - Fix-round residuals recorded in §1/§2: the monotonic-edge in-tx O(K×L) compute (rare,
   fail-closed), the stale∧incomplete preview-vs-apply precedence divergence, the dedicated
   body-semaphore default of 4 not wired in cmd/server (production uses the `NewHandler`

@@ -442,10 +442,21 @@ func exactReplaceNoopApplyEvent(t *testing.T, ctx *Context) {
 }
 
 // exactReplaceFailureInjectionRollsBack proves the DFF-005/RT-003 failure
-// injection: a failure injected inside the apply transaction after the
-// staged mirror writes and before the outbox append rolls the whole
-// transaction back — no partial state, no orphan event, no consumed receipt —
-// and a fresh-key retry with the same receipt then succeeds.
+// injection and the coordinator follow-up ruling on the M-8b window analysis
+// (decision D-42). WINDOW ANALYSIS: the after-writes hook fires INSIDE the
+// DoTx handler, so the injected error returns from the contract.WithTx
+// callback — a KNOWN-rollback window ("Callback, begin, and before-commit
+// failures roll back", internal/storage/contract/tx.go; commit errors are
+// classified separately by the primitive as CommitOutcomeUnknown /
+// PostCommitError). The transaction verifiably committed nothing, so per the
+// ruling the failure maps to a fresh retryable 503 database_unavailable with
+// the key NOT poisoned: zero writes, no orphan event, no consumed receipt,
+// and a SAME-KEY retry re-elects and re-executes. Only the ambiguous
+// post-commit window keeps idempotency_recovery_required (pinned by
+// internal/idempotency/cancellation_test.go), and plain non-storage handler
+// errors keep the designed recovery_required semantics (pinned by the
+// registered write_idempotency recovery_required_no_reexecution case) — both
+// re-verified by the full battery.
 func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 	injected := false
 	hooks := p4_007Hooks{
@@ -454,11 +465,11 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 				return nil
 			}
 			injected = true
-			// Fix-round ruling M-8b: the injected failure wraps the
-			// domain.ErrStorageUnavailable sentinel (the markStorageFailure
-			// pattern, internal/translations/receipts.go) so the failure
-			// classifies 503 and maps to the REGISTERED 503
-			// database_unavailable on the wire — never a misclassified 500.
+			// The injected failure wraps the domain.ErrStorageUnavailable
+			// sentinel (the markStorageFailure pattern,
+			// internal/translations/receipts.go) so the failure classifies
+			// 503 and maps to the REGISTERED 503 database_unavailable on the
+			// wire — never a misclassified 500.
 			return fmt.Errorf("%w: exact-replace apply writes: %w", domain.ErrStorageUnavailable, errInjectedMidApply)
 		},
 	}
@@ -474,18 +485,26 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 	}
 
 	before := fixture.snapshotContent(t, ctx, application.ID)
-	// The injected failure propagates (infrastructure failure → recovery
-	// path), rolling back the content writes, the outbox event, and the
-	// receipt consumption.
-	_, err := fixture.exactReplaceApplyWithKey(t, actor, "acme", "prod", preview.Receipt.Token, ctx.NextULID().String(), parsed)
+	// The injected failure returns from inside the DoTx callback — a
+	// KNOWN-rollback window — so the apply aborts WITHOUT recording: the
+	// durable running record is removed (the key is NOT poisoned) and the
+	// storage cause returns fresh (D-42).
+	key := ctx.NextULID().String()
+	_, err := fixture.exactReplaceApplyWithKey(t, actor, "acme", "prod", preview.Receipt.Token, key, parsed)
 	if err == nil {
 		t.Fatal("injected-failure apply succeeded, want an error")
 	}
-	// M-8b: the error chain carries the storage sentinel (the wire mapping to
+	// D-42: the error chain carries the storage sentinel (the wire mapping to
 	// the registered 503 database_unavailable is proven by the HTTP leg
-	// below).
+	// below)...
 	if !errors.Is(err, domain.ErrStorageUnavailable) {
 		t.Errorf("injected-failure error chain lacks domain.ErrStorageUnavailable: %v", err)
+	}
+	// ...and is NOT an idempotency recovery_required error: a known-rollback
+	// storage failure must not poison the key.
+	var idemErr *idempotency.Error
+	if errors.As(err, &idemErr) && idemErr.Code == "idempotency_recovery_required" {
+		t.Errorf("known-rollback storage failure surfaced as idempotency_recovery_required (the key would be poisoned): %v", err)
 	}
 	after := fixture.snapshotContent(t, ctx, application.ID)
 	if after.keys != before.keys || after.values != before.values {
@@ -505,18 +524,24 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 	if record == nil || record.ConsumedAt != nil {
 		t.Error("rolled-back apply consumed the receipt")
 	}
-	// A fresh-key retry with the same receipt then succeeds (the hook fires
-	// only once).
-	retry := fixture.exactReplaceApply(t, ctx, actor, "acme", "prod", preview.Receipt.Token, parsed)
+	// D-42 proving test: a SAME-KEY retry re-elects and re-executes (the key
+	// was not poisoned — a poisoned key would answer 503
+	// idempotency_recovery_required without executing). The hook fires only
+	// once, so the retry succeeds and applies the desired state.
+	retry, rerr := fixture.exactReplaceApplyWithKey(t, actor, "acme", "prod", preview.Receipt.Token, key, parsed)
+	if rerr != nil {
+		t.Fatalf("same-key retry after the known-rollback storage failure returned an error (key poisoned?): %v", rerr)
+	}
 	if retry.Status != 200 {
-		t.Fatalf("fresh-key retry status = %d code %q, want 200", retry.Status, retry.Code)
+		t.Fatalf("same-key retry status = %d code %q, want 200", retry.Status, retry.Code)
 	}
 	fixture.requireTargetEqualsDesired(t, application.ID, "prod", goldenDesiredKeys())
 
-	// HTTP leg (M-8b): the same sentinel-wrapped mid-apply failure over the
-	// wire answers the REGISTERED 503 database_unavailable envelope (the HTTP
-	// layer's sentinel-first mapping) with Retry-After — never a 500
-	// internal_error — and writes nothing.
+	// HTTP leg (D-42): the same sentinel-wrapped known-rollback failure over
+	// the wire answers the REGISTERED retryable 503 database_unavailable
+	// envelope with Retry-After (mapError's storage-sentinel branch) — never
+	// recovery_required and never a 500 internal_error — and writes nothing;
+	// the SAME-key retry then re-executes fresh.
 	httpInjected := false
 	httpFixture := newP4_007HTTPFixtureWithHooks(t, ctx, "acmehttp", p4_007Hooks{
 		afterWrites: func(ctx context.Context) error {
@@ -557,28 +582,20 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 		t.Fatalf("HTTP leg preview missing receipt: %v", decodeCanonical(t, hPreview))
 	}
 	hEventsBefore := countRows(t, ctx, "outbox_events")
+	hKey := ctx.NextULID().String()
 	hApply := doRequest(t, httpFixture.handler, http.MethodPost, hApplyPath, string(hBody),
-		mergeHeaders(bearerAuth(httpFixture.secret), withIdempotencyKey(ctx.NextULID().String()), hContentType,
+		mergeHeaders(bearerAuth(httpFixture.secret), withIdempotencyKey(hKey), hContentType,
 			map[string]string{"X-I18N-Receipt": hToken}))
-	// The mid-execution injection fires INSIDE the idempotency execution, so
-	// the primitive marks the outcome uncertain and the wire answers the
-	// registered 503 idempotency_recovery_required — the established API-008
-	// uncertain-outcome semantics pinned by write_idempotency_suite and
-	// mutation_audit_suite (a rolled-back execution never re-executes
-	// automatically). The sentinel wrap is what lifts the classification from
-	// a misclassified 500 internal_error to a registered retryable 503; the
-	// registered 503 database_unavailable mapping itself is proven end to end
-	// by the pre-execution leg below (the P4-006 markStorageFailure pattern,
-	// where no idempotency execution is in flight).
-	envelope := requireAPIError(t, hApply, http.StatusServiceUnavailable, "idempotency_recovery_required")
-	// The registered contract for idempotency_recovery_required (error-codes-v1.json):
-	// 503, retryable=false, no Retry-After — "an uncertain running operation
-	// requires reconciliation; never auto-reexecute".
-	if envelope.Error.Retryable {
-		t.Errorf("HTTP leg recovery_required retryable = true, want false (never auto-reexecute)")
+	// D-42: the injection fires inside the DoTx callback — a KNOWN-rollback
+	// window — so the wire answers the REGISTERED retryable 503
+	// database_unavailable with Retry-After (the registered contract:
+	// retryable=true, retryAfterRequired=true), never recovery_required.
+	envelope := requireAPIError(t, hApply, http.StatusServiceUnavailable, "database_unavailable")
+	if !envelope.Error.Retryable {
+		t.Errorf("HTTP leg database_unavailable retryable = false, want true")
 	}
-	if hApply.Header().Get("Retry-After") != "" {
-		t.Errorf("HTTP leg recovery_required carries Retry-After %q, want absent (retryAfterRequired=false)", hApply.Header().Get("Retry-After"))
+	if hApply.Header().Get("Retry-After") == "" {
+		t.Errorf("HTTP leg database_unavailable missing the Retry-After header (retryAfterRequired=true)")
 	}
 	if !httpInjected {
 		t.Fatal("HTTP leg: the after-writes hook never fired — the injection window was not exercised")
@@ -590,8 +607,16 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 	if cells["app/a.literal/en"] != "Old" {
 		t.Errorf("HTTP leg target value = %q, want the untouched Old (rollback)", cells["app/a.literal/en"])
 	}
+	// D-42 proving test: the SAME-key retry re-executes fresh (the key was
+	// not poisoned) — the hook fires only once, so the retry applies.
+	hRetry := doRequest(t, httpFixture.handler, http.MethodPost, hApplyPath, string(hBody),
+		mergeHeaders(bearerAuth(httpFixture.secret), withIdempotencyKey(hKey), hContentType,
+			map[string]string{"X-I18N-Receipt": hToken}))
+	if hRetry.Code != http.StatusOK {
+		t.Fatalf("HTTP leg same-key retry status = %d, want 200 (key poisoned? body %s)", hRetry.Code, hRetry.Body.String())
+	}
 
-	// Pre-execution storage-failure leg (M-8b, the P4-006
+	// Pre-execution storage-failure leg (the P4-006
 	// copyPlanStorageFailureMaps503 pattern): DDL drift on the per-namespace
 	// revision table makes the phase-B plan read fail; the read path marks
 	// the driver error with the domain.ErrStorageUnavailable sentinel
@@ -610,9 +635,7 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 		mergeHeaders(bearerAuth(httpFixture.secret), withIdempotencyKey(ctx.NextULID().String()), hContentType))
 	// The preview's own plan read hits the dropped table first — it answers
 	// the same registered 503 database_unavailable (the sentinel-first
-	// mapping), proving the classification on the read path. The registered
-	// contract for database_unavailable: 503, retryable=true,
-	// retryAfterRequired=true.
+	// mapping), proving the classification on the read path.
 	dbEnvelope := requireAPIError(t, hPreview2, http.StatusServiceUnavailable, "database_unavailable")
 	if !dbEnvelope.Error.Retryable {
 		t.Errorf("pre-execution leg database_unavailable retryable = false, want true")

@@ -977,6 +977,96 @@ func TestCopyApplyFailureInjectionRollsBack(t *testing.T) {
 	}
 }
 
+// TestCopyApplyKnownRollbackStorageFailureMapsFresh proves the coordinator
+// follow-up ruling on the P4-007 M-8b window analysis (decision D-42) on the
+// COPY apply flow, so the two apply flows agree: a storage-sentinel failure
+// injected inside the DoTx callback (the after-writes hook) is a KNOWN-
+// rollback window — contract.WithTx verifiably rolls back on callback errors
+// and commit errors are classified separately — so it must return the storage
+// cause FRESH (never idempotency_recovery_required), leave zero writes and an
+// unconsumed receipt, and a SAME-KEY retry must re-elect and re-execute (the
+// key is not poisoned). Plain non-storage handler errors keep the designed
+// recovery_required semantics (TestCopyApplyFailureInjectionRollsBack above
+// and the registered write_idempotency recovery_required_no_reexecution case).
+func TestCopyApplyKnownRollbackStorageFailureMapsFresh(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newCopyTestFixture(t, handle)
+			bg := context.Background()
+			application, user, actor := fixture.setup(t)
+			fixture.grantCopyScope(t, application.ID, user.ID)
+			seedCopyContent(t, fixture.testFixture, application.ID)
+
+			preview := fixture.copyPreview(t, actor, application.Slug, "prod")
+			injected := fmt.Errorf("%w: copy apply writes: %w", domain.ErrStorageUnavailable, errors.New("injected mid-apply storage failure"))
+			fired := false
+			fixture.service.copyApplyAfterWritesHook = func(ctx context.Context) error {
+				if fired {
+					return nil
+				}
+				fired = true
+				return injected
+			}
+			defer func() { fixture.service.copyApplyAfterWritesHook = nil }()
+			before := fixture.snapshotContent(t, handle, application.ID)
+			cmd, body := copyApplyBody(t, preview)
+			cmd.ApplicationSlug = application.Slug
+			cmd.TargetEnvironmentSlug = "prod"
+			cmd.ReceiptToken = preview.Receipt.Token
+			cmd.Body = body
+			cmd.IdempotencyKey = nextPreviewKey(t, fixture.testFixture)
+			_, err := fixture.service.ApplyPreviousCopy(bg, actor, cmd)
+			if err == nil {
+				t.Fatal("injected-failure apply succeeded, want an error")
+			}
+			if !fired {
+				t.Fatal("the after-writes hook never fired — the mid-apply window was not exercised")
+			}
+			// D-42: the cause returns fresh with the storage sentinel in the
+			// chain...
+			if !errors.Is(err, domain.ErrStorageUnavailable) {
+				t.Errorf("error chain lacks domain.ErrStorageUnavailable: %v", err)
+			}
+			// ...and is NOT an idempotency recovery_required error (a known-
+			// rollback storage failure must not poison the key).
+			var idemErr *idempotency.Error
+			if errors.As(err, &idemErr) && idemErr.Code == "idempotency_recovery_required" {
+				t.Errorf("known-rollback storage failure surfaced as idempotency_recovery_required (key poisoned): %v", err)
+			}
+			// Zero writes: no partial mirror, no orphan event, no revision
+			// advance, receipt not consumed.
+			after := fixture.snapshotContent(t, handle, application.ID)
+			if after.keys != before.keys || after.values != before.values {
+				t.Fatalf("partial mirror survived the rollback: before %+v after %+v", before.keys, after.keys)
+			}
+			if after.events != before.events {
+				t.Errorf("orphan outbox event survived the rollback: before %d after %d", before.events, after.events)
+			}
+			if after.prodRevision != before.prodRevision {
+				t.Errorf("revision advanced despite the rollback: %d → %d", before.prodRevision, after.prodRevision)
+			}
+			record, lerr := fixture.receipts.Lookup(bg, preview.Receipt.Token)
+			if lerr != nil {
+				t.Fatalf("Lookup receipt: %v", lerr)
+			}
+			if record == nil || record.ConsumedAt != nil {
+				t.Error("rolled-back apply consumed the receipt")
+			}
+			// D-42 proving test: the SAME-key retry re-elects and re-executes
+			// (a poisoned key would answer recovery_required without
+			// executing). The hook fires only once, so the retry applies.
+			result, rerr := fixture.service.ApplyPreviousCopy(bg, actor, cmd)
+			if rerr != nil {
+				t.Fatalf("same-key retry after the known-rollback storage failure returned an error (key poisoned?): %v", rerr)
+			}
+			if result.Status != 200 {
+				t.Fatalf("same-key retry status = %d code %q, want 200", result.Status, result.Code)
+			}
+		})
+	}
+}
+
 // TestCopyPreviewReplayAndContinuation proves the preview flow's API-008 and
 // R-F semantics on both backends: a same-key retry replays with
 // receiptRedacted and never the raw token; a cursor continuation requires the

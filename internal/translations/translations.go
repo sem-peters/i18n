@@ -66,6 +66,7 @@ package translations
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -670,4 +671,69 @@ func mapIdempotencyError(err error) error {
 		return newError(idemErr.Status, idemErr.Code, err)
 	}
 	return newError(500, CodeInternalError, err)
+}
+
+// abortKnownRollbackStorageFailure classifies one DoTx handler error for the
+// apply flows (coordinator follow-up ruling on the P4-007 M-8b window
+// analysis, decision D-42). WINDOW ANALYSIS: inside the DoTx callback every
+// error return is a KNOWN-rollback window — contract.WithTx rolls back on
+// callback/begin/before-commit errors ("Callback, begin, and before-commit
+// failures roll back", internal/storage/contract/tx.go), and commit errors
+// are classified separately by the primitive (CommitOutcomeUnknown /
+// PostCommitError keep recovery_required). A storage failure returned from
+// the handler therefore verifiably committed NOTHING — it is not the
+// ambiguous post-commit window. SEMANTICS: such a failure must map to a
+// fresh retryable 503 database_unavailable with the key NOT poisoned (a
+// same-key retry re-elects and re-executes); only the ambiguous post-commit
+// window maps to idempotency_recovery_required. The primitive cannot see
+// domain sentinels itself (its import graph is stdlib + canonical +
+// storage/contract only — "Domain sentinels are never wrapped with this
+// error", internal/idempotency/idempotency.go), so the flow declares the
+// semantics through the existing G-2 mechanism: AbortWithoutRecord removes
+// the durable running record (fail-closed fallback to MarkRecoveryRequired)
+// and returns the cause fresh, and the HTTP layer's storage-sentinel branch
+// (checked before the *translations.Error branch in mapError) maps it to the
+// registered retryable 503 database_unavailable with Retry-After. Plain
+// (non-storage) handler errors are NOT wrapped: they keep the primitive's
+// designed recovery_required semantics for handler-decided mid-write
+// failures (ADR-0055 §16; pinned by the registered write_idempotency
+// recovery_required_no_reexecution case and
+// TestDoTxRollbackThenRecovery_API008). Existing G-2 abort signals carry
+// authorization causes, never storage sentinels, so they never match this
+// check and are never double-wrapped. CANCELLATION GUARD (O-1, D-42
+// correction): the primitive checks its abort branch BEFORE its cancellation
+// branch, so this wrapper must defer to cancellation exactly like the
+// primitive does — a cancellation that surfaces through a domain storage
+// wrap (the driver wraps the context error inside a storage-error chain and
+// domain wrapping flattens the inner cause to text, so errors.Is cannot see
+// it through the wrap) must reach the primitive's cancellation branch, which
+// returns ctx.Err() as the cause; abort-wrapping it here would return the
+// flattened storage error instead and break the O-1 proving tests
+// (TestCopyApplyPreCommitCancellation). The guard mirrors the primitive's
+// own cancellation check on the same request context (WithTx passes the
+// request ctx through to the handler unchanged).
+func abortKnownRollbackStorageFailure(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return err
+	}
+	if errors.Is(err, domain.ErrStorageUnavailable) ||
+		errors.Is(err, receipts.ErrStorageUnavailable) ||
+		errors.Is(err, idempotency.ErrStorageUnavailable) {
+		return idempotency.AbortWithoutRecord(err)
+	}
+	return err
+}
+
+// wrapKnownRollbackStorageFailures adapts one apply-flow DoTx handler so
+// every storage-sentinel error it returns is abort-classified (see
+// abortKnownRollbackStorageFailure). Recorded outcomes (nil error),
+// cancellations, and non-storage errors pass through untouched.
+func wrapKnownRollbackStorageFailures(handler idempotency.TxHandler) idempotency.TxHandler {
+	return func(ctx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
+		outcome, err := handler(ctx, tx)
+		return outcome, abortKnownRollbackStorageFailure(ctx, err)
+	}
 }
