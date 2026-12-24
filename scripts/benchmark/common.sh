@@ -187,7 +187,7 @@ function redactText(text) {
     const trimmed = secret.trim();
     if (trimmed && trimmed !== secret) value = value.split(trimmed).join('[REDACTED_POSTGRES_DSN]');
   }
-  return value.replace(/(?i)postgres(?:ql)?:\/\/[^\s"']+/g, '[REDACTED_POSTGRES_DSN]');
+  return value.replace(/[Pp][Oo][Ss][Tt][Gg][Rr][Ee][Ss](?:[Qq][Ll])?:\/\/[^\s"']+/g, '[REDACTED_POSTGRES_DSN]');
 }
 function visit(value) {
   if (typeof value === 'string') return redactText(value);
@@ -507,7 +507,7 @@ function redact(text) {
     const trimmed = secret.trim();
     if (trimmed && trimmed !== secret) output = output.split(trimmed).join('[REDACTED_POSTGRES_DSN]');
   }
-  return output.replace(/(?i)postgres(?:ql)?:\/\/[^\s"']+/g, '[REDACTED_POSTGRES_DSN]');
+  return output.replace(/[Pp][Oo][Ss][Tt][Gg][Rr][Ee][Ss](?:[Qq][Ll])?:\/\/[^\s"']+/g, '[REDACTED_POSTGRES_DSN]');
 }
 const diagnostics = {
   status: value.status ?? result.status ?? null,

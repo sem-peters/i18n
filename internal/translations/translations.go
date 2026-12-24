@@ -77,6 +77,7 @@ import (
 	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/snapshotfile"
+	"github.com/sempeters/i18n/internal/storage/contract"
 )
 
 // Stable machine-readable error codes (ADR-0026). The HTTP layer maps these
@@ -284,6 +285,14 @@ type Service struct {
 	// failure injection). A non-nil error return aborts the apply. Nil in
 	// production.
 	exactReplaceApplyAfterWritesHook func(ctx context.Context) error
+	// applyTxHooks is benchmark instrumentation (P4-010, recorded in
+	// ADR-0059): transaction-boundary hooks passed through to the idempotency
+	// DoTx of the two APPLY flows (ApplyPreviousCopy, ApplyExactReplace) only,
+	// so a benchmark can timestamp the apply's write transaction
+	// (contract.WithTx AfterBegin/AfterCommit) and measure the write-lock hold
+	// window honestly. Nil in production and in every existing test; the zero
+	// value is behaviour-identical to the plain DoTx call.
+	applyTxHooks contract.TxHooks
 	// outbox is the P4-005 generic transactional outbox appender (RT-003).
 	// Nil means the outbox is not configured; the copy-apply flow fails
 	// closed with a coded internal error when it is absent (the
@@ -397,6 +406,9 @@ type Config struct {
 	// ExactReplaceApplyAfterWritesHook is test instrumentation (P4-007,
 	// recorded in ADR-0056) — see the Service field. Nil in production.
 	ExactReplaceApplyAfterWritesHook func(ctx context.Context) error
+	// ApplyTxHooks is benchmark instrumentation (P4-010, recorded in
+	// ADR-0059) — see the Service field. Nil in production.
+	ApplyTxHooks contract.TxHooks
 	// Clock is the service clock for the copy-apply flow's staged row
 	// timestamps (P4-006). Nil selects the real UTC clock; tests inject the
 	// manual clock.
@@ -478,6 +490,7 @@ func NewService(cfg Config) (*Service, error) {
 		exactReplaceApplyBeforeTxHook:     cfg.ExactReplaceApplyBeforeTxHook,
 		exactReplaceAfterSnapshotReadHook: cfg.ExactReplaceAfterSnapshotReadHook,
 		exactReplaceApplyAfterWritesHook:  cfg.ExactReplaceApplyAfterWritesHook,
+		applyTxHooks:                      cfg.ApplyTxHooks,
 		outbox:                            cfg.Outbox,
 		engineOn:                          cfg.EngineOn,
 		now:                               clockOrReal(cfg.Clock),

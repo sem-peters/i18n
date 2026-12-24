@@ -28,6 +28,8 @@ coverage.out
 *.key
 *.pem
 /i18n.yaml
+/bootstrap-password.txt
+*-password.txt
 
 # Editor and operating-system files
 .DS_Store

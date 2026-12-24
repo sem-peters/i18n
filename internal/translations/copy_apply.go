@@ -1563,8 +1563,10 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 	// failure here verifiably committed nothing and must map to a fresh
 	// retryable 503 database_unavailable with the key NOT poisoned — never
 	// recovery_required. Plain handler errors keep the designed
-	// recovery_required semantics.
-	result, err := s.idem.DoTx(ctx, request, wrapKnownRollbackStorageFailures(handler))
+	// recovery_required semantics. The optional ApplyTxHooks (P4-010 benchmark
+	// instrumentation, ADR-0059) ride along on the same DoTx so a benchmark
+	// can timestamp the write transaction; nil is behaviour-identical.
+	result, err := s.idem.DoTxWithOptions(ctx, request, wrapKnownRollbackStorageFailures(handler), idempotency.DoTxOptions{Hooks: s.applyTxHooks})
 	if err != nil {
 		// G-2: an in-transaction authorization denial aborted WITHOUT
 		// recording — return the handler's own 403 FRESH (never a recorded

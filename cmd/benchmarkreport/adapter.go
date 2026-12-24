@@ -178,6 +178,8 @@ func adaptReport(cfg Config, root map[string]any, envelope *summary.Envelope, re
 		return adaptDataset(cfg, root, envelope, result, mode)
 	case "benchmark_smoke":
 		return adaptBenchmarkSmoke(root, envelope, result, mode)
+	case "reference_copy", "reference_exact_replace":
+		return adaptReferenceLargeOperation(cfg, root, envelope, result, cfg.ExpectedSuite)
 	default:
 		return adaptationError("wrong_suite", "unsupported benchmark suite %q", cfg.ExpectedSuite)
 	}

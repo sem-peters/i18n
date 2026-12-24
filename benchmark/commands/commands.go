@@ -15,7 +15,7 @@ import (
 // Main dispatches benchmark commands and returns a process exit code.
 func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		if _, err := fmt.Fprintln(stderr, "usage: benchmark <dataset_validation|benchmark_smoke> [options]"); err != nil {
+		if _, err := fmt.Fprintln(stderr, "usage: benchmark <dataset_validation|benchmark_smoke|slow_export_clients|bulk_overload_compat|reference_copy|reference_exact_replace> [options]"); err != nil {
 			return 1
 		}
 		return 2
@@ -31,8 +31,10 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		exitCode, err = runSlowExportClients(ctx, args[1:], stdout, stderr)
 	case "bulk_overload_compat":
 		exitCode, err = runBulkOverloadCompat(ctx, args[1:], stdout, stderr)
+	case "reference_copy", "reference_exact_replace":
+		exitCode, err = runReferenceLarge(ctx, args[0], args[1:], stdout, stderr)
 	case "help", "-h", "--help":
-		if _, err := fmt.Fprintln(stdout, "usage: benchmark <dataset_validation|benchmark_smoke|slow_export_clients|bulk_overload_compat> [options]"); err != nil {
+		if _, err := fmt.Fprintln(stdout, "usage: benchmark <dataset_validation|benchmark_smoke|slow_export_clients|bulk_overload_compat|reference_copy|reference_exact_replace> [options]"); err != nil {
 			return 1
 		}
 		return 0
