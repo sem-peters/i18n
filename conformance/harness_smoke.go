@@ -105,6 +105,7 @@ var SuiteManifest = map[string]func() Suite{
 	"copy_planning":              CopyPlanningSuite,
 	"atomic_copy":                AtomicCopySuite,
 	"copy_outbox_integration":    CopyOutboxIntegrationSuite,
+	"exact_replace":              ExactReplaceSuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {

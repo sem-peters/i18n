@@ -86,6 +86,11 @@ type Handler struct {
 	// maxBulkBodyBytes bounds one bulk upsert request body on the wire; zero
 	// selects the package default (maxBulkUpsertBodyBytes).
 	maxBulkBodyBytes int64
+	// maxExactReplaceBodyBytes bounds one exact-replace desired-payload
+	// request body on the wire (P4-007, DFF-006 bounded memory); zero selects
+	// the normative ceiling (translations.MaxExactReplaceBodyBytes).
+	// Configuration may lower the cap but never raise it above the ceiling.
+	maxExactReplaceBodyBytes int64
 	// retryAfterSeconds is the Retry-After hint emitted on 429/503 overload
 	// responses; zero selects the package default.
 	retryAfterSeconds int
@@ -192,6 +197,28 @@ func WithMaxBulkBodyBytes(limit int64) Option {
 	}
 }
 
+// WithMaxExactReplaceBodyBytes sets the P4-007 configurable exact-replace
+// desired-payload wire body limit (DFF-006 bounded memory; ADR-0056). Zero
+// selects the normative ceiling (translations.MaxExactReplaceBodyBytes); a
+// value above the ceiling is clamped down — configuration may lower the cap to
+// shed load earlier but never weaken the normative bound.
+func WithMaxExactReplaceBodyBytes(limit int64) Option {
+	return func(h *Handler) {
+		h.maxExactReplaceBodyBytes = limit
+	}
+}
+
+// exactReplaceBodyLimit returns the effective exact-replace wire body cap:
+// the configured value clamped to the normative ceiling, or the ceiling when
+// unconfigured.
+func (h *Handler) exactReplaceBodyLimit() int64 {
+	limit := h.maxExactReplaceBodyBytes
+	if limit <= 0 || limit > translations.MaxExactReplaceBodyBytes {
+		return translations.MaxExactReplaceBodyBytes
+	}
+	return limit
+}
+
 // WithRetryAfterSeconds sets the P3-008 Retry-After hint emitted on 429
 // rate_limited and 503 overloaded responses (SEC-004). Zero selects the
 // package default.
@@ -287,6 +314,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// (DFF-006), and exactly one environment-replaced outbox event (RT-003).
 	mux.HandleFunc("POST "+translations.RouteCopyPreviousPreview, h.handleCopyPreviousPreview)
 	mux.HandleFunc("POST "+translations.RouteCopyPreviousApply, h.handleCopyPreviousApply)
+	// P4-007: the registered exact-replace endpoints (OpenAPI operationIds
+	// previewExactReplace and applyExactReplace) — the complete canonical
+	// exact replace: the preview issuance (the desired-state payload diffed
+	// against the current target under one snapshot identity, DFF-007) and
+	// the R-A three-phase apply with in-transaction authorization
+	// revalidation (AUTH-003 exact-replace row), bound-revision
+	// revalidation, receipt consumption (desired-payload and change-set
+	// hashes), staged set-based writes (DFF-006), and exactly one
+	// environment-replaced outbox event (RT-003).
+	mux.HandleFunc("POST "+translations.RouteExactReplacePreview, h.handleExactReplacePreview)
+	mux.HandleFunc("POST "+translations.RouteExactReplaceApply, h.handleExactReplaceApply)
 }
 
 // requestScope is the validated, resolved, and authorized target of one

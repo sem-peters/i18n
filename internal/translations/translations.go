@@ -223,6 +223,33 @@ type Service struct {
 	// bound-revision revalidation catches it (recorded 409, zero writes) —
 	// never a torn or lost write. Nil in production.
 	copyApplyAfterSnapshotReadHook func(ctx context.Context)
+	// exactReplaceApplyBeforeTxHook is test instrumentation (P4-007,
+	// recorded in ADR-0056): it fires after the exact-replace apply's
+	// pre-execution authorization and phase-A/B planning and before the
+	// idempotency DoTx, so a test can commit a grant revocation or a
+	// concurrent edit in that window deterministically and prove the
+	// in-transaction revalidation fails the apply closed. Nil in production.
+	exactReplaceApplyBeforeTxHook func(ctx context.Context)
+	// exactReplaceAfterSnapshotReadHook is test instrumentation (P4-007,
+	// recorded in ADR-0056): on the APPLY path only (the P4-006 precedent —
+	// copyApplyAfterSnapshotReadHook is apply-only too), it fires after the
+	// phase-B snapshot read transaction commits and before the O(K×L)
+	// computation, so a test can commit a concurrent content edit inside
+	// that compute window deterministically (barrier-synchronized, no
+	// wall-clock pacing) and prove the phase-C bound-revision revalidation
+	// catches it (recorded 409, zero writes) — never a torn or lost write.
+	// The preview path never fires it (a preview must not trip the apply's
+	// compute-window barrier). Nil in production.
+	exactReplaceAfterSnapshotReadHook func(ctx context.Context)
+	// exactReplaceApplyAfterWritesHook is test instrumentation (P4-007,
+	// recorded in ADR-0056): it fires INSIDE the exact-replace apply
+	// transaction, after the staged set-based mirror writes and before the
+	// outbox append, so a test can inject a mid-apply failure deterministically
+	// (barrier-synchronized, no wall-clock pacing) and prove the rollback
+	// leaves no partial state and no orphan outbox event (DFF-005/RT-003
+	// failure injection). A non-nil error return aborts the apply. Nil in
+	// production.
+	exactReplaceApplyAfterWritesHook func(ctx context.Context) error
 	// outbox is the P4-005 generic transactional outbox appender (RT-003).
 	// Nil means the outbox is not configured; the copy-apply flow fails
 	// closed with a coded internal error when it is absent (the
@@ -327,6 +354,15 @@ type Config struct {
 	// in-transaction revalidation is not configured; the copy-apply flow
 	// fails closed with a coded internal error when it is absent.
 	EngineOn func(db domain.DBTX) *authz.Engine
+	// ExactReplaceApplyBeforeTxHook is test instrumentation (P4-007,
+	// recorded in ADR-0056) — see the Service field. Nil in production.
+	ExactReplaceApplyBeforeTxHook func(ctx context.Context)
+	// ExactReplaceAfterSnapshotReadHook is test instrumentation (P4-007,
+	// recorded in ADR-0056) — see the Service field. Nil in production.
+	ExactReplaceAfterSnapshotReadHook func(ctx context.Context)
+	// ExactReplaceApplyAfterWritesHook is test instrumentation (P4-007,
+	// recorded in ADR-0056) — see the Service field. Nil in production.
+	ExactReplaceApplyAfterWritesHook func(ctx context.Context) error
 	// Clock is the service clock for the copy-apply flow's staged row
 	// timestamps (P4-006). Nil selects the real UTC clock; tests inject the
 	// manual clock.
@@ -386,28 +422,31 @@ func NewService(cfg Config) (*Service, error) {
 		bulkUpsertMaxDecodedBytes = domain.MaxBulkUpsertDecodedBytes
 	}
 	return &Service{
-		db:                             cfg.DB,
-		rebind:                         cfg.Rebind,
-		storeOpts:                      cfg.StoreOptions,
-		applications:                   cfg.Applications,
-		languages:                      cfg.Languages,
-		namespaces:                     cfg.Namespaces,
-		environments:                   cfg.Environments,
-		engine:                         cfg.Engine,
-		idem:                           cfg.Idempotency,
-		receipts:                       cfg.Receipts,
-		audit:                          audit,
-		snapshotFiles:                  snapshotFiles,
-		bulkUpsertMaxValues:            bulkUpsertMaxValues,
-		bulkUpsertMaxDecodedBytes:      bulkUpsertMaxDecodedBytes,
-		previewAfterSnapshotReadHook:   cfg.PreviewAfterSnapshotReadHook,
-		copyPlanAfterOrderReadHook:     cfg.CopyPlanAfterOrderReadHook,
-		copyApplyAfterWritesHook:       cfg.CopyApplyAfterWritesHook,
-		copyApplyBeforeTxHook:          cfg.CopyApplyBeforeTxHook,
-		copyApplyAfterSnapshotReadHook: cfg.CopyApplyAfterSnapshotReadHook,
-		outbox:                         cfg.Outbox,
-		engineOn:                       cfg.EngineOn,
-		now:                            clockOrReal(cfg.Clock),
+		db:                                cfg.DB,
+		rebind:                            cfg.Rebind,
+		storeOpts:                         cfg.StoreOptions,
+		applications:                      cfg.Applications,
+		languages:                         cfg.Languages,
+		namespaces:                        cfg.Namespaces,
+		environments:                      cfg.Environments,
+		engine:                            cfg.Engine,
+		idem:                              cfg.Idempotency,
+		receipts:                          cfg.Receipts,
+		audit:                             audit,
+		snapshotFiles:                     snapshotFiles,
+		bulkUpsertMaxValues:               bulkUpsertMaxValues,
+		bulkUpsertMaxDecodedBytes:         bulkUpsertMaxDecodedBytes,
+		previewAfterSnapshotReadHook:      cfg.PreviewAfterSnapshotReadHook,
+		copyPlanAfterOrderReadHook:        cfg.CopyPlanAfterOrderReadHook,
+		copyApplyAfterWritesHook:          cfg.CopyApplyAfterWritesHook,
+		copyApplyBeforeTxHook:             cfg.CopyApplyBeforeTxHook,
+		copyApplyAfterSnapshotReadHook:    cfg.CopyApplyAfterSnapshotReadHook,
+		exactReplaceApplyBeforeTxHook:     cfg.ExactReplaceApplyBeforeTxHook,
+		exactReplaceAfterSnapshotReadHook: cfg.ExactReplaceAfterSnapshotReadHook,
+		exactReplaceApplyAfterWritesHook:  cfg.ExactReplaceApplyAfterWritesHook,
+		outbox:                            cfg.Outbox,
+		engineOn:                          cfg.EngineOn,
+		now:                               clockOrReal(cfg.Clock),
 	}, nil
 }
 

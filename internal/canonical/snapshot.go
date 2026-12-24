@@ -30,6 +30,15 @@ func ValidSha256Digest(value string) bool {
 	return sha256Pattern.MatchString(value)
 }
 
+// ValidLocale reports whether locale carries the common-v1 locale shape (the
+// same validation ValidateSnapshot applies to every locale it checks). It is
+// the single shared shape check for layers that validate locale wire values
+// outside a snapshot pass (the P4-007 exact-replace desired-state parser —
+// ADR-0056), so a future tightening cannot diverge between layers.
+func ValidLocale(locale string) bool {
+	return validateLocale(locale) == nil
+}
+
 // Value distinguishes an absent map property, an explicit null (Present=false),
 // and a present string including "" (Present=true, Text="").
 type Value struct {

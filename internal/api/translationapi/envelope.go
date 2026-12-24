@@ -135,6 +135,14 @@ const (
 	CodeReceiptStale        = "receipt_stale"
 	CodeReceiptExpired      = "receipt_expired"
 	CodeReceiptHashMismatch = "receipt_hash_mismatch"
+	// P4-007: the exact-replace desired-state contract codes the service
+	// propagates directly (the strict parser's classified rejections). All
+	// are registered in docs/contract/error-codes-v1.json; this package adds
+	// no new codes.
+	CodeDesiredStateIncomplete = "desired_state_incomplete"
+	CodeUnknownField           = "unknown_field"
+	CodeDuplicateKey           = "duplicate_key"
+	CodeInvalidCanonicalJSON   = "invalid_canonical_json"
 )
 
 // Fixed error-envelope messages. They are package constants so every call
@@ -168,6 +176,17 @@ const (
 	// copy preview, where no page was ever issued — request a fresh copy
 	// preview.
 	messageCopySnapshotChanged = "the copy snapshot changed since this preview was issued; request a fresh copy preview"
+	// messageExactReplaceSnapshotChanged is the fixed client-facing text for
+	// an exact-replace target-content staleness rejection (P4-007, recorded
+	// in ADR-0056; wire code revision_conflict): the declared review basis or
+	// a bound target content revision no longer matches the planned
+	// exact-replace state — emitted by the preview (any bound counter) and by
+	// the apply (target content revision mismatches; structure mismatches
+	// classify receipt_stale per the registered golden matrix). Like the
+	// copy-specific message, it names the truthful recovery for a FIRST-page
+	// preview, where no page was ever issued — request a fresh exact-replace
+	// preview.
+	messageExactReplaceSnapshotChanged = "the exact-replace snapshot changed since this preview was issued; request a fresh exact-replace preview"
 )
 
 // databaseUnavailableRetryAfterSeconds is the conservative Retry-After hint
@@ -292,6 +311,16 @@ func staticMessage(code string) string {
 		return messageInvalidJSON
 	case CodeInvalidNDJSON:
 		return "the request body is not valid canonical NDJSON framing"
+	case CodeDesiredStateIncomplete:
+		// P4-007: the DFF-007 completeness rejection — the desired payload
+		// omitted a required application namespace or locale.
+		return "the desired state is incomplete: every application namespace and locale must be present"
+	case CodeUnknownField:
+		return "the request body contains an unknown field"
+	case CodeDuplicateKey:
+		return "the request body contains a duplicate key, namespace, locale, or record identity"
+	case CodeInvalidCanonicalJSON:
+		return "the request body is valid JSON but not the required canonical form"
 	case CodeInvalidIdempotencyKey:
 		// P2-009 round-1 (ux minor 6): the message covers the ABSENT header
 		// as well as a malformed one — the previous text ("is not a canonical
@@ -535,6 +564,40 @@ func mapServiceCode(code string) contractError {
 		// truthful even on a first page where no page was ever issued (the
 		// diff-specific message is not).
 		return contractError{Status: http.StatusConflict, Code: CodeRevisionConflict, Message: messageCopySnapshotChanged}
+	case translations.CodeExactReplaceSnapshotChanged:
+		// P4-007: an exact-replace preview or apply whose declared basis or
+		// bound TARGET CONTENT revisions no longer match the planned
+		// exact-replace state maps onto the ALREADY-REGISTERED
+		// revision_conflict code (409); no new contract code is added
+		// (ADR-0056, the P4-006 ux-1 pattern; the registered golden apply
+		// matrix classifies a target content revision mismatch as
+		// revision_conflict and a structure revision mismatch as
+		// receipt_stale). The fixed message names the exact-replace-specific
+		// recovery — request a fresh exact-replace preview — truthful even on
+		// a first page.
+		return contractError{Status: http.StatusConflict, Code: CodeRevisionConflict, Message: messageExactReplaceSnapshotChanged}
+	case translations.CodeDesiredStateIncomplete:
+		// P4-007: the DFF-007 completeness rejection propagates its
+		// registered code with its registered status.
+		return contractError{Status: http.StatusBadRequest, Code: CodeDesiredStateIncomplete, Message: staticMessage(CodeDesiredStateIncomplete)}
+	case translations.CodeUnknownField:
+		return contractError{Status: http.StatusBadRequest, Code: CodeUnknownField, Message: staticMessage(CodeUnknownField)}
+	case translations.CodeDuplicateKey:
+		return contractError{Status: http.StatusBadRequest, Code: CodeDuplicateKey, Message: staticMessage(CodeDuplicateKey)}
+	case translations.CodeInvalidJSON:
+		return contractError{Status: http.StatusBadRequest, Code: CodeInvalidJSON, Message: messageInvalidJSON}
+	case translations.CodeInvalidCanonicalJSON:
+		return contractError{Status: http.StatusBadRequest, Code: CodeInvalidCanonicalJSON, Message: staticMessage(CodeInvalidCanonicalJSON)}
+	case translations.CodeInvalidNDJSON:
+		return contractError{Status: http.StatusBadRequest, Code: CodeInvalidNDJSON, Message: staticMessage(CodeInvalidNDJSON)}
+	case CodePayloadTooLarge:
+		// P4-007: the exact-replace desired-payload body ceiling rejection
+		// propagates the registered 413 payload_too_large.
+		return contractError{Status: http.StatusRequestEntityTooLarge, Code: CodePayloadTooLarge, Message: staticMessage(CodePayloadTooLarge)}
+	case CodeUnsupportedMediaType:
+		// P4-007: the exact-replace media-type rejection propagates the
+		// registered 415 unsupported_media_type.
+		return contractError{Status: http.StatusUnsupportedMediaType, Code: CodeUnsupportedMediaType, Message: staticMessage(CodeUnsupportedMediaType)}
 	case translations.CodeInternalError:
 		return contractError{Status: http.StatusInternalServerError, Code: CodeInternalError, Message: messageInternalError}
 	case CodeInvalidReceipt:

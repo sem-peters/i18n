@@ -1758,7 +1758,7 @@
         "tags": [
           "diffs"
         ],
-        "description": "Atomically applies the reviewed desired-state-v1 body so the target exactly equals it. The body is identical to preview and contains expectedContentRevision and expectedStructureRevision; required X-I18N-Receipt carries the opaque capability and is included in the API-008 envelope as receipt. desiredPayloadHash is the canonical body hash and changeSetHash is bound by the receipt; there is no source-environment revision. Omitted keys delete, omitted namespaces/locales are validation errors, null versus empty is preserved, and all-null keys remain present. Receipt validity is fixed at exactly 15 minutes (900 seconds) from issuedAt; retention never extends it. First-time apply revalidates current environment read/write authorization, receipt, target content/structure revisions, desiredPayloadHash, and changeSetHash in one transaction. A completed matching idempotency retry is looked up before stale checks and does not reapply after its own commit, receipt expiry, or staging cleanup; a fresh ULID at/after 900 seconds receives 409 receipt_expired. Contract skeleton only; this operationId and path do not claim a handler or requirement is implemented or complete.",
+        "description": "Atomically applies the reviewed desired-state-v1 body so the target exactly equals it. The body is identical to preview and contains expectedContentRevision and expectedStructureRevision; required X-I18N-Receipt carries the opaque capability and is included in the API-008 envelope as receipt. desiredPayloadHash is the canonical body hash and changeSetHash is bound by the receipt; there is no source-environment revision. Omitted keys delete, omitted namespaces/locales are validation errors, null versus empty is preserved, and all-null keys remain present. Receipt validity is fixed at exactly 15 minutes (900 seconds) from issuedAt; retention never extends it. First-time apply revalidates current environment read/write authorization, receipt, target content/structure revisions, desiredPayloadHash, and changeSetHash in one transaction. A completed matching idempotency retry is looked up before stale checks and does not reapply after its own commit, receipt expiry, or staging cleanup; a fresh ULID at/after 900 seconds receives 409 receipt_expired. Implemented in P4-007 (ADR-0056): the handler is mounted, the apply runs the R-A three-phase pattern with in-transaction authorization revalidation of the AUTH-003 exact-replace row, bound-revision revalidation, receipt consumption, staged set-based writes, and exactly one environment-replaced outbox event in the same transaction (a no-op apply still emits exactly one with noop:true, zero change counts, and unchanged revisions), and the exact_replace conformance suite claims the requirement on both backends.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/MutationResult"
@@ -1854,7 +1854,7 @@
         "tags": [
           "diffs"
         ],
-        "description": "Previews the complete canonical desired-state-v1 body for the whole target environment in the same application, including expectedContentRevision and expectedStructureRevision. Every namespace/locale is explicit: omitted keys delete, omitted namespaces/locales reject, null is missing, '' is present empty, and all-null keys remain present; namespaces/languages are not created or deleted. The response includes desiredPayloadHash, changeSetHash, target revisions, paginated details, and an opaque r1_ receipt. desiredPayloadHash is the canonical body hash and therefore binds the actual JSON versus NDJSON representation. Receipt validity is exactly 15 minutes (900 seconds) from issuedAt and is never extended by record retention; changing representation or state requires a fresh preview. The raw receipt is returned only on first preview; idempotent replay returns bounded metadata with receiptRedacted=true. Apply uses this same body plus X-I18N-Receipt. Contract skeleton only; this operationId and path do not claim a handler or requirement is implemented or complete.",
+        "description": "Previews the complete canonical desired-state-v1 body for the whole target environment in the same application, including expectedContentRevision and expectedStructureRevision. Every namespace/locale is explicit: omitted keys delete, omitted namespaces/locales reject, null is missing, '' is present empty, and all-null keys remain present; namespaces/languages are not created or deleted. The response includes desiredPayloadHash, changeSetHash, target revisions, paginated details, and an opaque r1_ receipt. desiredPayloadHash is the canonical body hash and therefore binds the actual JSON versus NDJSON representation. Receipt validity is exactly 15 minutes (900 seconds) from issuedAt and is never extended by record retention; changing representation or state requires a fresh preview. The raw receipt is returned only on first preview; idempotent replay returns bounded metadata with receiptRedacted=true. Apply uses this same body plus X-I18N-Receipt. Implemented in P4-007 (ADR-0056): the handler is mounted, the strict desired-state parser enforces the closed schemas and the DFF-007 completeness rules against the live application structure, and the exact_replace conformance suite claims the requirement on both backends. Paginated details continue on this route with the cursor and the X-I18N-Receipt capability of the review session (receipt-bound route family); an idempotent replay never returns the receipt token.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/ExactReplacePreviewResult"
@@ -1911,6 +1911,16 @@
           },
           {
             "$ref": "#/components/parameters/Order"
+          },
+          {
+            "name": "X-I18N-Receipt",
+            "in": "header",
+            "required": false,
+            "description": "Conditionally REQUIRED: when the cursor query parameter continues an exact-replace review session, the X-I18N-Receipt capability that issued the cursor must be presented; it is validated read-only against the fresh plan binding (bound operation applyExactReplace — the APPLY operation the exact-replace preview authorizes) and hashed into the API-008 envelope under receipt. First-page requests (no cursor) must not present it. Receipt validity is fixed at 900 seconds; an idempotent replay never returns the raw token (receiptRedacted).",
+            "schema": {
+              "type": "string",
+              "pattern": "^r1_[A-Za-z0-9_-]{43}$"
+            }
           }
         ],
         "requestBody": {

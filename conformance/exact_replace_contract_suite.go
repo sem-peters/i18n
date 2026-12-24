@@ -23,9 +23,12 @@ import (
 // ExactReplaceContractSuite is the executable mapping for
 // `make security SUITE=exact_replace_contract` (implementation plan P3-006,
 // REQ API-005, API-008, AUTH-003, DFF-004, DFF-007, DOM-011). It validates
-// the COMPLETE exact-replace CONTRACT and golden fixtures — it does NOT
-// exercise a running apply endpoint, which remains explicitly unimplemented
-// until Phase 4 (P4-007).
+// the COMPLETE exact-replace CONTRACT and golden fixtures. P3-006 defined the
+// contract with apply explicitly unimplemented; P4-007 (ADR-0056) implemented
+// the preview and apply flows, and the two pins that asserted the
+// unimplemented status (the OpenAPI skeleton disclaimer and the unmounted
+// routes) now assert the implemented truth — the live apply/rollback/retry
+// behavior itself is proven by the exact_replace suite (P4-007), not here.
 //
 // The suite proves the P3-006 done-when criteria on every selected backend
 // leg:
@@ -46,9 +49,9 @@ import (
 //   - invalid desired-state fixtures (omitted namespace, omitted locale,
 //     unknown field, duplicate NDJSON key) are correctly identified as
 //     validation errors (DFF-007, API-005);
-//   - the OpenAPI contract declares both exact-replace operations as
-//     "Contract skeleton only" — apply is explicitly unimplemented and no
-//     production handler registers the routes (API-005);
+//   - the OpenAPI contract declares both exact-replace operations and marks
+//     them implemented (P4-007, ADR-0056) with the production handler
+//     mounting the registered routes (API-005);
 //   - the API-008 idempotency envelope binds the X-I18N-Receipt token into
 //     the canonical payload hash for exact-replace apply (API-008);
 //   - the apply/rollback/retry golden case matrix covers creation,
@@ -74,17 +77,17 @@ func ExactReplaceContractSuite() Suite {
 			{Name: "golden_receipt_validity_exactly_900_seconds", Requirements: []string{"DFF-004"}, Run: exactReplaceGoldenReceiptValidity},
 			{Name: "golden_invalid_fixtures_rejected", Requirements: []string{"DFF-007", "API-005"}, Run: exactReplaceGoldenInvalidFixtures},
 			{Name: "golden_ndjson_json_equivalence", Requirements: []string{"DFF-007", "API-006"}, Run: exactReplaceGoldenNDJSONEquivalence},
-			// OpenAPI contract skeleton (API-005).
+			// OpenAPI contract (API-005) — implemented status (P4-007).
 			{Name: "openapi_exact_replace_paths_declared", Requirements: []string{"API-005"}, Run: exactReplaceOpenAPIPathsDeclared},
-			{Name: "openapi_apply_marked_contract_skeleton_only", Requirements: []string{"API-005"}, Run: exactReplaceOpenAPISkeletonOnly},
+			{Name: "openapi_exact_replace_marked_implemented", Requirements: []string{"API-005"}, Run: exactReplaceOpenAPIImplemented},
 			{Name: "openapi_desired_state_schema_referenced", Requirements: []string{"API-005", "DFF-007"}, Run: exactReplaceOpenAPISchemaReferenced},
 			{Name: "openapi_idempotency_and_receipt_headers", Requirements: []string{"API-005", "API-008"}, Run: exactReplaceOpenAPIHeaders},
 			// API-008 idempotency envelope receipt binding.
 			{Name: "idempotency_envelope_binds_receipt", Requirements: []string{"API-008"}, Run: exactReplaceIdempotencyEnvelopeReceipt},
 			{Name: "idempotency_receipt_change_changes_payload_hash", Requirements: []string{"API-008"}, Run: exactReplaceIdempotencyReceiptHashDistinct},
 			{Name: "idempotency_operation_name_apply_exact_replace", Requirements: []string{"API-008"}, Run: exactReplaceIdempotencyOperationName},
-			// Apply explicitly unimplemented: no production handler registers the routes.
-			{Name: "apply_routes_not_registered_in_production_handler", Requirements: []string{"API-005"}, Run: exactReplaceApplyNotRegistered},
+			// Apply implemented (P4-007): the production handler registers the routes.
+			{Name: "apply_routes_registered_in_production_handler", Requirements: []string{"API-005"}, Run: exactReplaceApplyRegistered},
 			// Apply/rollback/retry golden case matrix completeness.
 			{Name: "apply_contract_cases_cover_required_matrix", Requirements: []string{"API-008", "DFF-004", "DFF-007"}, Run: exactReplaceApplyCasesMatrix},
 			// Desired-state semantic rules against the canonical codec.
@@ -987,10 +990,16 @@ func exactReplaceOpenAPIPathsDeclared(t *testing.T, ctx *Context) {
 	}
 }
 
-// exactReplaceOpenAPISkeletonOnly proves both exact-replace operations are
-// explicitly marked "Contract skeleton only" — apply remains unimplemented
-// until Phase 4 and the OpenAPI description must not claim otherwise.
-func exactReplaceOpenAPISkeletonOnly(t *testing.T, ctx *Context) {
+// exactReplaceOpenAPIImplemented proves both exact-replace operations are
+// marked IMPLEMENTED — the P3-006 "Contract skeleton only" disclaimer is
+// retired now that P4-007 mounted the handlers (ADR-0056), and the
+// descriptions carry the implemented-status text naming the owning ADR and
+// suite. (The P3-006-era pin asserted the opposite — that apply remained
+// unimplemented until Phase 4; P4-007 intentionally changed that subject, so
+// the pin is updated to assert the new truth rather than deleted: the
+// OpenAPI document must never claim an implementation status that is not
+// true in either direction.)
+func exactReplaceOpenAPIImplemented(t *testing.T, ctx *Context) {
 	document := loadOpenAPIDocument(t)
 	paths := document["paths"].(map[string]any)
 
@@ -1000,11 +1009,14 @@ func exactReplaceOpenAPISkeletonOnly(t *testing.T, ctx *Context) {
 	} {
 		op := paths[path].(map[string]any)["post"].(map[string]any)
 		description, _ := op["description"].(string)
-		if !strings.Contains(description, "Contract skeleton only") {
-			t.Errorf("%s description does not contain 'Contract skeleton only'; apply must remain explicitly unimplemented until Phase 4", path)
+		if strings.Contains(description, "Contract skeleton only") {
+			t.Errorf("%s description still carries the retired 'Contract skeleton only' disclaimer; P4-007 implemented the operation", path)
 		}
-		if !strings.Contains(description, "do not claim a handler or requirement is implemented or complete") {
-			t.Errorf("%s description does not disclaim implementation completeness", path)
+		if strings.Contains(description, "do not claim a handler or requirement is implemented or complete") {
+			t.Errorf("%s description still disclaims implementation completeness; P4-007 implemented the operation", path)
+		}
+		if !strings.Contains(description, "Implemented in P4-007 (ADR-0056)") {
+			t.Errorf("%s description does not carry the implemented-status text naming ADR-0056", path)
 		}
 	}
 }
@@ -1211,37 +1223,48 @@ func exactReplaceIdempotencyOperationName(t *testing.T, ctx *Context) {
 	}
 }
 
-// ---- apply explicitly unimplemented ----
+// ---- apply implemented (P4-007) ----
 
-// exactReplaceApplyNotRegistered proves no production HTTP handler registers
-// the exact-replace routes — apply remains explicitly unimplemented until
-// Phase 4. The routes exist only as OpenAPI contract skeletons.
-func exactReplaceApplyNotRegistered(t *testing.T, ctx *Context) {
-	// The production translation API handler registers its routes on a
-	// ServeMux. We verify the exact-replace paths are NOT among them by
-	// checking the route constants and the operations registry.
-
-	// The operations registry in internal/translations/operations.go is the
-	// single source of truth for mounted translation routes. It must not
-	// contain exact-replace operations.
+// exactReplaceApplyRegistered proves the production HTTP handler registers
+// the exact-replace routes — P4-007 mounted them (ADR-0056). The P3-006-era
+// pin asserted the opposite (that no handler registered the routes while
+// apply remained unimplemented until Phase 4); P4-007 intentionally changed
+// that subject, so the pin is updated to assert the new truth rather than
+// deleted: the mounted routes must be exactly the registered OpenAPI paths.
+func exactReplaceApplyRegistered(t *testing.T, ctx *Context) {
 	root := exactReplaceFixtureRoot(t)
-	operationsRaw, err := os.ReadFile(filepath.Join(root, "internal", "translations", "operations.go"))
-	if err != nil {
-		t.Fatalf("read operations.go: %v", err)
-	}
-	operationsSrc := string(operationsRaw)
-	if strings.Contains(operationsSrc, "exact-replace") || strings.Contains(operationsSrc, "ExactReplace") {
-		t.Error("internal/translations/operations.go references exact-replace — the apply endpoint must remain unimplemented until Phase 4")
-	}
 
-	// The handler's RegisterRoutes must not mount exact-replace paths.
+	// The production handler's RegisterRoutes must mount both exact-replace
+	// routes through the exported route constants.
 	handlerRaw, err := os.ReadFile(filepath.Join(root, "internal", "api", "translationapi", "handler.go"))
 	if err != nil {
 		t.Fatalf("read handler.go: %v", err)
 	}
 	handlerSrc := string(handlerRaw)
-	if strings.Contains(handlerSrc, "exact-replace:apply") || strings.Contains(handlerSrc, "exact-replace:preview") {
-		t.Error("internal/api/translationapi/handler.go references exact-replace routes — apply must remain unimplemented until Phase 4")
+	for _, constant := range []string{"RouteExactReplacePreview", "RouteExactReplaceApply"} {
+		if !strings.Contains(handlerSrc, "translations."+constant) {
+			t.Errorf("internal/api/translationapi/handler.go does not mount translations.%s — the exact-replace routes must be registered", constant)
+		}
+	}
+
+	// The route constants must be exactly the registered OpenAPI paths.
+	constantsRaw, err := os.ReadFile(filepath.Join(root, "internal", "translations", "exact_replace.go"))
+	if err != nil {
+		t.Fatalf("read exact_replace.go: %v", err)
+	}
+	constantsSrc := string(constantsRaw)
+	document := loadOpenAPIDocument(t)
+	paths := document["paths"].(map[string]any)
+	for _, registered := range []string{
+		"/v1/applications/{applicationSlug}/environments/{environmentSlug}/exact-replace:preview",
+		"/v1/applications/{applicationSlug}/environments/{environmentSlug}/exact-replace:apply",
+	} {
+		if _, ok := paths[registered]; !ok {
+			t.Errorf("OpenAPI paths missing %s", registered)
+		}
+		if !strings.Contains(constantsSrc, registered) {
+			t.Errorf("internal/translations/exact_replace.go does not carry the registered route template %q", registered)
+		}
 	}
 }
 

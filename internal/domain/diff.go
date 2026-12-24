@@ -165,6 +165,33 @@ type DiffResult struct {
 // environments (DFF-001). The computation is pure: it runs on already-read
 // rows and holds no database state.
 func ComputeDiff(locales []string, source, target DiffSide) (DiffResult, error) {
+	return computeDiff(locales, source, target, true)
+}
+
+// ComputeExactReplaceDiff computes the directional desired → current diff of
+// one exact-replace review (DFF-007 over the DFF-002 semantics): the DESIRED
+// side is the complete canonical desired-state payload (not another
+// environment — exact replace has no source environment), the CURRENT side is
+// the target environment's stored snapshot, and the direction is the one that
+// makes the target exactly equal the desired state — a desired-only key is a
+// target creation, a current-only key is a target deletion, and per-cell
+// deltas classify created/modified/deleted exactly like ComputeDiff. The
+// distinctness rule of ComputeDiff does not apply (the desired side is not an
+// environment); both sides carry the target environment slug as their label,
+// so DiffResult.SourceEnvironment equals DiffResult.TargetEnvironment and
+// callers must never render the source label on an exact-replace wire or hash
+// path (the exact-replace change-set document carries no source — ADR-0056).
+// The computation is pure and shares ComputeDiff's implementation, so the
+// taxonomy, the counts (including the MissingValues post-state count), and
+// the deterministic ordering are byte-identical by construction.
+func ComputeExactReplaceDiff(locales []string, desired, current DiffSide) (DiffResult, error) {
+	return computeDiff(locales, desired, current, false)
+}
+
+// computeDiff is the shared implementation; requireDistinct selects the
+// DFF-001 distinct-environments rule (true for ComputeDiff, false for
+// ComputeExactReplaceDiff).
+func computeDiff(locales []string, source, target DiffSide, requireDistinct bool) (DiffResult, error) {
 	if err := validateDiffLocales(locales); err != nil {
 		return DiffResult{}, err
 	}
@@ -174,7 +201,7 @@ func ComputeDiff(locales []string, source, target DiffSide) (DiffResult, error) 
 	if err := ValidateSlug(target.EnvironmentSlug); err != nil {
 		return DiffResult{}, fmt.Errorf("diff target environment: %w", err)
 	}
-	if source.EnvironmentSlug == target.EnvironmentSlug {
+	if requireDistinct && source.EnvironmentSlug == target.EnvironmentSlug {
 		return DiffResult{}, fmt.Errorf("diff source and target environments must be distinct: %q", source.EnvironmentSlug)
 	}
 
