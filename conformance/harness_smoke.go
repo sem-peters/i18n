@@ -117,6 +117,7 @@ var SuiteManifest = map[string]func() Suite{
 	"auto_translation":           AutoTranslationSuite,
 	"realtime_chaos":             RealtimeChaosSuite,
 	"auto_translation_chaos":     AutoTranslationChaosSuite,
+	"retention_compaction":       RetentionCompactionSuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {
