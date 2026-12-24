@@ -326,6 +326,13 @@ func cliCopyPreviewApplySnapshotRefresh(t *testing.T, ctx *Context) {
 		t.Errorf("apply result type = %T, want *MutationResultEnvelope", result)
 	}
 
+	// H-4 execution counter: the apply appended EXACTLY ONE durable
+	// environment-replaced event in the same transaction as the content
+	// writes (RT-003, DFF-006).
+	if count := env.fixture.countEnvironmentReplaced(t, app); count != 1 {
+		t.Errorf("environment-replaced events after the copy apply = %d, want exactly 1", count)
+	}
+
 	// The mirror landed exactly once: prod now carries dev's values.
 	if value, found := env.getValue(t, "prod", "app", "greeting", "en"); !found || value != "Hello" {
 		t.Errorf("prod greeting/en = %q (found %t), want Hello", value, found)
@@ -434,6 +441,13 @@ func cliExactReplacePreviewApply(t *testing.T, ctx *Context) {
 	}
 	if _, ok := result.(*client.MutationResultEnvelope); !ok {
 		t.Errorf("apply result type = %T, want *MutationResultEnvelope", result)
+	}
+
+	// H-4 execution counter: the exact-replace apply appended EXACTLY ONE
+	// durable environment-replaced event (the same P4-006 event policy the
+	// copy apply uses — ADR-0056 §8).
+	if count := env.fixture.countEnvironmentReplaced(t, app); count != 1 {
+		t.Errorf("environment-replaced events after the exact-replace apply = %d, want exactly 1", count)
 	}
 
 	// The target now equals the desired state exactly.

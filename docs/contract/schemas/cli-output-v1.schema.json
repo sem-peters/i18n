@@ -1,13 +1,20 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/sempeters/i18n/docs/contract/schemas/cli-output-v1.schema.json",
-  "title": "Stable CLI-local output documents v1 (profile and mutation-replay)",
-  "description": "Closed registry for the CLI-local success documents that are NOT server contract resources and NOT token output (cli-token-output-v1) and NOT errors (cli-error-v1). These kinds are emitted by cmd/i18nctl itself (P2-011, ADR-0039): profile management renders cli-profile-list/cli-profile-current/cli-profile-removed, and a replayed mutation renders cli-mutation-replay so agents can distinguish a replay from a first execution without parsing headers. Each kind is a closed object discriminated by the kind const; no secret ever appears (profiles carry non-secret metadata only, and a replay result is the bounded non-secret mutation summary per API-008).",
+  "title": "Stable CLI-local output documents v1 (profile, mutation-replay, and review-family documents)",
+  "description": "Closed registry for the CLI-local success documents that are NOT server contract resources and NOT token output (cli-token-output-v1) and NOT errors (cli-error-v1). These kinds are emitted by cmd/i18nctl itself (P2-011, ADR-0039; review family P4-009 ADR-0058 incl. the fix round): profile management renders cli-profile-list/cli-profile-current/cli-profile-removed, a replayed mutation renders cli-mutation-replay, and the receipt-bound review commands render cli-preview-replay, cli-diff-review, cli-diff-key-review, cli-preview-collection, cli-apply-result, cli-snapshot-refresh, and cli-walk-partial so agents can distinguish a replay from a first execution, a values walk from a keys walk, a landed apply from its post-apply refresh, and a complete walk from a partial one — without parsing headers. Each kind is a closed object discriminated by the kind const; no secret ever appears (profiles carry non-secret metadata only, a replay result is the bounded non-secret mutation summary per API-008, and the review-family documents never carry translation value content beyond the diff details the server itself returned).",
   "oneOf": [
     {"$ref": "#/$defs/profileList"},
     {"$ref": "#/$defs/profileCurrent"},
     {"$ref": "#/$defs/profileRemoved"},
-    {"$ref": "#/$defs/mutationReplay"}
+    {"$ref": "#/$defs/mutationReplay"},
+    {"$ref": "#/$defs/previewReplay"},
+    {"$ref": "#/$defs/diffReview"},
+    {"$ref": "#/$defs/diffKeyReview"},
+    {"$ref": "#/$defs/previewCollection"},
+    {"$ref": "#/$defs/applyResult"},
+    {"$ref": "#/$defs/snapshotRefresh"},
+    {"$ref": "#/$defs/walkPartial"}
   ],
   "$defs": {
     "profile": {
@@ -67,6 +74,146 @@
           "description": "The bounded, non-secret replayed mutation summary (mutation-result-v1 or idempotent-replay-v1 shape per API-008); a replay never returns a reusable secret."
         }
       }
+    },
+    "previewReplay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "replayed", "replay"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-preview-replay"},
+        "replayed": {"const": true},
+        "replay": {
+          "type": "object",
+          "description": "The idempotent-replay-v1 envelope of the replayed preview issuance. A replay never carries the receipt token (receiptRedacted in its summary), so the agent must issue a fresh preview with a fresh key to recover the review session (P4-009, ADR-0058)."
+        }
+      },
+      "description": "The wrapper a replayed preview prints (diff preview, copy-previous preview, exact-replace preview): the agent can distinguish a replay from a first execution without parsing the Idempotency-Replayed header."
+    },
+    "diffReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "receipt", "pages", "items", "nextCursor"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-diff-review"},
+        "receipt": {"type": "string", "pattern": "^r1_[A-Za-z0-9_-]{43}$"},
+        "pages": {"type": "integer", "minimum": 1},
+        "items": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "The collected diff-preview value details (diff-preview-value-page items) across every walked page."
+        },
+        "nextCursor": {
+          "description": "Null at exhaustion (the walk completed); the envelope is only emitted for a completed --all walk."
+        }
+      },
+      "description": "The bounded JSON collection document of a completed `diff review --all` VALUES walk (P4-009 fix round H-1: at most 20000 collected items; a mid-walk failure emits cli-walk-partial instead). Distinct from cli-diff-key-review because the item shapes differ."
+    },
+    "diffKeyReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "receipt", "pages", "items", "nextCursor"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-diff-key-review"},
+        "receipt": {"type": "string", "pattern": "^r1_[A-Za-z0-9_-]{43}$"},
+        "pages": {"type": "integer", "minimum": 1},
+        "items": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "The collected diff-preview key summaries (diff-preview-key-page items) across every walked page."
+        },
+        "nextCursor": {
+          "description": "Null at exhaustion (the walk completed)."
+        }
+      },
+      "description": "The bounded JSON collection document of a completed `diff review --keys --all` walk (P4-009 fix round: distinct kind from the values walk's cli-diff-review because one kind must not cover two item shapes)."
+    },
+    "previewCollection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "flow", "receipt", "expiresAt", "pages", "summary", "details"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-preview-collection"},
+        "flow": {"type": "string", "enum": ["copy-previous", "exact-replace"]},
+        "receipt": {"type": "string", "pattern": "^r1_[A-Za-z0-9_-]{43}$", "description": "The FINAL re-issued receipt of the walk — the capability the apply needs."},
+        "expiresAt": {"type": "string"},
+        "pages": {"type": "integer", "minimum": 1},
+        "summary": {"type": "object", "description": "The first page's change summary (creations/deletions/modifications/unchanged)."},
+        "details": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "The collected diff details across every walked page."
+        },
+        "sourceContentRevision": {"type": "string", "description": "copy-previous only: the declared source content revision."},
+        "targetContentRevision": {"type": "string"},
+        "structureRevision": {"type": "string"},
+        "desiredPayloadHash": {"type": "string", "description": "exact-replace only: the desired-payload hash binding."},
+        "changeSetHash": {"type": "string"}
+      },
+      "description": "The bounded JSON collection document of a completed `copy-previous preview --all` or `exact-replace preview --all` walk (P4-009 fix round H-1: at most 20000 collected details). Each continuation re-POSTs the preview with the cursor, the current receipt, and a fresh ULID key, and the walk adopts each re-issued receipt; the collected document carries the FINAL receipt for the apply."
+    },
+    "applyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "idempotencyKey", "replayed", "result"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-apply-result"},
+        "idempotencyKey": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "The ULID idempotency key the apply was sent with — ALWAYS present (P4-009 fix round H-2/H-3) so an agent can retry an uncertain outcome with the SAME key (API-008 replay)."
+        },
+        "replayed": {"type": "boolean", "description": "True when the server replayed the recorded outcome (Idempotency-Replayed: true)."},
+        "result": {
+          "type": "object",
+          "description": "The mutation-result-v1 envelope (first execution) or idempotent-replay-v1 envelope (replay) exactly as the server returned it, decoded through the full-envelope client structs (P4-009 fix round H-7: changeCounts, revisionVector, changeSetHash, desiredPayloadHash, receiptRedacted, receiptExpiresAt, details are all carried)."
+        }
+      },
+      "description": "The apply result document printed FIRST by `copy-previous apply` and `exact-replace apply` — before any post-apply snapshot refresh is attempted (P4-009 fix round H-2). When --refresh-snapshot is set, a second document (cli-snapshot-refresh) follows on stdout."
+    },
+    "snapshotRefresh": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "status", "file", "format"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-snapshot-refresh"},
+        "status": {"type": "string", "enum": ["updated", "unchanged"]},
+        "file": {"type": "string", "minLength": 1, "description": "The held snapshot file path given via --refresh-snapshot."},
+        "format": {"type": "string", "enum": ["canonical-json", "canonical-ndjson"]},
+        "contentType": {"type": "string", "description": "updated only: the export response content type."},
+        "contentRevision": {"type": "string", "description": "updated only: the post-refresh content revision."},
+        "structureRevision": {"type": "string", "description": "updated only: the post-refresh structure revision."},
+        "etag": {"type": "string", "description": "updated only: the new export ETag."},
+        "bytes": {"type": "integer", "minimum": 0, "description": "updated only: the refreshed snapshot size in bytes."}
+      },
+      "description": "The post-apply snapshot refresh outcome, printed as the SECOND stdout document after cli-apply-result (P4-009 fix round H-2). status unchanged means the conditional GET answered 304 and the held file was left untouched; updated means the file was atomically replaced (unique temp file, 0600, rename). A refresh failure after a landed apply is NOT this document — it is the refresh_failed_after_apply cli-error (exit 12) on stderr with the apply result already on stdout."
+    },
+    "walkPartial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "walk", "receipt", "pages", "items", "walkError"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "kind": {"const": "cli-walk-partial"},
+        "walk": {"type": "string", "enum": ["diff-review-values", "diff-review-keys", "copy-previous", "exact-replace"]},
+        "receipt": {
+          "type": "string",
+          "description": "The latest adopted receipt at the point of failure (empty when the walk failed before any receipt was issued)."
+        },
+        "pages": {"type": "integer", "minimum": 0},
+        "items": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "The items of the pages already walked (loose array: value details, key summaries, or preview details depending on walk)."
+        },
+        "walkError": {"type": "string", "minLength": 1, "maxLength": 512, "description": "The causing error, truncated to fit the envelope bound."}
+      },
+      "description": "The partial document a JSON --all walk emits on a MID-WALK failure (P4-009 fix round H-1): the pages already walked are never silenced. It is printed on stdout BEFORE the causing error renders as the cli-error envelope on stderr with its deterministic non-zero exit code. NDJSON walks instead keep their already-streamed lines durable on stdout (without a trailer) and emit only the stderr error."
     }
   }
 }

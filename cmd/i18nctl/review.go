@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
@@ -13,13 +14,14 @@ import (
 )
 
 // Review commands for i18nctl (P4-009, requirements CLT-003, CLT-004,
-// DFF-004, API-008). Every command maps onto the receipt-bound preview
-// family through the public client package:
+// DFF-004, API-008; fix round 2026-12-24 per .tmp/RULINGS-P4009-FIX.md).
+// Every command maps onto the receipt-bound preview family through the public
+// client package:
 //
 //   i18nctl diff preview --app A --source S --target T [--ns N] [--limit N]
 //       [--order asc|desc] [--idempotency-key ULID]
 //       [--source-content-revision R --target-content-revision R --structure-revision R]
-//                   (PreviewDiff, POST diffs:preview)
+//                   (PreviewDiff, POST diffs:preview — first page only)
 //   i18nctl diff review --app A --source S --target T --receipt R [--ns N]
 //       [--limit N] [--order asc|desc] [--cursor C] [--all] [--keys] [--export]
 //                   (ReviewDiffValues / ReviewDiffKeys / ReviewDiffExport,
@@ -31,7 +33,7 @@ import (
 //   i18nctl copy-previous apply --app A --env E --receipt R
 //       --source-content-revision R --target-content-revision R
 //       --structure-revision R --change-set-hash H [--idempotency-key ULID]
-//       [--refresh-snapshot FILE] [--if-none-match ETAG]
+//       [--refresh-snapshot FILE] [--if-none-match ETAG] [--refresh-format F]
 //                   (ApplyPreviousCopy, POST copy-previous:apply)
 //   i18nctl exact-replace preview --app A --env E (--file PATH | --stdin)
 //       [--format canonical-json|canonical-ndjson] [--limit N] [--order asc|desc]
@@ -39,31 +41,38 @@ import (
 //                   (PreviewExactReplace, POST exact-replace:preview)
 //   i18nctl exact-replace apply --app A --env E --receipt R (--file PATH | --stdin)
 //       [--format canonical-json|canonical-ndjson] [--idempotency-key ULID]
-//       [--refresh-snapshot FILE] [--if-none-match ETAG]
+//       [--refresh-snapshot FILE] [--if-none-match ETAG] [--refresh-format F]
 //                   (ApplyExactReplace, POST exact-replace:apply)
 //
-// Design rulings (recorded in ADR-0058):
+// Design rulings (recorded in ADR-0058 incl. the fix-round section):
 //   - Never bypass review: every apply REQUIRES --receipt, validated against
 //     the ADR-0016 token grammar client-side before any network call; an
 //     apply without a receipt is a usage error (exit 2).
 //   - The declared review basis comes from the three revision flags (all or
 //     none) or — when absent — from a FRESH environments read
-//     (ListEnvironments), mirroring the SPA's freshEnvironments rule: a fresh
-//     review after an apply declares the current basis, never a cached one.
+//     (ListEnvironments), mirroring the SPA's freshEnvironments rule.
 //   - Copy/exact-replace cursor continuations re-POST the preview with the
-//     cursor, the receipt, and a FRESH ULID key (generated when
-//     --idempotency-key is omitted) and adopt the re-issued receipt of each
-//     response; --all follows every continuation automatically and prints the
-//     collected document carrying the FINAL receipt.
-//   - Diff inspection uses the receipt-bound GET review routes (the receipt
-//     is unchanged across pages — the checks are read-only).
+//     cursor, the receipt, and a FRESH ULID key and adopt the re-issued
+//     receipt; diff inspection uses the receipt-bound GET review routes.
+//   - H-1 (fix round): --all walks never buffer unboundedly. NDJSON output
+//     (diff review) STREAMS one page per flush — peak memory is independent
+//     of the total result size — and a mid-walk failure leaves the streamed
+//     pages durable on stdout. JSON collection output is a BOUNDED envelope
+//     (maxCollectedWalkItems); a mid-walk failure emits a cli-walk-partial
+//     document with the pages already walked, then the error on stderr with
+//     a non-zero exit — never silence.
+//   - H-2 (fix round): the apply result document prints FIRST (stdout,
+//     always carrying the ULID key used), THEN the snapshot refresh runs. A
+//     refresh failure after a landed apply answers exit 12
+//     (ExitRefreshFailedAfterApply) with explicit stderr guidance — never
+//     destroys or misattributes a landed apply's output.
+//   - H-3 (fix round): a transport failure during an apply send answers exit
+//     13 (ExitOutcomeUncertain) with the ULID key and same-key-retry
+//     guidance — the outcome is unknown, so the retry must reuse the SAME
+//     key (API-008 replay), never a fresh one.
 //   - Replayed previews print the cli-preview-replay wrapper (a replay never
-//     carries the receipt token — receiptRedacted); replayed applies print
-//     the existing cli-mutation-replay wrapper.
-//   - Post-apply snapshot refresh: --refresh-snapshot FILE performs the
-//     P3-001 conditional GET (If-None-Match when --if-none-match holds an
-//     ETag, unconditional otherwise); 304 prints "unchanged" and leaves the
-//     file untouched, 200 atomically replaces the file and prints "updated".
+//     carries the receipt token); replayed applies print inside the
+//     cli-apply-result wrapper's replayed marker.
 
 // maxExactReplaceInputBytes bounds one exact-replace desired-state input
 // read from a file or stdin at 64 MiB + 1 — the normative wire ceiling
@@ -74,6 +83,15 @@ const maxExactReplaceInputBytes = 64<<20 + 1
 // maxDiffPageSize mirrors the server's registered page-size cap
 // (translations.MaxDiffPageSize).
 const maxDiffPageSize = 1000
+
+// maxCollectedWalkItems is the documented bound of a JSON collection walk
+// (P4-009 fix round H-1): a --all walk in JSON output collects at most this
+// many items into the single output document; beyond it the walk fails with
+// a clear error directing the agent to NDJSON streaming (diff review) or
+// page-by-page --cursor inspection. NDJSON output is unbounded by design
+// (it streams per page). The bound keeps the JSON envelope's peak memory
+// proportional to a documented constant, not to the result size.
+const maxCollectedWalkItems = 20000
 
 // reviewFlags carries the shared flags of the review commands.
 type reviewFlags struct {
@@ -99,6 +117,7 @@ type reviewFlags struct {
 	format           string
 	refreshSnapshot  string
 	ifNoneMatch      string
+	refreshFormat    string
 }
 
 // addBasisFlags registers the three declared-basis revision flags. They are
@@ -109,7 +128,9 @@ func addBasisFlags(command *cobra.Command, flags *reviewFlags) {
 	command.Flags().StringVar(&flags.structureRev, "structure-revision", "", "declared application structure revision (all three basis flags or none; default: fresh read)")
 }
 
-// addPreviewFlags registers the closed preview query flags.
+// addPreviewFlags registers the closed preview query flags shared by the
+// copy-previous and exact-replace preview commands (first page AND cursor
+// continuations — those families paginate ONLY through POST continuations).
 func addPreviewFlags(command *cobra.Command, flags *reviewFlags) {
 	command.Flags().IntVar(&flags.limit, "limit", 0, "page size (0 = server default, max 1000)")
 	command.Flags().StringVar(&flags.order, "order", "", "page order: asc or desc (default: server default asc)")
@@ -130,20 +151,22 @@ func (f *reviewFlags) basisFlagsSet(command *cobra.Command) int {
 }
 
 // validateBasisFlags enforces the all-or-none rule and the registered
-// revision shape client-side.
+// revision shape client-side. Fields are checked in a fixed order (P4-009 fix
+// round quality minor: map iteration named a random invalid field when
+// several were malformed, making stderr nondeterministic across runs).
 func (f *reviewFlags) validateBasisFlags(command *cobra.Command) error {
 	set := f.basisFlagsSet(command)
 	if set != 0 && set != 3 {
 		return usageError(fmt.Errorf("--source-content-revision, --target-content-revision, and --structure-revision must be given together (all three or none)"))
 	}
 	if set == 3 {
-		for name, revision := range map[string]string{
-			"source-content-revision": f.sourceContentRev,
-			"target-content-revision": f.targetContentRev,
-			"structure-revision":      f.structureRev,
+		for _, field := range []struct{ name, value string }{
+			{"source-content-revision", f.sourceContentRev},
+			{"target-content-revision", f.targetContentRev},
+			{"structure-revision", f.structureRev},
 		} {
-			if !client.ValidRevision(revision) {
-				return usageError(fmt.Errorf("--%s must be a decimal revision string of at most 20 bytes", name))
+			if !client.ValidRevision(field.value) {
+				return usageError(fmt.Errorf("--%s must be a decimal revision string of at most 20 bytes", field.name))
 			}
 		}
 	}
@@ -186,6 +209,38 @@ func (f *reviewFlags) requireReceipt() error {
 		return usageError(fmt.Errorf("--receipt must match the r1_ token grammar (^r1_[A-Za-z0-9_-]{43}$)"))
 	}
 	return nil
+}
+
+// validateRefreshFlags enforces the refresh flag pairing (P4-009 fix round ux
+// minor): --if-none-match and --refresh-format are meaningless without
+// --refresh-snapshot and are rejected instead of silently ignored.
+func (f *reviewFlags) validateRefreshFlags(command *cobra.Command) error {
+	if f.refreshSnapshot == "" {
+		if command.Flags().Changed("if-none-match") {
+			return usageError(fmt.Errorf("--if-none-match requires --refresh-snapshot (it is the held ETag for that refresh)"))
+		}
+		if command.Flags().Changed("refresh-format") {
+			return usageError(fmt.Errorf("--refresh-format requires --refresh-snapshot"))
+		}
+	}
+	if _, err := f.refreshExportFormat(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// refreshExportFormat parses --refresh-format onto the client ExportFormat
+// (P4-009 fix round quality minor: the refresh no longer hardcodes the
+// canonical-JSON representation silently).
+func (f *reviewFlags) refreshExportFormat() (client.ExportFormat, error) {
+	switch f.refreshFormat {
+	case "", "canonical-json":
+		return client.ExportFormatCanonicalJSON, nil
+	case "canonical-ndjson":
+		return client.ExportFormatCanonicalNDJSON, nil
+	default:
+		return "", usageError(fmt.Errorf("invalid --refresh-format %q: must be canonical-json or canonical-ndjson", f.refreshFormat))
+	}
 }
 
 // resolveDiffBasis resolves the declared review basis of a diff preview: the
@@ -292,9 +347,6 @@ func newDiffPreviewCommand(deps *commandDeps) *cobra.Command {
 			if err := flags.validateBasisFlags(command); err != nil {
 				return err
 			}
-			if flags.cursor != "" {
-				return usageError(fmt.Errorf("diff preview issues the first page only; inspect further pages with 'i18nctl diff review --cursor'"))
-			}
 			apiClient, err := deps.buildClient(command)
 			if err != nil {
 				return err
@@ -313,7 +365,7 @@ func newDiffPreviewCommand(deps *commandDeps) *cobra.Command {
 				NamespaceSlug:         flags.namespace,
 			}, flags.previewQuery(command), client.PreviewOptions{IdempotencyKey: flags.idempotencyKey})
 			if err != nil {
-				return err
+				return reviewErrorGuidance(err)
 			}
 			return deps.writePreviewResult(result)
 		},
@@ -322,7 +374,13 @@ func newDiffPreviewCommand(deps *commandDeps) *cobra.Command {
 	command.Flags().StringVar(&flags.source, "source", "", "source environment slug (required)")
 	command.Flags().StringVar(&flags.target, "target", "", "target environment slug (required)")
 	command.Flags().StringVar(&flags.namespace, "ns", "", "namespace slug filter (omit for the whole-application diff)")
-	addPreviewFlags(command, &flags)
+	// P4-009 fix round ux minor: diff preview issues the FIRST page only, so
+	// it registers no --cursor/--receipt flags at all (the diff family
+	// paginates through 'diff review'; a silently-dropped --receipt was a
+	// help-truthfulness defect). cobra rejects those flags as unknown.
+	command.Flags().IntVar(&flags.limit, "limit", 0, "page size (0 = server default, max 1000)")
+	command.Flags().StringVar(&flags.order, "order", "", "page order: asc or desc (default: server default asc)")
+	command.Flags().StringVar(&flags.idempotencyKey, "idempotency-key", "", "API-008 ULID idempotency key (generated when omitted)")
 	addBasisFlags(command, &flags)
 	_ = command.MarkFlagRequired("app")
 	_ = command.MarkFlagRequired("source")
@@ -340,7 +398,8 @@ func newDiffReviewCommand(deps *commandDeps) *cobra.Command {
 		Example: `  # One page of value-level details:
   i18nctl diff review --app shop --source dev --target prod --receipt r1_...
 
-  # Every page of value details as NDJSON (one detail per line + cursor trailer):
+  # Every page of value details as NDJSON (streamed per page; one detail per
+  # line plus a final cursor trailer):
   i18nctl diff review --app shop --source dev --target prod --receipt r1_... --all --output ndjson
 
   # The key summaries or the full export document:
@@ -400,7 +459,7 @@ func newDiffReviewCommand(deps *commandDeps) *cobra.Command {
 				}
 				document, err := apiClient.ReviewDiffExport(ctx, flags.app, query, flags.receipt)
 				if err != nil {
-					return err
+					return reviewErrorGuidance(err)
 				}
 				return deps.out.writeJSON(document)
 			case flags.keys:
@@ -416,7 +475,7 @@ func newDiffReviewCommand(deps *commandDeps) *cobra.Command {
 	command.Flags().StringVar(&flags.namespace, "ns", "", "namespace slug filter (omit for the whole-application review)")
 	command.Flags().BoolVar(&flags.keys, "keys", false, "inspect the key-level summaries instead of the value details")
 	command.Flags().BoolVar(&flags.exportDoc, "export", false, "load the receipt-bound full export document")
-	command.Flags().BoolVar(&flags.all, "all", false, "follow cursor pagination until exhaustion")
+	command.Flags().BoolVar(&flags.all, "all", false, "follow cursor pagination until exhaustion (NDJSON streams per page; JSON collects up to the documented cap)")
 	command.Flags().IntVar(&flags.limit, "limit", 0, "page size (0 = server default, max 1000)")
 	command.Flags().StringVar(&flags.order, "order", "", "page order: asc or desc (default: server default asc)")
 	command.Flags().StringVar(&flags.cursor, "cursor", "", "opaque continuation cursor from a previous response")
@@ -429,45 +488,52 @@ func newDiffReviewCommand(deps *commandDeps) *cobra.Command {
 }
 
 // runDiffReviewValues runs the value-details inspection of a diff review
-// session, following cursors automatically when --all is set.
+// session. NDJSON output STREAMS per page (H-1); JSON output collects up to
+// the documented cap with a partial document on mid-walk failure.
 func (d *commandDeps) runDiffReviewValues(ctx context.Context, apiClient *client.Client, flags *reviewFlags, query client.ReviewQuery) error {
 	if !flags.all {
 		page, err := apiClient.ReviewDiffValues(ctx, flags.app, query, flags.receipt)
 		if err != nil {
-			return err
+			return reviewErrorGuidance(err)
 		}
 		if d.out.format == outputNDJSON {
-			return client.WriteDetailNDJSON(d.out.stdout, page.Items, page.NextCursor)
+			stream := client.NewDetailNDJSONWriter(d.out.stdout)
+			if err := stream.WritePage(page.Items); err != nil {
+				return err
+			}
+			return stream.WriteTrailer(page.NextCursor)
 		}
 		return d.out.writeJSON(page)
 	}
-	// --all: walk every page, collecting the details. The receipt is
-	// unchanged across pages (the review checks are read-only).
-	var all []client.DiffDetail
+	if d.out.format == outputNDJSON {
+		return d.streamDiffReviewValuesAll(ctx, apiClient, flags, query)
+	}
+	return d.collectDiffReviewValuesAll(ctx, apiClient, flags, query)
+}
+
+// streamDiffReviewValuesAll walks every value page, streaming each page's
+// details as NDJSON lines with a per-page flush (H-1: peak memory is
+// independent of the total result size, and a mid-walk failure leaves the
+// streamed pages durable on stdout — the error then goes to stderr with a
+// non-zero exit, never silence). A complete stream ends with exactly one
+// cursor trailer (nil cursor at exhaustion); an incomplete stream is
+// signaled by the non-zero exit and the stderr error envelope.
+func (d *commandDeps) streamDiffReviewValuesAll(ctx context.Context, apiClient *client.Client, flags *reviewFlags, query client.ReviewQuery) error {
+	stream := client.NewDetailNDJSONWriter(d.out.stdout)
 	seen := map[string]bool{}
 	cursor := query.Cursor
-	pages := 0
 	for {
 		pageQuery := query
 		pageQuery.Cursor = cursor
 		page, err := apiClient.ReviewDiffValues(ctx, flags.app, pageQuery, flags.receipt)
 		if err != nil {
+			return reviewErrorGuidance(err)
+		}
+		if err := stream.WritePage(page.Items); err != nil {
 			return err
 		}
-		pages++
-		all = append(all, page.Items...)
 		if page.NextCursor == nil || *page.NextCursor == "" {
-			if d.out.format == outputNDJSON {
-				return client.WriteDetailNDJSON(d.out.stdout, all, nil)
-			}
-			return d.out.writeJSON(map[string]any{
-				"schemaVersion": 1,
-				"kind":          "cli-diff-review",
-				"receipt":       flags.receipt,
-				"pages":         pages,
-				"items":         all,
-				"nextCursor":    nil,
-			})
+			return stream.WriteTrailer(nil)
 		}
 		if seen[*page.NextCursor] {
 			return client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil)
@@ -477,29 +543,27 @@ func (d *commandDeps) runDiffReviewValues(ctx context.Context, apiClient *client
 	}
 }
 
-// runDiffReviewKeys runs the key-summaries inspection of a diff review
-// session, following cursors automatically when --all is set.
-func (d *commandDeps) runDiffReviewKeys(ctx context.Context, apiClient *client.Client, flags *reviewFlags, query client.ReviewQuery) error {
-	if !flags.all {
-		page, err := apiClient.ReviewDiffKeys(ctx, flags.app, query, flags.receipt)
-		if err != nil {
-			return err
-		}
-		return d.out.writeJSON(page)
-	}
-	var all []client.ReviewKeySummary
+// collectDiffReviewValuesAll walks every value page into the bounded JSON
+// collection envelope (H-1). A mid-walk failure emits a cli-walk-partial
+// document carrying the pages already walked, then returns the causing error
+// (stderr envelope + non-zero exit) — never silence.
+func (d *commandDeps) collectDiffReviewValuesAll(ctx context.Context, apiClient *client.Client, flags *reviewFlags, query client.ReviewQuery) error {
+	all := []client.DiffDetail{}
 	seen := map[string]bool{}
 	cursor := query.Cursor
 	pages := 0
 	for {
 		pageQuery := query
 		pageQuery.Cursor = cursor
-		page, err := apiClient.ReviewDiffKeys(ctx, flags.app, pageQuery, flags.receipt)
+		page, err := apiClient.ReviewDiffValues(ctx, flags.app, pageQuery, flags.receipt)
 		if err != nil {
-			return err
+			return d.walkFailure("diff-review-values", flags.receipt, pages, all, reviewErrorGuidance(err))
 		}
 		pages++
 		all = append(all, page.Items...)
+		if err := walkCapError(len(all)); err != nil {
+			return d.walkFailure("diff-review-values", flags.receipt, pages, all, err)
+		}
 		if page.NextCursor == nil || *page.NextCursor == "" {
 			return d.out.writeJSON(map[string]any{
 				"schemaVersion": 1,
@@ -511,11 +575,99 @@ func (d *commandDeps) runDiffReviewKeys(ctx context.Context, apiClient *client.C
 			})
 		}
 		if seen[*page.NextCursor] {
-			return client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil)
+			return d.walkFailure("diff-review-values", flags.receipt, pages, all,
+				client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil))
 		}
 		seen[*page.NextCursor] = true
 		cursor = *page.NextCursor
 	}
+}
+
+// runDiffReviewKeys runs the key-summaries inspection of a diff review
+// session (JSON only — NDJSON is rejected on --keys). The collection document
+// kind is cli-diff-key-review, distinct from the values walk's cli-diff-review
+// (P4-009 fix round ux minor: one kind no longer covers two item shapes).
+func (d *commandDeps) runDiffReviewKeys(ctx context.Context, apiClient *client.Client, flags *reviewFlags, query client.ReviewQuery) error {
+	if !flags.all {
+		page, err := apiClient.ReviewDiffKeys(ctx, flags.app, query, flags.receipt)
+		if err != nil {
+			return reviewErrorGuidance(err)
+		}
+		return d.out.writeJSON(page)
+	}
+	all := []client.ReviewKeySummary{}
+	seen := map[string]bool{}
+	cursor := query.Cursor
+	pages := 0
+	for {
+		pageQuery := query
+		pageQuery.Cursor = cursor
+		page, err := apiClient.ReviewDiffKeys(ctx, flags.app, pageQuery, flags.receipt)
+		if err != nil {
+			return d.walkFailure("diff-review-keys", flags.receipt, pages, all, reviewErrorGuidance(err))
+		}
+		pages++
+		all = append(all, page.Items...)
+		if err := walkCapError(len(all)); err != nil {
+			return d.walkFailure("diff-review-keys", flags.receipt, pages, all, err)
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			return d.out.writeJSON(map[string]any{
+				"schemaVersion": 1,
+				"kind":          "cli-diff-key-review",
+				"receipt":       flags.receipt,
+				"pages":         pages,
+				"items":         all,
+				"nextCursor":    nil,
+			})
+		}
+		if seen[*page.NextCursor] {
+			return d.walkFailure("diff-review-keys", flags.receipt, pages, all,
+				client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil))
+		}
+		seen[*page.NextCursor] = true
+		cursor = *page.NextCursor
+	}
+}
+
+// walkCapError returns the documented error when a JSON collection walk
+// exceeds the bounded envelope cap (H-1).
+func walkCapError(count int) error {
+	if count > maxCollectedWalkItems {
+		return client.NewLocalError(client.CodeLocalInvalidArgument,
+			fmt.Sprintf("the walk collected %d items, exceeding the %d-item JSON collection cap; re-run with --output ndjson (diff review) or inspect page by page with --cursor", count, maxCollectedWalkItems), nil)
+	}
+	return nil
+}
+
+// walkFailure emits the cli-walk-partial document carrying the pages already
+// walked (H-1: a mid-walk failure is never silent) and returns the causing
+// error, which the root command renders as the stderr cli-error envelope with
+// its deterministic non-zero exit code.
+func (d *commandDeps) walkFailure(walk, receipt string, pages int, items any, cause error) error {
+	doc := map[string]any{
+		"schemaVersion": 1,
+		"kind":          "cli-walk-partial",
+		"walk":          walk,
+		"receipt":       receipt,
+		"pages":         pages,
+		"items":         items,
+		"walkError":     truncateRunes(cause.Error(), 400),
+	}
+	if err := d.out.writeJSON(doc); err != nil {
+		return err
+	}
+	return cause
+}
+
+// truncateRunes truncates s to at most n runes (the cli-error-v1 schema bounds
+// message lengths; truncation must not split a UTF-8 encoding).
+func truncateRunes(s string, n int) string {
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n]) + "…"
 }
 
 // newCopyPreviousCommand builds the "copy-previous" parent command with its
@@ -586,7 +738,7 @@ func newCopyPreviousPreviewCommand(deps *commandDeps) *cobra.Command {
 					Receipt:        flags.receipt,
 				})
 				if err != nil {
-					return err
+					return reviewErrorGuidance(err)
 				}
 				return deps.writePreviewResult(result)
 			}
@@ -595,7 +747,7 @@ func newCopyPreviousPreviewCommand(deps *commandDeps) *cobra.Command {
 	}
 	command.Flags().StringVar(&flags.app, "app", "", "application slug (required)")
 	command.Flags().StringVar(&flags.environment, "env", "", "target environment slug (required; the source is its immediate predecessor)")
-	command.Flags().BoolVar(&flags.all, "all", false, "follow every cursor continuation automatically and print the collected document")
+	command.Flags().BoolVar(&flags.all, "all", false, "follow every cursor continuation automatically and print the collected document (bounded JSON envelope)")
 	addPreviewFlags(command, &flags)
 	addBasisFlags(command, &flags)
 	_ = command.MarkFlagRequired("app")
@@ -608,14 +760,17 @@ func newCopyPreviousPreviewCommand(deps *commandDeps) *cobra.Command {
 // (generated per page — reusing the issuance key would be a payload-mismatch
 // 409 because the query differs), and adopts the re-issued receipt of each
 // response. The collected document carries the FINAL receipt for the apply.
+// The walk is a bounded JSON collection (H-1); a mid-walk failure emits a
+// cli-walk-partial document with the latest receipt, then the error.
 func (d *commandDeps) runCopyPreviewAll(ctx context.Context, apiClient *client.Client, flags *reviewFlags, body client.CopyPreviewRequest, command *cobra.Command) error {
 	query := flags.previewQuery(command)
 	receipt := flags.receipt
-	var all []client.DiffDetail
+	all := []client.DiffDetail{}
 	var first *client.PreviewDocument
 	seen := map[string]bool{}
 	cursor := query.Cursor
 	pages := 0
+	latestExpiresAt := ""
 	for {
 		pageQuery := query
 		pageQuery.Cursor = cursor
@@ -627,10 +782,14 @@ func (d *commandDeps) runCopyPreviewAll(ctx context.Context, apiClient *client.C
 		}
 		result, err := apiClient.PreviewPreviousCopy(ctx, flags.app, flags.environment, body, pageQuery, client.PreviewOptions{IdempotencyKey: key, Receipt: receipt})
 		if err != nil {
-			return err
+			return d.walkFailure("copy-previous", receipt, pages, all, reviewErrorGuidance(err))
 		}
 		if result.Replayed || result.Document == nil {
-			return client.NewLocalError(client.CodeLocalInvalidResponse, "a preview replay carries no receipt token; issue a fresh preview with a fresh key to continue the walk", nil)
+			// P4-009 fix round ux minor: a mid-walk replay is a burned key,
+			// not a server error — classify it as a usage failure (exit 2)
+			// with restart guidance instead of invalid_response (exit 10).
+			return d.walkFailure("copy-previous", receipt, pages, all,
+				client.NewLocalError(client.CodeLocalInvalidArgument, "the idempotency key was already used (the server replayed instead of issuing a page, and a replay carries no receipt token); restart the walk with a fresh --idempotency-key", nil))
 		}
 		document := result.Document
 		if first == nil {
@@ -639,13 +798,17 @@ func (d *commandDeps) runCopyPreviewAll(ctx context.Context, apiClient *client.C
 		pages++
 		all = append(all, document.Details...)
 		receipt = document.Receipt
+		latestExpiresAt = document.ExpiresAt
+		if err := walkCapError(len(all)); err != nil {
+			return d.walkFailure("copy-previous", receipt, pages, all, err)
+		}
 		if document.NextCursor == nil || *document.NextCursor == "" {
 			return d.out.writeJSON(map[string]any{
 				"schemaVersion":         1,
 				"kind":                  "cli-preview-collection",
 				"flow":                  "copy-previous",
 				"receipt":               receipt,
-				"expiresAt":             document.ExpiresAt,
+				"expiresAt":             latestExpiresAt,
 				"pages":                 pages,
 				"summary":               first.Summary,
 				"details":               all,
@@ -656,7 +819,8 @@ func (d *commandDeps) runCopyPreviewAll(ctx context.Context, apiClient *client.C
 			})
 		}
 		if seen[*document.NextCursor] {
-			return client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil)
+			return d.walkFailure("copy-previous", receipt, pages, all,
+				client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil))
 		}
 		seen[*document.NextCursor] = true
 		cursor = *document.NextCursor
@@ -674,7 +838,8 @@ func newCopyPreviousApplyCommand(deps *commandDeps) *cobra.Command {
     --source-content-revision 3 --target-content-revision 5 \
     --structure-revision 2 --change-set-hash sha256:...
 
-  # Apply and refresh the held snapshot afterwards (304 = unchanged, 200 = updated):
+  # Apply and refresh the held snapshot afterwards; the apply result prints
+  # FIRST (with the ULID key), then the refresh outcome as a second document:
   i18nctl copy-previous apply --app shop --env prod --receipt r1_... \
     --source-content-revision 3 --target-content-revision 5 \
     --structure-revision 2 --change-set-hash sha256:... \
@@ -689,13 +854,18 @@ func newCopyPreviousApplyCommand(deps *commandDeps) *cobra.Command {
 			if err := flags.requireReceipt(); err != nil {
 				return err
 			}
-			for name, revision := range map[string]string{
-				"source-content-revision": flags.sourceContentRev,
-				"target-content-revision": flags.targetContentRev,
-				"structure-revision":      flags.structureRev,
+			if err := flags.validateRefreshFlags(command); err != nil {
+				return err
+			}
+			// Fixed-order validation (P4-009 fix round quality minor:
+			// deterministic stderr across runs).
+			for _, field := range []struct{ name, value string }{
+				{"source-content-revision", flags.sourceContentRev},
+				{"target-content-revision", flags.targetContentRev},
+				{"structure-revision", flags.structureRev},
 			} {
-				if !client.ValidRevision(revision) {
-					return usageError(fmt.Errorf("--%s is required and must be a decimal revision string of at most 20 bytes (copy it from the preview output)", name))
+				if !client.ValidRevision(field.value) {
+					return usageError(fmt.Errorf("--%s is required and must be a decimal revision string of at most 20 bytes (copy it from the preview output)", field.name))
 				}
 			}
 			if !client.ValidSha256Digest(flags.changeSetHash) {
@@ -706,16 +876,35 @@ func newCopyPreviousApplyCommand(deps *commandDeps) *cobra.Command {
 				return err
 			}
 			ctx := command.Context()
+			// H-3: resolve the ULID key BEFORE the send so every error path
+			// can echo it (an uncertain-outcome retry must name the key to
+			// reuse; a key minted inside the send is unrecoverable).
+			key, err := apiClient.ResolveIdempotencyKey(flags.idempotencyKey)
+			if err != nil {
+				return err
+			}
 			result, replayed, err := apiClient.ApplyPreviousCopy(ctx, flags.app, flags.environment, client.CopyApplyRequest{
 				SourceContentRevision: flags.sourceContentRev,
 				TargetContentRevision: flags.targetContentRev,
 				StructureRevision:     flags.structureRev,
 				ChangeSetHash:         flags.changeSetHash,
-			}, client.ApplyOptions{Receipt: flags.receipt, IdempotencyKey: flags.idempotencyKey})
+			}, client.ApplyOptions{Receipt: flags.receipt, IdempotencyKey: key})
 			if err != nil {
-				return applyGuidance(err)
+				return applySendError(key, err)
 			}
-			return deps.writeApplyResult(result, replayed, &flags, apiClient, ctx, flags.environment)
+			// H-2: print the apply result FIRST (always carrying the ULID
+			// key), THEN attempt the snapshot refresh.
+			if err := deps.writeApplyResult(result, replayed, key); err != nil {
+				return err
+			}
+			if flags.refreshSnapshot == "" {
+				return nil
+			}
+			refreshDoc, err := deps.refreshSnapshot(ctx, apiClient, &flags, flags.environment)
+			if err != nil {
+				return refreshFailedError(key, err)
+			}
+			return deps.out.writeJSON(refreshDoc)
 		},
 	}
 	command.Flags().StringVar(&flags.app, "app", "", "application slug (required)")
@@ -725,7 +914,7 @@ func newCopyPreviousApplyCommand(deps *commandDeps) *cobra.Command {
 	command.Flags().StringVar(&flags.targetContentRev, "target-content-revision", "", "target content revision from the preview output (required)")
 	command.Flags().StringVar(&flags.structureRev, "structure-revision", "", "structure revision from the preview output (required)")
 	command.Flags().StringVar(&flags.changeSetHash, "change-set-hash", "", "change-set hash from the preview output (required)")
-	command.Flags().StringVar(&flags.idempotencyKey, "idempotency-key", "", "API-008 ULID idempotency key (generated when omitted)")
+	command.Flags().StringVar(&flags.idempotencyKey, "idempotency-key", "", "API-008 ULID idempotency key (generated when omitted; echo it on every retry of an uncertain outcome)")
 	addRefreshFlags(command, &flags)
 	_ = command.MarkFlagRequired("app")
 	_ = command.MarkFlagRequired("env")
@@ -837,7 +1026,7 @@ func newExactReplacePreviewCommand(deps *commandDeps) *cobra.Command {
 					Receipt:        flags.receipt,
 				})
 				if err != nil {
-					return err
+					return reviewErrorGuidance(err)
 				}
 				return deps.writePreviewResult(result)
 			}
@@ -849,7 +1038,7 @@ func newExactReplacePreviewCommand(deps *commandDeps) *cobra.Command {
 	command.Flags().StringVar(&flags.file, "file", "", "read the complete canonical desired-state payload from this file")
 	command.Flags().BoolVar(&flags.stdin, "stdin", false, "read the complete canonical desired-state payload from stdin")
 	command.Flags().StringVar(&flags.format, "format", "canonical-json", "payload format: canonical-json or canonical-ndjson")
-	command.Flags().BoolVar(&flags.all, "all", false, "follow every cursor continuation automatically and print the collected document")
+	command.Flags().BoolVar(&flags.all, "all", false, "follow every cursor continuation automatically and print the collected document (bounded JSON envelope)")
 	addPreviewFlags(command, &flags)
 	_ = command.MarkFlagRequired("app")
 	_ = command.MarkFlagRequired("env")
@@ -859,15 +1048,17 @@ func newExactReplacePreviewCommand(deps *commandDeps) *cobra.Command {
 // runExactReplacePreviewAll walks every exact-replace continuation
 // automatically, re-sending the EXACT same desired-state bytes with the
 // cursor, the current receipt, and a fresh ULID key per page, adopting the
-// re-issued receipt of each response.
+// re-issued receipt of each response. Bounded JSON collection (H-1) with a
+// cli-walk-partial document on mid-walk failure.
 func (d *commandDeps) runExactReplacePreviewAll(ctx context.Context, apiClient *client.Client, flags *reviewFlags, body []byte, contentType string, command *cobra.Command) error {
 	query := flags.previewQuery(command)
 	receipt := flags.receipt
-	var all []client.DiffDetail
+	all := []client.DiffDetail{}
 	var first *client.PreviewDocument
 	seen := map[string]bool{}
 	cursor := query.Cursor
 	pages := 0
+	latestExpiresAt := ""
 	for {
 		pageQuery := query
 		pageQuery.Cursor = cursor
@@ -877,10 +1068,11 @@ func (d *commandDeps) runExactReplacePreviewAll(ctx context.Context, apiClient *
 		}
 		result, err := apiClient.PreviewExactReplace(ctx, flags.app, flags.environment, body, contentType, pageQuery, client.PreviewOptions{IdempotencyKey: key, Receipt: receipt})
 		if err != nil {
-			return err
+			return d.walkFailure("exact-replace", receipt, pages, all, reviewErrorGuidance(err))
 		}
 		if result.Replayed || result.Document == nil {
-			return client.NewLocalError(client.CodeLocalInvalidResponse, "a preview replay carries no receipt token; issue a fresh preview with a fresh key to continue the walk", nil)
+			return d.walkFailure("exact-replace", receipt, pages, all,
+				client.NewLocalError(client.CodeLocalInvalidArgument, "the idempotency key was already used (the server replayed instead of issuing a page, and a replay carries no receipt token); restart the walk with a fresh --idempotency-key", nil))
 		}
 		document := result.Document
 		if first == nil {
@@ -889,13 +1081,17 @@ func (d *commandDeps) runExactReplacePreviewAll(ctx context.Context, apiClient *
 		pages++
 		all = append(all, document.Details...)
 		receipt = document.Receipt
+		latestExpiresAt = document.ExpiresAt
+		if err := walkCapError(len(all)); err != nil {
+			return d.walkFailure("exact-replace", receipt, pages, all, err)
+		}
 		if document.NextCursor == nil || *document.NextCursor == "" {
 			return d.out.writeJSON(map[string]any{
 				"schemaVersion":         1,
 				"kind":                  "cli-preview-collection",
 				"flow":                  "exact-replace",
 				"receipt":               receipt,
-				"expiresAt":             document.ExpiresAt,
+				"expiresAt":             latestExpiresAt,
 				"pages":                 pages,
 				"summary":               first.Summary,
 				"details":               all,
@@ -906,7 +1102,8 @@ func (d *commandDeps) runExactReplacePreviewAll(ctx context.Context, apiClient *
 			})
 		}
 		if seen[*document.NextCursor] {
-			return client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil)
+			return d.walkFailure("exact-replace", receipt, pages, all,
+				client.NewLocalError(client.CodeLocalInvalidResponse, "the server returned a repeated pagination cursor", nil))
 		}
 		seen[*document.NextCursor] = true
 		cursor = *document.NextCursor
@@ -922,7 +1119,8 @@ func newExactReplaceApplyCommand(deps *commandDeps) *cobra.Command {
 		Example: `  # Apply the reviewed desired state (the SAME bytes the preview was issued over):
   i18nctl exact-replace apply --app shop --env prod --receipt r1_... --file desired.json
 
-  # Apply from stdin and refresh the held snapshot afterwards:
+  # Apply from stdin and refresh the held snapshot afterwards (the apply
+  # result prints first, then the refresh outcome):
   i18nctl exact-replace apply --app shop --env prod --receipt r1_... --stdin \
     --refresh-snapshot snapshot.json --if-none-match '"v1-..."' < desired.json`,
 		RunE: func(command *cobra.Command, _ []string) error {
@@ -935,6 +1133,9 @@ func newExactReplaceApplyCommand(deps *commandDeps) *cobra.Command {
 			if err := flags.requireReceipt(); err != nil {
 				return err
 			}
+			if err := flags.validateRefreshFlags(command); err != nil {
+				return err
+			}
 			body, contentType, err := readDesiredStateInput(command, &flags)
 			if err != nil {
 				return err
@@ -944,11 +1145,25 @@ func newExactReplaceApplyCommand(deps *commandDeps) *cobra.Command {
 				return err
 			}
 			ctx := command.Context()
-			result, replayed, err := apiClient.ApplyExactReplace(ctx, flags.app, flags.environment, body, contentType, client.ApplyOptions{Receipt: flags.receipt, IdempotencyKey: flags.idempotencyKey})
+			key, err := apiClient.ResolveIdempotencyKey(flags.idempotencyKey)
 			if err != nil {
-				return applyGuidance(err)
+				return err
 			}
-			return deps.writeApplyResult(result, replayed, &flags, apiClient, ctx, flags.environment)
+			result, replayed, err := apiClient.ApplyExactReplace(ctx, flags.app, flags.environment, body, contentType, client.ApplyOptions{Receipt: flags.receipt, IdempotencyKey: key})
+			if err != nil {
+				return applySendError(key, err)
+			}
+			if err := deps.writeApplyResult(result, replayed, key); err != nil {
+				return err
+			}
+			if flags.refreshSnapshot == "" {
+				return nil
+			}
+			refreshDoc, err := deps.refreshSnapshot(ctx, apiClient, &flags, flags.environment)
+			if err != nil {
+				return refreshFailedError(key, err)
+			}
+			return deps.out.writeJSON(refreshDoc)
 		},
 	}
 	command.Flags().StringVar(&flags.app, "app", "", "application slug (required)")
@@ -957,7 +1172,7 @@ func newExactReplaceApplyCommand(deps *commandDeps) *cobra.Command {
 	command.Flags().StringVar(&flags.file, "file", "", "read the complete canonical desired-state payload from this file (the exact preview bytes)")
 	command.Flags().BoolVar(&flags.stdin, "stdin", false, "read the complete canonical desired-state payload from stdin (the exact preview bytes)")
 	command.Flags().StringVar(&flags.format, "format", "canonical-json", "payload format: canonical-json or canonical-ndjson")
-	command.Flags().StringVar(&flags.idempotencyKey, "idempotency-key", "", "API-008 ULID idempotency key (generated when omitted)")
+	command.Flags().StringVar(&flags.idempotencyKey, "idempotency-key", "", "API-008 ULID idempotency key (generated when omitted; echo it on every retry of an uncertain outcome)")
 	addRefreshFlags(command, &flags)
 	_ = command.MarkFlagRequired("app")
 	_ = command.MarkFlagRequired("env")
@@ -967,8 +1182,9 @@ func newExactReplaceApplyCommand(deps *commandDeps) *cobra.Command {
 
 // addRefreshFlags registers the post-apply snapshot refresh flags.
 func addRefreshFlags(command *cobra.Command, flags *reviewFlags) {
-	command.Flags().StringVar(&flags.refreshSnapshot, "refresh-snapshot", "", "after a successful apply, refresh this held snapshot file through the P3-001 conditional GET")
-	command.Flags().StringVar(&flags.ifNoneMatch, "if-none-match", "", "the held snapshot ETag for the conditional refresh (If-None-Match); omit for an unconditional GET")
+	command.Flags().StringVar(&flags.refreshSnapshot, "refresh-snapshot", "", "after a successful apply, refresh this held snapshot file through the P3-001 conditional GET (the apply result prints first, then the refresh outcome)")
+	command.Flags().StringVar(&flags.ifNoneMatch, "if-none-match", "", "the held snapshot ETag for the conditional refresh (If-None-Match); omit for an unconditional GET (requires --refresh-snapshot)")
+	command.Flags().StringVar(&flags.refreshFormat, "refresh-format", "canonical-json", "snapshot representation for the refresh: canonical-json or canonical-ndjson (requires --refresh-snapshot)")
 }
 
 // writePreviewResult renders one classified preview outcome. A first
@@ -988,22 +1204,66 @@ func (d *commandDeps) writePreviewResult(result *client.PreviewResult) error {
 	return d.out.writeJSON(result.Document)
 }
 
-// applyGuidance augments an apply failure with the recovery guidance the
-// agent needs, preserving the error's classification and deterministic exit
-// code (WithMessage keeps status, code, and replayed marker):
+// isTransportError reports whether err is a transport failure (no HTTP
+// response received) — the uncertain-outcome class of H-3.
+func isTransportError(err error) bool {
+	var clientErr *client.Error
+	if errors.As(err, &clientErr) {
+		return clientErr.Code == client.CodeLocalNetworkError
+	}
+	return false
+}
+
+// applySendError classifies one apply-send failure (P4-009 fix round H-2/H-3):
+// a transport failure means the outcome is UNKNOWN (the apply may have
+// landed) — exit 13 with the ULID key and same-key-retry guidance; any other
+// failure keeps its classification with recovery guidance appended.
+func applySendError(key string, err error) error {
+	if isTransportError(err) {
+		return &client.Error{
+			Code:      client.CodeLocalOutcomeUncertain,
+			Message:   fmt.Sprintf("apply outcome unknown — retry with the SAME --idempotency-key %s; the server replays the original result if the apply landed (API-008); do not use a fresh key", key),
+			Retryable: true,
+		}
+	}
+	return reviewErrorGuidance(err)
+}
+
+// refreshFailedError builds the H-2 error for a snapshot-refresh failure
+// AFTER the apply landed (its result document is already on stdout): exit 12
+// with the ULID key and explicit retry-the-refresh guidance — never
+// misattribute a landed apply as failed.
+func refreshFailedError(key string, err error) error {
+	reason := "unknown error"
+	var clientErr *client.Error
+	if errors.As(err, &clientErr) && clientErr.Message != "" {
+		reason = clientErr.Message
+	} else if err != nil {
+		reason = err.Error()
+	}
+	return &client.Error{
+		Code:    client.CodeLocalRefreshFailedAfterApply,
+		Message: truncateRunes(fmt.Sprintf("apply succeeded (key %s); snapshot refresh failed: %s — retry the refresh, do NOT re-apply with a fresh key", key, reason), 500),
+	}
+}
+
+// reviewErrorGuidance augments a review-family failure with the recovery
+// guidance the agent needs, preserving the error's classification and
+// deterministic exit code (WithMessage keeps status, code, and replayed
+// marker). Applied on preview AND apply commands (P4-009 fix round ux minor):
 //   - 409 receipt_stale / receipt_expired / receipt_hash_mismatch /
 //     revision_conflict → the only resolution is a fresh preview;
 //   - 409 idempotency_payload_mismatch → the key was used with a different
 //     payload; retry the original request or use a fresh key;
 //   - 410 idempotency_key_expired → the key record expired; generate a fresh
 //     ULID (the receipt may still be valid).
-func applyGuidance(err error) error {
+func reviewErrorGuidance(err error) error {
 	var clientErr *client.Error
 	if !errors.As(err, &clientErr) {
 		return err
 	}
 	switch clientErr.Code {
-	case "receipt_stale", "receipt_expired", "receipt_hash_mismatch", client.CodeRevisionConflict:
+	case client.CodeReceiptStale, client.CodeReceiptExpired, client.CodeReceiptHashMismatch, client.CodeRevisionConflict:
 		return clientErr.WithMessage(clientErr.Message + "; request a fresh preview (the review basis or receipt no longer matches the current state)")
 	case client.CodeIdempotencyPayloadMismatch:
 		return clientErr.WithMessage(clientErr.Message + "; the idempotency key was already used with a different payload — retry the original request or generate a fresh ULID key")
@@ -1013,69 +1273,80 @@ func applyGuidance(err error) error {
 	return err
 }
 
-// writeApplyResult renders one classified apply outcome, optionally followed
-// by the post-apply snapshot refresh. Without --refresh-snapshot the apply
-// result prints exactly like every other mutation (the mutation-result
-// envelope or the cli-mutation-replay wrapper). With --refresh-snapshot the
-// single output document wraps both: the apply result and the refresh
-// outcome (304 = unchanged, 200 = updated and the file atomically replaced).
-func (d *commandDeps) writeApplyResult(result any, replayed bool, flags *reviewFlags, apiClient *client.Client, ctx context.Context, environment string) error {
-	if flags.refreshSnapshot == "" {
-		return d.writeMutationResult(result, replayed)
-	}
-	refresh, err := d.refreshSnapshot(ctx, apiClient, flags, environment)
-	if err != nil {
-		return err
-	}
-	var applyDocument any
-	if replayed {
-		applyDocument = map[string]any{
-			"schemaVersion": 1,
-			"kind":          "cli-mutation-replay",
-			"replayed":      true,
-			"result":        result,
-		}
-	} else {
-		applyDocument = result
-	}
+// writeApplyResult renders one classified apply outcome as the
+// cli-apply-result document — ALWAYS carrying the ULID key used (H-2), so an
+// agent can retry an uncertain outcome with the same key. It prints BEFORE
+// any post-apply snapshot refresh is attempted; the refresh outcome prints as
+// a separate cli-snapshot-refresh document afterwards.
+func (d *commandDeps) writeApplyResult(result any, replayed bool, key string) error {
 	return d.out.writeJSON(map[string]any{
-		"schemaVersion":   1,
-		"kind":            "cli-apply-with-refresh",
-		"apply":           applyDocument,
-		"snapshotRefresh": refresh,
+		"schemaVersion":  1,
+		"kind":           "cli-apply-result",
+		"idempotencyKey": key,
+		"replayed":       replayed,
+		"result":         result,
 	})
 }
 
 // refreshSnapshot performs the post-apply authorized snapshot refresh: the
 // P3-001 conditional GET on the environment export with the held ETag
 // (If-None-Match) when --if-none-match is set, an unconditional GET
-// otherwise. A 304 leaves the file untouched and reports "unchanged"; a 200
-// atomically replaces the file and reports "updated" with the new revision
-// vector.
+// otherwise, in the --refresh-format representation. A 304 leaves the file
+// untouched and reports "unchanged"; a 200 atomically replaces the file
+// (unique temp file in the same directory, 0600, rename, cleanup on failure
+// — P4-009 fix round spec minor) and reports "updated" with the new revision
+// vector. The returned document is printed by the caller AFTER the apply
+// result document.
 func (d *commandDeps) refreshSnapshot(ctx context.Context, apiClient *client.Client, flags *reviewFlags, environment string) (map[string]any, error) {
-	result, err := apiClient.ExportEnvironmentConditional(ctx, flags.app, environment, client.ExportFormatCanonicalJSON, flags.ifNoneMatch)
+	format, err := flags.refreshExportFormat()
+	if err != nil {
+		return nil, err
+	}
+	result, err := apiClient.ExportEnvironmentConditional(ctx, flags.app, environment, format, flags.ifNoneMatch)
 	if err != nil {
 		return nil, err
 	}
 	if result.NotModified {
 		return map[string]any{
-			"status": "unchanged",
-			"file":   flags.refreshSnapshot,
+			"schemaVersion": 1,
+			"kind":          "cli-snapshot-refresh",
+			"status":        "unchanged",
+			"file":          flags.refreshSnapshot,
+			"format":        string(format),
 		}, nil
 	}
-	// Atomic replace: write a temporary file in the same directory and
-	// rename, so a reader never observes a partial snapshot.
-	temporary := flags.refreshSnapshot + ".tmp"
-	if err := os.WriteFile(temporary, result.Result.Body, 0o600); err != nil {
+	// Atomic replace: a UNIQUE temp file in the same directory (concurrent
+	// runs cannot collide), explicit 0600, rename, and cleanup on any
+	// failure — no stale <file>.tmp litter from crashed runs.
+	dir := filepath.Dir(flags.refreshSnapshot)
+	base := filepath.Base(flags.refreshSnapshot)
+	temp, err := os.CreateTemp(dir, base+".tmp-*")
+	if err != nil {
+		return nil, client.NewLocalError(client.CodeLocalInternalError, "could not create the refreshed snapshot temp file", err)
+	}
+	tempName := temp.Name()
+	defer func() { _ = os.Remove(tempName) }()
+	if err := temp.Chmod(0o600); err != nil {
+		_ = temp.Close()
+		return nil, client.NewLocalError(client.CodeLocalInternalError, "could not set the refreshed snapshot temp file permissions", err)
+	}
+	if _, err := temp.Write(result.Result.Body); err != nil {
+		_ = temp.Close()
 		return nil, client.NewLocalError(client.CodeLocalInternalError, "could not write the refreshed snapshot file", err)
 	}
-	if err := os.Rename(temporary, flags.refreshSnapshot); err != nil {
-		_ = os.Remove(temporary)
+	if err := temp.Close(); err != nil {
+		return nil, client.NewLocalError(client.CodeLocalInternalError, "could not close the refreshed snapshot file", err)
+	}
+	if err := os.Rename(tempName, flags.refreshSnapshot); err != nil {
 		return nil, client.NewLocalError(client.CodeLocalInternalError, "could not replace the snapshot file", err)
 	}
 	return map[string]any{
+		"schemaVersion":     1,
+		"kind":              "cli-snapshot-refresh",
 		"status":            "updated",
 		"file":              flags.refreshSnapshot,
+		"format":            string(format),
+		"contentType":       result.Result.ContentType,
 		"contentRevision":   result.Result.ContentRevision,
 		"structureRevision": result.Result.StructureRevision,
 		"etag":              result.Result.ETag,

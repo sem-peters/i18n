@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -422,50 +421,25 @@ func environmentsPath(application string) string {
 	return "/v1/applications/" + url.PathEscape(application) + "/environments"
 }
 
-// doReview executes one authenticated request of the review family and
-// returns the response and its bounded body. It mirrors do but accepts an
-// explicit Content-Type (the preview/apply routes negotiate different media
-// types) and the X-I18N-Receipt header, and bounds the body by
-// maxPreviewResponseBytes.
+// doReview executes one authenticated request of the review family through
+// the shared execute transport path (P4-009 fix round quality minor). It
+// exists as a named wrapper so the review-family call sites read uniformly:
+// canonical Accept, the caller's Content-Type when a body is present, the
+// Idempotency-Key and X-I18N-Receipt headers, and the 256 MiB review-response
+// bound (preview documents carry one details page; the full review export can
+// legitimately be large).
 func (c *Client) doReview(ctx context.Context, method, path string, query url.Values, body []byte, contentType, idempotencyKey, receipt string) (*http.Response, []byte, error) {
-	endpoint := c.baseURL + path
-	if len(query) > 0 {
-		endpoint += "?" + query.Encode()
-	}
-	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
-	if err != nil {
-		return nil, nil, NewLocalError(CodeLocalInvalidArgument, "could not build the request", err)
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	req.Header.Set("Accept", CanonicalJSONMediaType)
-	if body != nil {
-		req.Header.Set("Content-Type", contentType)
-	}
-	if idempotencyKey != "" {
-		req.Header.Set("Idempotency-Key", idempotencyKey)
-	}
-	if receipt != "" {
-		req.Header.Set("X-I18N-Receipt", receipt)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, nil, NewLocalError(CodeLocalNetworkError, "the request failed; check the server URL and network", err)
-	}
-	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxPreviewResponseBytes+1))
-	if err != nil {
-		return nil, nil, NewLocalError(CodeLocalNetworkError, "could not read the server response", err)
-	}
-	if len(responseBody) > maxPreviewResponseBytes {
-		return nil, nil, NewLocalError(CodeLocalInvalidResponse, "the server response exceeds the client size bound", nil)
-	}
-	return resp, responseBody, nil
+	return c.execute(ctx, requestSpec{
+		method:         method,
+		path:           path,
+		query:          query,
+		body:           body,
+		contentType:    contentType,
+		accept:         CanonicalJSONMediaType,
+		idempotencyKey: idempotencyKey,
+		receipt:        receipt,
+		responseBound:  maxPreviewResponseBytes,
+	})
 }
 
 // classifyPreviewResponse classifies one preview issuance response into the
@@ -524,17 +498,31 @@ func classifyPreviewResponse(resp *http.Response, body []byte) (*PreviewResult, 
 	return nil, decodeErrorEnvelope(resp.StatusCode, body)
 }
 
+// ResolveIdempotencyKey returns the caller-supplied key after strict
+// validation, or generates a fresh canonical ULID when the caller did not
+// supply one. It is the exported form of nextIdempotencyKey so a command
+// layer can resolve the key BEFORE sending the request and echo it on every
+// error path (P4-009 fix round H-3: an uncertain-outcome apply retry must
+// name the key to reuse; a key minted inside the send is unrecoverable on
+// failure).
+func (c *Client) ResolveIdempotencyKey(supplied string) (string, error) {
+	return c.nextIdempotencyKey(supplied)
+}
+
 // validatePreviewBasis validates the declared review-basis revisions of one
 // preview request client-side (the registered revision shape), so a malformed
-// declaration fails as a usage error before any network call.
+// declaration fails as a usage error before any network call. The fields are
+// checked in a fixed order (P4-009 fix round quality minor: the former map
+// iteration named a random invalid field when several were malformed, making
+// the stderr message nondeterministic across runs).
 func validatePreviewBasis(sourceContentRevision, targetContentRevision, structureRevision string) error {
-	for name, revision := range map[string]string{
-		"sourceContentRevision": sourceContentRevision,
-		"targetContentRevision": targetContentRevision,
-		"structureRevision":     structureRevision,
+	for _, field := range []struct{ name, value string }{
+		{"sourceContentRevision", sourceContentRevision},
+		{"targetContentRevision", targetContentRevision},
+		{"structureRevision", structureRevision},
 	} {
-		if !ValidRevision(revision) {
-			return NewLocalError(CodeLocalInvalidArgument, fmt.Sprintf("the %s must be a decimal revision string of at most 20 bytes", name), nil)
+		if !ValidRevision(field.value) {
+			return NewLocalError(CodeLocalInvalidArgument, fmt.Sprintf("the %s must be a decimal revision string of at most 20 bytes", field.name), nil)
 		}
 	}
 	return nil
@@ -835,34 +823,22 @@ func (c *Client) ApplyExactReplace(ctx context.Context, application, environment
 // conditional GET (P3-001, CLT-003): If-None-Match carries the held ETag — a
 // 304 means the snapshot is unchanged (NotModified true, Result nil), a 200
 // carries the fresh snapshot to replace the local one. An empty ifNoneMatch
-// performs an unconditional GET. Export reads never touch API-008.
+// performs an unconditional GET. Export reads never touch API-008. The
+// transport runs through the shared execute path (P4-009 fix round quality
+// minor).
 func (c *Client) ExportEnvironmentConditional(ctx context.Context, application, environment string, format ExportFormat, ifNoneMatch string) (*ConditionalExportResult, error) {
 	if format != ExportFormatCanonicalJSON && format != ExportFormatCanonicalNDJSON {
 		return nil, NewLocalError(CodeLocalInvalidArgument, "the environment export format must be canonical-json or canonical-ndjson", nil)
 	}
-	endpoint := c.baseURL + exportPath(application, environment)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	resp, body, err := c.execute(ctx, requestSpec{
+		method:        http.MethodGet,
+		path:          exportPath(application, environment),
+		accept:        format.acceptHeader(),
+		ifNoneMatch:   ifNoneMatch,
+		responseBound: maxExportResponseBytes,
+	})
 	if err != nil {
-		return nil, NewLocalError(CodeLocalInvalidArgument, "could not build the export request", err)
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	req.Header.Set("Accept", format.acceptHeader())
-	if ifNoneMatch != "" {
-		req.Header.Set("If-None-Match", ifNoneMatch)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, NewLocalError(CodeLocalNetworkError, "the request failed; check the server URL and network", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxExportResponseBytes+1))
-	if err != nil {
-		return nil, NewLocalError(CodeLocalNetworkError, "could not read the server response", err)
-	}
-	if len(body) > maxExportResponseBytes {
-		return nil, NewLocalError(CodeLocalInvalidResponse, "the server response exceeds the client size bound", nil)
+		return nil, err
 	}
 	if resp.StatusCode == http.StatusNotModified {
 		return &ConditionalExportResult{NotModified: true}, nil
@@ -887,6 +863,15 @@ func (c *Client) ExportEnvironmentConditional(ctx context.Context, application, 
 // declares the current basis instead of a stale one (DFF-004: a stale
 // declaration is a recorded 409 revision_conflict). The route requires any
 // application access (AUTH-009 anti-enumeration answers 404 without it).
+//
+// Pagination (P4-009 fix round ux minor, latent hazard made loud): the
+// mounted handler today rejects any query parameter and always answers the
+// complete list with nextCursor null (internal/api/structureapi/
+// handler.go handleListEnvironments), so this method sends no query and
+// reads one page. If that route ever paginates, silently reading page 1
+// would mis-resolve the review basis (a false local 404 or a wrong
+// predecessor) — so a non-null nextCursor now FAILS CLOSED with an
+// invalid_response error instead of being ignored.
 func (c *Client) ListEnvironments(ctx context.Context, application string) ([]EnvironmentResource, error) {
 	resp, body, err := c.doReview(ctx, http.MethodGet, environmentsPath(application), nil, nil, "", "", "")
 	if err != nil {
@@ -905,6 +890,9 @@ func (c *Client) ListEnvironments(ctx context.Context, application string) ([]En
 	var page environmentListPage
 	if err := json.Unmarshal(body, &page); err != nil {
 		return nil, NewLocalError(CodeLocalInvalidResponse, "the server returned an unparseable environments list", err)
+	}
+	if page.NextCursor != nil && *page.NextCursor != "" {
+		return nil, NewLocalError(CodeLocalInvalidResponse, "the environments list returned a pagination cursor this client does not follow; refusing to resolve a review basis from a partial list", nil)
 	}
 	return page.Items, nil
 }

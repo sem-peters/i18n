@@ -1,10 +1,8 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/url"
 )
@@ -127,30 +125,17 @@ func namespaceLocaleExportPath(application, environment, namespace, locale strin
 // limit (internal/snapshotfile.DefaultMaxFileBytes, docs/contract/
 // defaults-v1.json) — which is larger than the 32 MiB maxResponseBytes bound
 // for single-resource reads because a complete-environment snapshot can
-// legitimately exceed 32 MiB.
+// legitimately exceed 32 MiB. The transport itself runs through the shared
+// execute path (P4-009 fix round quality minor).
 func (c *Client) doExport(ctx context.Context, path, accept string) (*ExportResult, error) {
-	endpoint := c.baseURL + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	resp, body, err := c.execute(ctx, requestSpec{
+		method:        http.MethodGet,
+		path:          path,
+		accept:        accept,
+		responseBound: maxExportResponseBytes,
+	})
 	if err != nil {
-		return nil, NewLocalError(CodeLocalInvalidArgument, "could not build the export request", err)
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, NewLocalError(CodeLocalNetworkError, "the request failed; check the server URL and network", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxExportResponseBytes+1))
-	if err != nil {
-		return nil, NewLocalError(CodeLocalNetworkError, "could not read the server response", err)
-	}
-	if len(body) > maxExportResponseBytes {
-		return nil, NewLocalError(CodeLocalInvalidResponse, "the server response exceeds the client size bound", nil)
+		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, decodeErrorEnvelope(resp.StatusCode, body)
@@ -237,28 +222,17 @@ func (c *Client) BulkUpsert(ctx context.Context, application, environment string
 	if err != nil {
 		return nil, false, err
 	}
-	endpoint := c.baseURL + bulkUpsertPath(application, environment)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	resp, responseBody, err := c.execute(ctx, requestSpec{
+		method:         http.MethodPost,
+		path:           bulkUpsertPath(application, environment),
+		body:           body,
+		contentType:    contentType,
+		accept:         CanonicalJSONMediaType,
+		idempotencyKey: idempotencyKey,
+		responseBound:  maxResponseBytes,
+	})
 	if err != nil {
-		return nil, false, NewLocalError(CodeLocalInvalidArgument, "could not build the bulk upsert request", err)
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	req.Header.Set("Accept", CanonicalJSONMediaType)
-	req.Header.Set("Content-Type", contentType)
-	req.Header.Set("Idempotency-Key", idempotencyKey)
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, false, NewLocalError(CodeLocalNetworkError, "the request failed; check the server URL and network", err)
-	}
-	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil {
-		return nil, false, NewLocalError(CodeLocalNetworkError, "could not read the server response", err)
-	}
-	if len(responseBody) > maxResponseBytes {
-		return nil, false, NewLocalError(CodeLocalInvalidResponse, "the server response exceeds the client size bound", nil)
+		return nil, false, err
 	}
 	return ClassifyMutationResponse(resp, responseBody)
 }

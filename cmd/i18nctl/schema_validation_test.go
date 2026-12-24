@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/sempeters/i18n/api/client"
 )
 
 // Round-2 NEW-m5: automated validation of the documents i18nctl actually emits
@@ -261,6 +266,27 @@ func validateEmittedDocument(t *testing.T, schema *schemaDoc, docName string, ra
 	}
 }
 
+// splitJSONStream splits consecutive JSON documents (P4-009 fix round H-2: an
+// apply with --refresh-snapshot prints two) preserving each document's raw
+// bytes for schema validation.
+func splitJSONStream(t *testing.T, raw string) [][]byte {
+	t.Helper()
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	var documents [][]byte
+	for {
+		var message json.RawMessage
+		err := decoder.Decode(&message)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stdout is not a JSON document stream: %v\n%s", err, raw)
+		}
+		documents = append(documents, message)
+	}
+	return documents
+}
+
 // TestEmittedDocumentsValidateAgainstPublishedSchemas emits each stable CLI
 // document type through the real command handlers and validates the bytes
 // against the published contract schemas (round-2 NEW-m5).
@@ -380,5 +406,158 @@ func TestEmittedDocumentsValidateAgainstPublishedSchemas(t *testing.T) {
 		if len(stderr) != 0 {
 			validateEmittedDocument(t, errorSchema, "cli-error(relayed)", []byte(stderr))
 		}
+	})
+
+	// --- P4-009 fix round H-5b: every NEW review-family wrapper kind is
+	// emitted through the real handlers and validated against the published
+	// cli-output-v1 schema (the kinds published in the fix round). ---
+
+	// cli-preview-replay: a replayed diff preview.
+	t.Run("cli-preview-replay", func(t *testing.T) {
+		mux := newReviewMockMux(t)
+		mux.previewDocument = `{"schemaVersion":1,"kind":"idempotent-replay","operation":"previewDiff","originalStatus":200,"summary":{"resourceType":"diff","resourceId":"diff/acme/dev/prod","state":"previewed","changeSetHash":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","receiptRedacted":true,"receiptExpiresAt":"2026-01-01T00:15:00.000Z"},"record":{"idempotencyKey":"01ARZ3NDEKTSV4RRFFQ69G5FAV","payloadHash":"sha256:abc","completedAt":"2026-01-01T00:00:00Z","expiresAt":"2027-01-01T00:00:00Z"},"resultExpired":false}`
+		mux.previewHeaders = map[string]string{"Idempotency-Replayed": "true"}
+		deps, _, _ := depsWithServer(t, mux.server.URL)
+		stdout, _, code := executeWithExitCode(deps, []string{"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--source-content-revision", "3", "--target-content-revision", "5", "--structure-revision", "2", "--idempotency-key", "01ARZ3NDEKTSV4RRFFQ69G5FAV"})
+		if code != 0 {
+			t.Fatalf("diff preview replay exit = %d", code)
+		}
+		validateEmittedDocument(t, outputSchema, "cli-preview-replay", []byte(stdout))
+	})
+
+	// cli-diff-review: a completed values --all walk (JSON collection).
+	t.Run("cli-diff-review", func(t *testing.T) {
+		mux := newReviewMockMux(t)
+		deps, _, _ := depsWithServer(t, mux.server.URL)
+		stdout, _, code := executeWithExitCode(deps, []string{"diff", "review", "--app", "acme", "--source", "dev", "--target", "prod", "--receipt", goldenReceipt, "--all"})
+		if code != 0 {
+			t.Fatalf("diff review --all exit = %d", code)
+		}
+		validateEmittedDocument(t, outputSchema, "cli-diff-review", []byte(stdout))
+	})
+
+	// cli-diff-key-review: a completed keys --all walk (distinct kind).
+	t.Run("cli-diff-key-review", func(t *testing.T) {
+		mux := newReviewMockMux(t)
+		mux.reviewPageDocument = goldenKeyPageDocument
+		deps, _, _ := depsWithServer(t, mux.server.URL)
+		stdout, _, code := executeWithExitCode(deps, []string{"diff", "review", "--app", "acme", "--source", "dev", "--target", "prod", "--receipt", goldenReceipt, "--keys", "--all"})
+		if code != 0 {
+			t.Fatalf("diff review --keys --all exit = %d", code)
+		}
+		validateEmittedDocument(t, outputSchema, "cli-diff-key-review", []byte(stdout))
+	})
+
+	// cli-preview-collection: a completed copy-previous --all walk.
+	t.Run("cli-preview-collection", func(t *testing.T) {
+		mock := copyWalkServer(t, 2, 0, 0, false)
+		deps, _, _ := depsWithServer(t, mock.server.URL)
+		stdout, _, code := executeWithExitCode(deps, []string{"copy-previous", "preview", "--app", "acme", "--env", "prod", "--all"})
+		if code != 0 {
+			t.Fatalf("copy-previous preview --all exit = %d", code)
+		}
+		validateEmittedDocument(t, outputSchema, "cli-preview-collection(copy)", []byte(stdout))
+	})
+
+	// cli-preview-collection (exact-replace flow).
+	t.Run("cli-preview-collection exact-replace", func(t *testing.T) {
+		mock := exactWalkServer(t, 2, 0, 0, false)
+		deps, _, _ := depsWithServer(t, mock.server.URL)
+		payload := `{"schemaVersion":1,"kind":"desired-state"}`
+		root := newRootCommandWithDeps("test", deps)
+		root.SetOut(deps.out.stdout)
+		root.SetErr(deps.out.stderr)
+		root.SetArgs([]string{"exact-replace", "preview", "--app", "acme", "--env", "prod", "--stdin", "--all"})
+		root.SetIn(strings.NewReader(payload))
+		if err := root.Execute(); err != nil {
+			t.Fatalf("exact-replace preview --all: %v", err)
+		}
+		var stdout string
+		if buffer, ok := deps.out.stdout.(*bytes.Buffer); ok {
+			stdout = buffer.String()
+		}
+		validateEmittedDocument(t, outputSchema, "cli-preview-collection(exact)", []byte(stdout))
+	})
+
+	// cli-apply-result + cli-snapshot-refresh: an apply with --refresh-snapshot
+	// prints TWO consecutive documents; both must validate.
+	t.Run("cli-apply-result + cli-snapshot-refresh", func(t *testing.T) {
+		mux := newReviewMockMux(t)
+		mux.exportBody = `{"schemaVersion":1,"kind":"snapshot","fresh":true}`
+		deps, _, _ := depsWithServer(t, mux.server.URL)
+		dir := t.TempDir()
+		snapshotFile := filepath.Join(dir, "snapshot.json")
+		if err := os.WriteFile(snapshotFile, []byte(`{"held":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, code := executeWithExitCode(deps, copyApplyArgs("--refresh-snapshot", snapshotFile, "--if-none-match", `"v1-deadbeef"`))
+		if code != 0 {
+			t.Fatalf("copy apply with refresh exit = %d", code)
+		}
+		documents := splitJSONStream(t, stdout)
+		if len(documents) != 2 {
+			t.Fatalf("stdout documents = %d, want 2", len(documents))
+		}
+		validateEmittedDocument(t, outputSchema, "cli-apply-result", documents[0])
+		validateEmittedDocument(t, outputSchema, "cli-snapshot-refresh(updated)", documents[1])
+	})
+
+	// cli-snapshot-refresh unchanged (304).
+	t.Run("cli-snapshot-refresh unchanged", func(t *testing.T) {
+		mux := newReviewMockMux(t)
+		mux.exportStatus = 304
+		deps, _, _ := depsWithServer(t, mux.server.URL)
+		dir := t.TempDir()
+		snapshotFile := filepath.Join(dir, "snapshot.json")
+		if err := os.WriteFile(snapshotFile, []byte(`{"held":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, code := executeWithExitCode(deps, copyApplyArgs("--refresh-snapshot", snapshotFile))
+		if code != 0 {
+			t.Fatalf("copy apply with 304 refresh exit = %d", code)
+		}
+		documents := splitJSONStream(t, stdout)
+		if len(documents) != 2 {
+			t.Fatalf("stdout documents = %d, want 2", len(documents))
+		}
+		validateEmittedDocument(t, outputSchema, "cli-snapshot-refresh(unchanged)", documents[1])
+	})
+
+	// cli-walk-partial: a mid-walk failure emits the partial document.
+	t.Run("cli-walk-partial", func(t *testing.T) {
+		mock := diffWalkServer(t, false, 3, 2, 2, false)
+		deps, _, _ := depsWithServer(t, mock.server.URL)
+		stdout, _, code := executeWithExitCode(deps, []string{"diff", "review", "--app", "acme", "--source", "dev", "--target", "prod", "--receipt", goldenReceipt, "--all"})
+		if code == 0 {
+			t.Fatal("the scripted mid-walk failure returned exit 0")
+		}
+		validateEmittedDocument(t, outputSchema, "cli-walk-partial", []byte(stdout))
+	})
+
+	// cli-error-v1 with the two NEW cli-local codes (H-2 exit 12, H-3 exit 13).
+	t.Run("cli-error outcome_uncertain", func(t *testing.T) {
+		deps, _, _ := depsWithServer(t, closedServerURL(t))
+		_, stderr, code := executeWithExitCode(deps, copyApplyArgs())
+		if code != client.ExitOutcomeUncertain {
+			t.Fatalf("exit = %d, want %d", code, client.ExitOutcomeUncertain)
+		}
+		validateEmittedDocument(t, errorSchema, "cli-error(outcome_uncertain)", []byte(stderr))
+	})
+	t.Run("cli-error refresh_failed_after_apply", func(t *testing.T) {
+		mux := newReviewMockMux(t)
+		mux.exportStatus = 500
+		mux.exportHeaders = map[string]string{"Content-Type": "application/vnd.i18n.error+json; schema=1"}
+		mux.exportBody = walkErrorBody
+		deps, _, _ := depsWithServer(t, mux.server.URL)
+		dir := t.TempDir()
+		snapshotFile := filepath.Join(dir, "snapshot.json")
+		if err := os.WriteFile(snapshotFile, []byte(`{"held":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := executeWithExitCode(deps, copyApplyArgs("--refresh-snapshot", snapshotFile))
+		if code != client.ExitRefreshFailedAfterApply {
+			t.Fatalf("exit = %d, want %d", code, client.ExitRefreshFailedAfterApply)
+		}
+		validateEmittedDocument(t, errorSchema, "cli-error(refresh_failed_after_apply)", []byte(stderr))
 	})
 }

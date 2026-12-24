@@ -127,6 +127,13 @@ func cliApplyReplayOriginalResult(t *testing.T, ctx *Context) {
 		t.Errorf("replay envelope = %+v, want operation applyPreviousCopy originalStatus 200", replayEnvelope)
 	}
 
+	// H-4 execution counter: the durable outbox environment-replaced event
+	// count proves the mirror landed EXACTLY ONCE — a second execution would
+	// append a second event (a value equality cannot show this).
+	if count := session.env.fixture.countEnvironmentReplaced(t, app); count != 1 {
+		t.Errorf("environment-replaced events after first apply + replay = %d, want exactly 1 (the replay re-executed nothing)", count)
+	}
+
 	// No re-execution: the mirror landed exactly once (the target content
 	// revision advanced exactly once by the apply).
 	if value, found := session.env.getValue(t, "prod", "app", "greeting", "en"); !found || value != "Hello" {
@@ -140,11 +147,31 @@ func cliApplyReplayOriginalResult(t *testing.T, ctx *Context) {
 	if prod == nil {
 		t.Fatal("prod environment not found after the apply")
 	}
-	if prod.ContentRevision != session.document.TargetContentRevision {
-		// The apply advanced the revision exactly once from the preview's
-		// bound target revision; a re-execution would have advanced it
-		// again (or failed on the consumed receipt).
-		t.Logf("post-apply target content revision = %s (bound %s)", prod.ContentRevision, session.document.TargetContentRevision)
+	// The apply advanced the target content revision exactly once from the
+	// preview's bound target revision; a re-execution would have advanced it
+	// again (or failed on the consumed receipt). The revision after the
+	// replay must equal the revision the first apply produced — captured by
+	// re-reading after a SECOND same-key replay below.
+	revisionAfterReplay := prod.ContentRevision
+	if revisionAfterReplay == session.document.TargetContentRevision {
+		t.Errorf("post-apply target content revision = %q, want it advanced past the bound %q (the apply landed)", revisionAfterReplay, session.document.TargetContentRevision)
+	}
+	// One more same-key replay changes neither the event count nor the
+	// revision — the counter and the revision are both execution counters.
+	if _, replayed, err := session.env.apiClient.ApplyPreviousCopy(bg, app, "prod", session.applyBody, client.ApplyOptions{
+		Receipt: session.document.Receipt, IdempotencyKey: key,
+	}); err != nil || !replayed {
+		t.Errorf("third apply: replayed = %t err = %v, want a clean replay", replayed, err)
+	}
+	if count := session.env.fixture.countEnvironmentReplaced(t, app); count != 1 {
+		t.Errorf("environment-replaced events after a second replay = %d, want still exactly 1", count)
+	}
+	environments, err = session.env.apiClient.ListEnvironments(bg, app)
+	if err != nil {
+		t.Fatalf("ListEnvironments after second replay: %v", err)
+	}
+	if prod := client.FindEnvironment(environments, "prod"); prod == nil || prod.ContentRevision != revisionAfterReplay {
+		t.Errorf("target content revision after a second replay = %+v, want unchanged %q", prod, revisionAfterReplay)
 	}
 }
 
@@ -180,6 +207,11 @@ func cliApplyPayloadMismatch409(t *testing.T, ctx *Context) {
 	}
 	if clientErr.ExitCode() != client.ExitConflict {
 		t.Errorf("payload-mismatch exit code = %d, want %d", clientErr.ExitCode(), client.ExitConflict)
+	}
+	// H-4 execution counter: the mismatched apply never executed — the
+	// durable event count stays at the one the first apply appended.
+	if count := session.env.fixture.countEnvironmentReplaced(t, app); count != 1 {
+		t.Errorf("environment-replaced events after the payload-mismatch 409 = %d, want still exactly 1 (the rejected apply executed nothing)", count)
 	}
 }
 
@@ -242,6 +274,13 @@ func cliApplyExpiredKey410(t *testing.T, ctx *Context) {
 		t.Errorf("at-expiry exit code = %d, want %d", clientErr.ExitCode(), client.ExitGone)
 	}
 
+	// H-4 execution counter: exactly one execution across the whole expiry
+	// boundary — the first apply appended one event, the just-before-expiry
+	// replay and the at-expiry 410 appended none.
+	if count := session.env.fixture.countEnvironmentReplaced(t, app); count != 1 {
+		t.Errorf("environment-replaced events across the expiry boundary = %d, want exactly 1 (no re-execution at any leg)", count)
+	}
+
 	// No re-execution: the stored value is untouched.
 	if value, found := session.env.getValue(t, "prod", "app", "greeting", "en"); !found || value != "Hello" {
 		t.Errorf("prod greeting/en after expiry = %q (found %t), want Hello (no re-execution)", value, found)
@@ -271,11 +310,16 @@ func cliApplyReceiptExpiry409(t *testing.T, ctx *Context) {
 	if !errors.As(err, &clientErr) {
 		t.Fatalf("expired-receipt apply err = %v, want a classified *client.Error", err)
 	}
-	if clientErr.Status != 409 || clientErr.Code != "receipt_expired" {
-		t.Errorf("expired receipt = status %d code %q, want 409 receipt_expired", clientErr.Status, clientErr.Code)
+	if clientErr.Status != 409 || clientErr.Code != client.CodeReceiptExpired {
+		t.Errorf("expired receipt = status %d code %q, want 409 %q", clientErr.Status, clientErr.Code, client.CodeReceiptExpired)
 	}
 	if clientErr.ExitCode() != client.ExitConflict {
 		t.Errorf("expired-receipt exit code = %d, want %d", clientErr.ExitCode(), client.ExitConflict)
+	}
+	// H-4 execution counter: the expired-receipt apply executed nothing — no
+	// environment-replaced event was ever appended on this stream.
+	if count := session.env.fixture.countEnvironmentReplaced(t, app); count != 0 {
+		t.Errorf("environment-replaced events after the expired-receipt 409 = %d, want 0 (nothing was applied)", count)
 	}
 	// Nothing was applied: prod still holds its pre-apply value.
 	if value, found := session.env.getValue(t, "prod", "app", "greeting", "en"); !found || value != "Hi" {
@@ -337,6 +381,13 @@ func cliApplyConcurrentSingleFlight(t *testing.T, ctx *Context) {
 	}
 	if replays != callers-1 {
 		t.Errorf("replays = %d, want %d", replays, callers-1)
+	}
+
+	// H-4 execution counter: N concurrent applies carrying one key appended
+	// EXACTLY ONE durable environment-replaced event — the single-flight
+	// execution counter a second mirror execution would increment.
+	if count := session.env.fixture.countEnvironmentReplaced(t, app); count != 1 {
+		t.Errorf("environment-replaced events after %d concurrent applies = %d, want exactly 1 (single-flight)", callers, count)
 	}
 
 	// No re-execution: the mirror landed exactly once.

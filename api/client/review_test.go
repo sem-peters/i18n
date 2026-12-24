@@ -856,3 +856,303 @@ func TestValidReceiptToken(t *testing.T) {
 		t.Error("ValidSha256Digest grammar misbehaved")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// P4-009 fix round client tests (.tmp/RULINGS-P4009-FIX.md).
+// ---------------------------------------------------------------------------
+
+// TestApplyPreviousCopyFullShapeWireRoundTrip is the H-7 wire test: a canned
+// mutation-result carrying EVERY registered envelope field must round-trip
+// through the client structs into the re-encoded output — dropping any field
+// from the structs fails this test. The field set is verified against
+// docs/contract/schemas/mutation-result-v1.schema.json (result) and
+// idempotent-replay-v1.schema.json (summary), and against the server builders
+// (internal/translations/copy_apply.go buildCopyApplySummary,
+// exact_replace_apply.go buildExactReplaceApplySummary, receipts.go
+// buildPreviewSummary).
+func TestApplyPreviousCopyFullShapeWireRoundTrip(t *testing.T) {
+	fullShape := `{"schemaVersion":1,"kind":"mutation-result","operation":"applyPreviousCopy","result":{"resourceType":"environment","resourceId":"acme/dev/prod","state":"replaced","changeCounts":{"createdKeys":1,"modifiedKeys":2,"deletedKeys":3,"createdValues":4,"modifiedValues":5,"deletedValues":6,"missingValues":7},"revisionVector":{"contentRevision":"6","structureRevision":"2","exportStructureHash":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"},"secretRedacted":true,"receiptExpiresAt":"2026-01-01T00:15:00.000Z","desiredPayloadHash":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","changeSetHash":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"},"idempotency":{"idempotencyKey":"01ARZ3NDEKTSV4RRFFQ69G5FAV","payloadHash":"sha256:abc","replayed":false,"completedAt":"2026-01-01T00:00:00Z","expiresAt":"2027-01-01T00:00:00Z"},"resultExpired":false}`
+	server, _ := reviewMockServer(t, 200, fullShape, map[string]string{
+		"Content-Type":         "application/vnd.i18n.canonical+json; schema=1",
+		"Idempotency-Replayed": "false",
+	})
+	apiClient := newReviewTestClient(t, server.URL)
+	result, replayed, err := apiClient.ApplyPreviousCopy(context.Background(), "acme", "prod", CopyApplyRequest{
+		SourceContentRevision: "3",
+		TargetContentRevision: "5",
+		StructureRevision:     "2",
+		ChangeSetHash:         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}, ApplyOptions{Receipt: validTestReceipt(), IdempotencyKey: "01ARZ3NDEKTSV4RRFFQ69G5FAV"})
+	if err != nil {
+		t.Fatalf("ApplyPreviousCopy: %v", err)
+	}
+	if replayed {
+		t.Error("replayed = true, want false")
+	}
+	envelope, ok := result.(*MutationResultEnvelope)
+	if !ok {
+		t.Fatalf("result type = %T, want *MutationResultEnvelope", result)
+	}
+	summary := envelope.Result
+	// Every registered field must be carried (H-7).
+	if summary.ResourceType != "environment" {
+		t.Errorf("ResourceType = %q", summary.ResourceType)
+	}
+	if summary.ResourceID != "acme/dev/prod" {
+		t.Errorf("ResourceID = %q", summary.ResourceID)
+	}
+	if summary.State != "replaced" {
+		t.Errorf("State = %q", summary.State)
+	}
+	if summary.ChangeCounts == nil || summary.ChangeCounts.CreatedKeys != 1 || summary.ChangeCounts.ModifiedKeys != 2 ||
+		summary.ChangeCounts.DeletedKeys != 3 || summary.ChangeCounts.CreatedValues != 4 ||
+		summary.ChangeCounts.ModifiedValues != 5 || summary.ChangeCounts.DeletedValues != 6 ||
+		summary.ChangeCounts.MissingValues != 7 {
+		t.Errorf("ChangeCounts = %+v, want all seven registered counts carried", summary.ChangeCounts)
+	}
+	if summary.RevisionVector == nil || summary.RevisionVector.ContentRevision != "6" ||
+		summary.RevisionVector.StructureRevision != "2" ||
+		summary.RevisionVector.ExportStructureHash != "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" {
+		t.Errorf("RevisionVector = %+v, want the full registered revision vector", summary.RevisionVector)
+	}
+	if !summary.SecretRedacted {
+		t.Error("SecretRedacted = false, want true carried")
+	}
+	if summary.ReceiptExpiresAt != "2026-01-01T00:15:00.000Z" {
+		t.Errorf("ReceiptExpiresAt = %q", summary.ReceiptExpiresAt)
+	}
+	if summary.DesiredPayloadHash != "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+		t.Errorf("DesiredPayloadHash = %q", summary.DesiredPayloadHash)
+	}
+	if summary.ChangeSetHash != "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" {
+		t.Errorf("ChangeSetHash = %q", summary.ChangeSetHash)
+	}
+	// The re-encoded output must still carry every field (dropping a struct
+	// field fails here).
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("re-encode: %v", err)
+	}
+	var roundTrip map[string]any
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatalf("round-trip decode: %v", err)
+	}
+	resultDoc := roundTrip["result"].(map[string]any)
+	for _, field := range []string{"resourceType", "resourceId", "state", "changeCounts", "revisionVector", "secretRedacted", "receiptExpiresAt", "desiredPayloadHash", "changeSetHash"} {
+		if _, present := resultDoc[field]; !present {
+			t.Errorf("re-encoded result lacks registered field %q — the client struct dropped it", field)
+		}
+	}
+	counts := resultDoc["changeCounts"].(map[string]any)
+	for _, field := range []string{"createdKeys", "modifiedKeys", "deletedKeys", "createdValues", "modifiedValues", "deletedValues", "missingValues"} {
+		if _, present := counts[field]; !present {
+			t.Errorf("re-encoded changeCounts lacks registered field %q", field)
+		}
+	}
+	vector := resultDoc["revisionVector"].(map[string]any)
+	for _, field := range []string{"contentRevision", "structureRevision", "exportStructureHash"} {
+		if _, present := vector[field]; !present {
+			t.Errorf("re-encoded revisionVector lacks registered field %q", field)
+		}
+	}
+}
+
+// TestApplyReplayFullShapeWireRoundTrip pins the H-7 replay side: the
+// idempotent-replay summary carries receiptRedacted, receiptExpiresAt,
+// changeSetHash, and the bounded details array.
+func TestApplyReplayFullShapeWireRoundTrip(t *testing.T) {
+	replayJSON := `{"schemaVersion":1,"kind":"idempotent-replay","operation":"applyPreviousCopy","originalStatus":200,"summary":{"resourceType":"environment","resourceId":"acme/dev/prod","state":"replaced","changeSetHash":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","receiptRedacted":true,"receiptExpiresAt":"2026-01-01T00:15:00.000Z","details":[{"field":"namespaces[0].keys[1]","reason":"incomplete","message":"the key lacks a value"}]},"record":{"idempotencyKey":"01ARZ3NDEKTSV4RRFFQ69G5FAV","payloadHash":"sha256:abc","completedAt":"2026-01-01T00:00:00Z","expiresAt":"2027-01-01T00:00:00Z"},"resultExpired":false}`
+	server, _ := reviewMockServer(t, 200, replayJSON, map[string]string{
+		"Content-Type":         "application/vnd.i18n.canonical+json; schema=1",
+		"Idempotency-Replayed": "true",
+	})
+	apiClient := newReviewTestClient(t, server.URL)
+	result, replayed, err := apiClient.ApplyPreviousCopy(context.Background(), "acme", "prod", CopyApplyRequest{
+		SourceContentRevision: "3",
+		TargetContentRevision: "5",
+		StructureRevision:     "2",
+		ChangeSetHash:         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}, ApplyOptions{Receipt: validTestReceipt(), IdempotencyKey: "01ARZ3NDEKTSV4RRFFQ69G5FAV"})
+	if err != nil {
+		t.Fatalf("ApplyPreviousCopy replay: %v", err)
+	}
+	if !replayed {
+		t.Error("replayed = false, want true")
+	}
+	envelope, ok := result.(*IdempotentReplayEnvelope)
+	if !ok {
+		t.Fatalf("result type = %T, want *IdempotentReplayEnvelope", result)
+	}
+	if !envelope.Summary.ReceiptRedacted {
+		t.Error("Summary.ReceiptRedacted = false, want true carried")
+	}
+	if envelope.Summary.ReceiptExpiresAt != "2026-01-01T00:15:00.000Z" {
+		t.Errorf("Summary.ReceiptExpiresAt = %q", envelope.Summary.ReceiptExpiresAt)
+	}
+	if envelope.Summary.ChangeSetHash == "" {
+		t.Error("Summary.ChangeSetHash empty, want it carried")
+	}
+	if len(envelope.Summary.Details) != 1 || envelope.Summary.Details[0].Field != "namespaces[0].keys[1]" ||
+		envelope.Summary.Details[0].Reason != "incomplete" || envelope.Summary.Details[0].Message != "the key lacks a value" {
+		t.Errorf("Summary.Details = %+v, want the bounded detail carried", envelope.Summary.Details)
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("re-encode: %v", err)
+	}
+	var roundTrip map[string]any
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatalf("round-trip decode: %v", err)
+	}
+	summary := roundTrip["summary"].(map[string]any)
+	for _, field := range []string{"resourceType", "resourceId", "state", "changeSetHash", "receiptRedacted", "receiptExpiresAt", "details"} {
+		if _, present := summary[field]; !present {
+			t.Errorf("re-encoded replay summary lacks registered field %q", field)
+		}
+	}
+	// A replay never carries the raw receipt token.
+	if strings.Contains(string(raw), validTestReceipt()) {
+		t.Error("the re-encoded replay carries the raw receipt token")
+	}
+}
+
+// TestResolveIdempotencyKey pins the H-3 key resolution: a supplied valid
+// ULID is used as-is, an invalid one is refused client-side, and an omitted
+// key is generated as a canonical ULID (distinct across calls) BEFORE any
+// send so error paths can echo it.
+func TestResolveIdempotencyKey(t *testing.T) {
+	apiClient := newReviewTestClient(t, "http://127.0.0.1:1")
+	key, err := apiClient.ResolveIdempotencyKey("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+	if err != nil || key != "01ARZ3NDEKTSV4RRFFQ69G5FAV" {
+		t.Errorf("supplied key = %q (err %v), want it echoed as-is", key, err)
+	}
+	if _, err := apiClient.ResolveIdempotencyKey("not-a-ulid"); err == nil {
+		t.Error("an invalid supplied key was accepted")
+	} else if clientErr, ok := err.(*Error); !ok || clientErr.ExitCode() != ExitUsage {
+		t.Errorf("invalid key err = %v, want a usage-classified *Error", err)
+	}
+	first, err := apiClient.ResolveIdempotencyKey("")
+	if err != nil {
+		t.Fatalf("generated key: %v", err)
+	}
+	if err := ValidateULID(first); err != nil {
+		t.Errorf("generated key %q is not a canonical ULID: %v", first, err)
+	}
+	second, err := apiClient.ResolveIdempotencyKey("")
+	if err != nil {
+		t.Fatalf("second generated key: %v", err)
+	}
+	if first == second {
+		t.Error("two generated keys are identical")
+	}
+}
+
+// TestListEnvironmentsNextCursorFailsClosed pins the MINOR fix: the
+// environments list is a single bounded read for basis resolution, so a
+// non-null nextCursor (an unpaginated answer) fails closed instead of being
+// silently ignored.
+func TestListEnvironmentsNextCursorFailsClosed(t *testing.T) {
+	listJSON := `{
+  "items": [
+    {"environmentSlug": "dev", "displayName": "Dev", "position": 1, "contentRevision": "3", "structureRevision": "2"}
+  ],
+  "nextCursor": "more-pages-exist",
+  "structureRevision": "2"
+}`
+	server, _ := reviewMockServer(t, 200, listJSON, map[string]string{
+		"Content-Type": "application/vnd.i18n.canonical+json; schema=1",
+	})
+	apiClient := newReviewTestClient(t, server.URL)
+	_, err := apiClient.ListEnvironments(context.Background(), "acme")
+	if err == nil {
+		t.Fatal("a paginated environments list was accepted, want a fail-closed error")
+	}
+	clientErr, ok := err.(*Error)
+	if !ok || clientErr.Code != CodeLocalInvalidResponse {
+		t.Errorf("err = %v, want an invalid_response *Error", err)
+	}
+	if clientErr.ExitCode() != ExitServerError {
+		t.Errorf("exit code = %d, want %d", clientErr.ExitCode(), ExitServerError)
+	}
+}
+
+// TestExitCodeMappingFixRound pins the deterministic exit-code mapping of the
+// two new fix-round codes (H-2 exit 12, H-3 exit 13) alongside the existing
+// local codes.
+func TestExitCodeMappingFixRound(t *testing.T) {
+	for _, test := range []struct {
+		code string
+		want int
+	}{
+		{CodeLocalOutcomeUncertain, ExitOutcomeUncertain},
+		{CodeLocalRefreshFailedAfterApply, ExitRefreshFailedAfterApply},
+		{CodeLocalNetworkError, ExitNetworkError},
+		{CodeLocalInvalidArgument, ExitUsage},
+		{CodeLocalInvalidResponse, ExitServerError},
+		{CodeLocalInternalError, ExitError},
+	} {
+		err := &Error{Code: test.code}
+		if got := err.ExitCode(); got != test.want {
+			t.Errorf("code %q: exit = %d, want %d", test.code, got, test.want)
+		}
+	}
+	if ExitRefreshFailedAfterApply == ExitOutcomeUncertain || ExitRefreshFailedAfterApply == ExitNetworkError || ExitOutcomeUncertain == ExitNetworkError {
+		t.Error("the new exit codes collide with existing codes — they must be distinct")
+	}
+}
+
+// TestReceiptCodeConstants pins the named receipt/revision code constants
+// (MINOR fix: no magic strings at the call sites) to the registered registry
+// values in docs/contract/error-codes-v1.json.
+func TestReceiptCodeConstants(t *testing.T) {
+	for _, test := range []struct {
+		constant string
+		want     string
+	}{
+		{CodeReceiptStale, "receipt_stale"},
+		{CodeReceiptExpired, "receipt_expired"},
+		{CodeReceiptHashMismatch, "receipt_hash_mismatch"},
+		{CodeRevisionConflict, "revision_conflict"},
+		{CodeIdempotencyPayloadMismatch, "idempotency_payload_mismatch"},
+		{CodeIdempotencyKeyExpired, "idempotency_key_expired"},
+	} {
+		if test.constant != test.want {
+			t.Errorf("constant = %q, want the registered %q", test.constant, test.want)
+		}
+	}
+}
+
+// TestDetailNDJSONWriterStreamsPerPage pins the H-1 streaming writer: each
+// WritePage flushes that page's lines to the underlying writer BEFORE the
+// next page is written, and the framing stays byte-identical with the
+// one-shot WriteDetailNDJSON.
+func TestDetailNDJSONWriterStreamsPerPage(t *testing.T) {
+	pageOne := []DiffDetail{{NamespaceSlug: "app", TranslationKey: "a", ChangeType: "creation"}}
+	pageTwo := []DiffDetail{{NamespaceSlug: "app", TranslationKey: "b", ChangeType: "deletion"}}
+	var buf strings.Builder
+	stream := NewDetailNDJSONWriter(&buf)
+	if err := stream.WritePage(pageOne); err != nil {
+		t.Fatalf("WritePage 1: %v", err)
+	}
+	// The first page is ALREADY durable on the underlying writer.
+	if !strings.Contains(buf.String(), `"translationKey":"a"`) {
+		t.Errorf("after WritePage 1 the writer holds %q, want page 1 flushed", buf.String())
+	}
+	if strings.Contains(buf.String(), `"translationKey":"b"`) {
+		t.Errorf("page 2 leaked into the writer before its WritePage: %q", buf.String())
+	}
+	if err := stream.WritePage(pageTwo); err != nil {
+		t.Fatalf("WritePage 2: %v", err)
+	}
+	if err := stream.WriteTrailer(nil); err != nil {
+		t.Fatalf("WriteTrailer: %v", err)
+	}
+	// Byte-identical with the one-shot rendering of the collected pages.
+	var oneShot strings.Builder
+	if err := WriteDetailNDJSON(&oneShot, append(pageOne, pageTwo...), nil); err != nil {
+		t.Fatalf("WriteDetailNDJSON: %v", err)
+	}
+	if buf.String() != oneShot.String() {
+		t.Errorf("streamed framing differs from the one-shot framing:\nstreamed: %q\none-shot: %q", buf.String(), oneShot.String())
+	}
+}

@@ -23,6 +23,17 @@ const (
 	ExitRateLimited      = 9  // 429 rate_limited
 	ExitServerError      = 10 // 5xx internal_error / database_unavailable / invalid_response
 	ExitNetworkError     = 11 // transport failure (no HTTP response)
+	// ExitRefreshFailedAfterApply (P4-009 fix round H-2): the apply LANDED
+	// (its result document is on stdout with the ULID key) but the post-apply
+	// snapshot refresh failed. Distinct from every failure code so an agent
+	// never misreads a landed apply as a failed one; the recovery is retrying
+	// the refresh, never re-applying with a fresh key.
+	ExitRefreshFailedAfterApply = 12
+	// ExitOutcomeUncertain (P4-009 fix round H-3): a transport failure during
+	// an apply send — the outcome is unknown (the apply may have landed). The
+	// recovery is retrying with the SAME --idempotency-key (API-008 replay),
+	// never a fresh key.
+	ExitOutcomeUncertain = 13
 )
 
 // Client-local error codes for failures with no HTTP response. These are
@@ -43,6 +54,16 @@ const (
 	// CodeLocalInternalError is an unexpected client-side failure. Maps to
 	// ExitError.
 	CodeLocalInternalError = "cli_internal_error"
+	// CodeLocalOutcomeUncertain (P4-009 fix round H-3) is a transport failure
+	// during an apply send: no HTTP response was received, so the apply's
+	// outcome is unknown (it may have landed). Maps to ExitOutcomeUncertain;
+	// the message carries the ULID key and the same-key-retry guidance.
+	CodeLocalOutcomeUncertain = "outcome_uncertain"
+	// CodeLocalRefreshFailedAfterApply (P4-009 fix round H-2) is a post-apply
+	// snapshot-refresh failure AFTER the apply landed (its result document is
+	// already on stdout). Maps to ExitRefreshFailedAfterApply; the message
+	// carries the ULID key and the retry-the-refresh guidance.
+	CodeLocalRefreshFailedAfterApply = "refresh_failed_after_apply"
 )
 
 // Error is one classified client error. It covers both contract error
@@ -110,6 +131,10 @@ func (e *Error) ExitCode() int {
 			return ExitUsage
 		case CodeLocalNetworkError:
 			return ExitNetworkError
+		case CodeLocalOutcomeUncertain:
+			return ExitOutcomeUncertain
+		case CodeLocalRefreshFailedAfterApply:
+			return ExitRefreshFailedAfterApply
 		default:
 			// Client-internal and unclassified local failures.
 			return ExitError

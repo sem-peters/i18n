@@ -172,46 +172,101 @@ func (c *Client) nextIdempotencyKey(supplied string) (string, error) {
 	return key, nil
 }
 
-// do executes one authenticated request and returns the response body. The
-// caller classifies the response; do itself only maps transport failures and
-// body-read failures onto local *Error values. Secrets never appear in
-// errors: the Authorization header is never echoed.
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, idempotencyKey string) (*http.Response, []byte, error) {
-	endpoint := c.baseURL + path
-	if len(query) > 0 {
-		endpoint += "?" + query.Encode()
+// requestSpec describes one outbound request for execute, the single
+// transport path shared by every client method (P4-009 fix round quality
+// minor: the former five copies of this boilerplate — do, doExport, BulkUpsert,
+// doReview, ExportEnvironmentConditional — each re-implemented the
+// Authorization/Accept/Content-Type headers, the body bound, and the
+// transport-error mapping, so a hardening applied to one copy could miss the
+// others; the security invariants now live in exactly one place).
+type requestSpec struct {
+	method         string
+	path           string
+	query          url.Values
+	body           []byte
+	contentType    string // sent as Content-Type when body != nil and contentType != ""
+	accept         string // sent as Accept when non-empty
+	idempotencyKey string // sent as Idempotency-Key when non-empty
+	receipt        string // sent as X-I18N-Receipt when non-empty
+	ifNoneMatch    string // sent as If-None-Match when non-empty
+	responseBound  int64  // maximum response body bytes read (over-bound is an invalid_response error)
+}
+
+// execute runs one authenticated request through the single transport path and
+// returns the response with its bounded body. The caller classifies the
+// response; execute itself only maps request-build failures, transport
+// failures, body-read failures, and over-bound bodies onto local *Error values.
+// Secrets never appear in errors: the Authorization header is never echoed.
+func (c *Client) execute(ctx context.Context, spec requestSpec) (*http.Response, []byte, error) {
+	endpoint := c.baseURL + spec.path
+	if len(spec.query) > 0 {
+		endpoint += "?" + spec.query.Encode()
 	}
 	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
+	if spec.body != nil {
+		reader = bytes.NewReader(spec.body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	req, err := http.NewRequestWithContext(ctx, spec.method, endpoint, reader)
 	if err != nil {
 		return nil, nil, NewLocalError(CodeLocalInvalidArgument, "could not build the request", err)
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	req.Header.Set("Accept", CanonicalJSONMediaType)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if spec.accept != "" {
+		req.Header.Set("Accept", spec.accept)
 	}
-	if idempotencyKey != "" {
-		req.Header.Set("Idempotency-Key", idempotencyKey)
+	if spec.body != nil && spec.contentType != "" {
+		req.Header.Set("Content-Type", spec.contentType)
+	}
+	if spec.idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", spec.idempotencyKey)
+	}
+	if spec.receipt != "" {
+		req.Header.Set("X-I18N-Receipt", spec.receipt)
+	}
+	if spec.ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", spec.ifNoneMatch)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, nil, NewLocalError(CodeLocalNetworkError, "the request failed; check the server URL and network", err)
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	bound := spec.responseBound
+	if bound <= 0 {
+		bound = maxResponseBytes
+	}
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, bound+1))
 	if err != nil {
 		return nil, nil, NewLocalError(CodeLocalNetworkError, "could not read the server response", err)
 	}
-	if len(responseBody) > maxResponseBytes {
+	if int64(len(responseBody)) > bound {
 		return nil, nil, NewLocalError(CodeLocalInvalidResponse, "the server response exceeds the client size bound", nil)
 	}
 	return resp, responseBody, nil
+}
+
+// do executes one authenticated request and returns the response body. The
+// caller classifies the response; do itself only maps transport failures and
+// body-read failures onto local *Error values. It is the single-value/list
+// request shape: canonical Accept, ordinary-JSON Content-Type when a body is
+// present, and the 32 MiB single-resource response bound.
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, idempotencyKey string) (*http.Response, []byte, error) {
+	contentType := ""
+	if body != nil {
+		contentType = "application/json"
+	}
+	return c.execute(ctx, requestSpec{
+		method:         method,
+		path:           path,
+		query:          query,
+		body:           body,
+		contentType:    contentType,
+		accept:         CanonicalJSONMediaType,
+		idempotencyKey: idempotencyKey,
+		responseBound:  maxResponseBytes,
+	})
 }
 
 // keyPath builds the canonical key-presence path for one translation key.

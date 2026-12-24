@@ -48,6 +48,7 @@ type p4_009Fixture struct {
 	reviewService    *translations.Service
 	structureService *structure.Service
 	receipts         *receipts.Service
+	outboxReader     *outbox.Reader
 }
 
 // newP4_009Fixture builds the P2-009 surface and adds the receipts-wired
@@ -82,6 +83,14 @@ func newP4_009Fixture(t *testing.T, ctx *Context) *p4_009Fixture {
 		outbox.WithClock(ctx.Clock.Now))
 	if err != nil {
 		t.Fatalf("NewAppender(outbox): %v", err)
+	}
+	// The outbox reader backs the H-4 execution counters (P4-009 fix round):
+	// the durable environment-replaced event count proves an apply landed
+	// exactly once — a counter a second mirror execution WOULD change, unlike
+	// a value equality.
+	outboxReader, err := outbox.NewReader(ctx.DB, ctx.Backend)
+	if err != nil {
+		t.Fatalf("NewReader(outbox): %v", err)
 	}
 	// The tx-bound authorization factory (coordinator pin 5, ADR-0055): a
 	// cache-less engine per call whose every input read runs through the
@@ -143,6 +152,35 @@ func newP4_009Fixture(t *testing.T, ctx *Context) *p4_009Fixture {
 		reviewService:    service,
 		structureService: structureService,
 		receipts:         receiptService,
+		outboxReader:     outboxReader,
+	}
+}
+
+// countEnvironmentReplaced returns the number of durable environment-replaced
+// outbox events on the application's stream (P4-009 fix round H-4 execution
+// counter). Every committed copy/exact-replace apply appends EXACTLY ONE such
+// event in the same transaction as the content writes (RT-003, DFF-006), so
+// the count is the execution counter: a replay, a rejected apply, or an
+// expired key leaves it unchanged, and a second mirror execution would
+// increment it. The read pages through the whole stream.
+func (f *p4_009Fixture) countEnvironmentReplaced(t *testing.T, appSlug string) int {
+	t.Helper()
+	count := 0
+	var afterSequence int64
+	for {
+		records, err := f.outboxReader.ReadStream(context.Background(), appSlug, afterSequence, outbox.MaxPageSize)
+		if err != nil {
+			t.Fatalf("ReadStream(outbox, %s): %v", appSlug, err)
+		}
+		for _, record := range records {
+			if record.Type == translations.EventTypeEnvironmentReplaced {
+				count++
+			}
+			afterSequence = record.Sequence
+		}
+		if len(records) < outbox.MaxPageSize {
+			return count
+		}
 	}
 }
 

@@ -23,7 +23,7 @@
         "code": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_]{1,63}$",
-          "description": "A server registry code (docs/contract/error-codes-v1.json) for relayed failures, or a CLI-local code registered there with scope \"cli-local\": invalid_argument, network_error, invalid_response, cli_internal_error."
+          "description": "A server registry code (docs/contract/error-codes-v1.json) for relayed failures, or a CLI-local code registered there with scope \"cli-local\": invalid_argument, network_error, invalid_response, cli_internal_error, outcome_uncertain (exit 13, P4-009 H-3), refresh_failed_after_apply (exit 12, P4-009 H-2)."
         },
         "message": {"type": "string", "minLength": 1, "maxLength": 512},
         "requestId": {

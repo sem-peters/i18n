@@ -40,6 +40,13 @@ const (
 	CodeIdempotencyWaitTimeout      = "idempotency_wait_timeout"
 	CodeIdempotencyRecoveryRequired = "idempotency_recovery_required"
 	CodeIdempotencyClockSkew        = "idempotency_clock_skew"
+	// Receipt capability codes (ADR-0016, registered in
+	// docs/contract/error-codes-v1.json): a presented receipt no longer matches
+	// the current state (stale), passed its fixed 900-second validity
+	// (expired), or its bound hashes mismatch (hash_mismatch). All answer 409.
+	CodeReceiptStale        = "receipt_stale"
+	CodeReceiptExpired      = "receipt_expired"
+	CodeReceiptHashMismatch = "receipt_hash_mismatch"
 )
 
 // Operation IDs for the seven canonical translation endpoints (P2-009,
@@ -144,15 +151,44 @@ type ChangeCounts struct {
 	MissingValues  int64 `json:"missingValues"`
 }
 
+// RevisionVector is the common-v1 revisionVector object carried in mutation
+// and replay summaries: the post-operation revision identity of the affected
+// environment (docs/contract/schemas/common-v1.schema.json #/$defs/revisionVector).
+type RevisionVector struct {
+	ContentRevision     string `json:"contentRevision"`
+	StructureRevision   string `json:"structureRevision"`
+	ExportStructureHash string `json:"exportStructureHash"`
+}
+
 // MutationSummary is the bounded non-secret recorded summary inside the
-// mutation-result and idempotent-replay envelopes. The closed field set is
-// {resourceType, resourceId, state, changeCounts?}; state carries the
-// service-level code for recorded failures.
+// mutation-result and idempotent-replay envelopes. The field set mirrors the
+// registered schemas (docs/contract/schemas/mutation-result-v1.schema.json
+// `result` and idempotent-replay-v1.schema.json `summary`, both
+// additionalProperties:false): resourceType, resourceId, state, changeCounts,
+// revisionVector, secretRedacted, receiptRedacted, receiptExpiresAt,
+// desiredPayloadHash, changeSetHash, and (replay summaries) details.
+//
+// Deliberately NOT modeled: the mutation-result `secret` and `receipt`
+// properties. They are endpoint-specific FIRST-EXECUTION-only secret-bearing
+// fields (a newly generated credential or capability shown once, per API-008);
+// the CLI never renders secrets, so decoding them would only create a leak
+// path. No review-family flow populates them (verified against
+// internal/translations/copy_apply.go buildCopyApplySummary,
+// exact_replace_apply.go buildExactReplaceApplySummary, and
+// receipts.go buildPreviewSummary). Every other registered field is carried so
+// the CLI output shows the original result's revisions and hashes (CLT-004).
 type MutationSummary struct {
-	ResourceType string        `json:"resourceType"`
-	ResourceID   string        `json:"resourceId,omitempty"`
-	State        string        `json:"state,omitempty"`
-	ChangeCounts *ChangeCounts `json:"changeCounts,omitempty"`
+	ResourceType       string          `json:"resourceType"`
+	ResourceID         string          `json:"resourceId,omitempty"`
+	State              string          `json:"state,omitempty"`
+	ChangeCounts       *ChangeCounts   `json:"changeCounts,omitempty"`
+	RevisionVector     *RevisionVector `json:"revisionVector,omitempty"`
+	SecretRedacted     bool            `json:"secretRedacted,omitempty"`
+	ReceiptRedacted    bool            `json:"receiptRedacted,omitempty"`
+	ReceiptExpiresAt   string          `json:"receiptExpiresAt,omitempty"`
+	DesiredPayloadHash string          `json:"desiredPayloadHash,omitempty"`
+	ChangeSetHash      string          `json:"changeSetHash,omitempty"`
+	Details            []ErrorDetail   `json:"details,omitempty"`
 }
 
 // IdempotencyMeta is the idempotency block of the mutation-result-v1

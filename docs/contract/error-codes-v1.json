@@ -376,6 +376,22 @@
       "retryAfterRequired": false,
       "scope": "cli-local",
       "description": "CLI-local (i18nctl) unexpected client-side failure (for example an output-encoding error). Distinct from the server internal_error (HTTP 500). Governed by cli-error-v1.schema.json. Maps to exit code 1."
+    },
+    {
+      "code": "outcome_uncertain",
+      "status": 0,
+      "retryable": true,
+      "retryAfterRequired": false,
+      "scope": "cli-local",
+      "description": "CLI-local (i18nctl) uncertain apply outcome (P4-009 fix round H-3): a transport failure during an apply send, so no HTTP response was received and the apply may have landed. The message carries the ULID idempotency key; the retry must reuse the SAME key (API-008 replay), never a fresh one. Governed by cli-error-v1.schema.json. Maps to exit code 13."
+    },
+    {
+      "code": "refresh_failed_after_apply",
+      "status": 0,
+      "retryable": true,
+      "retryAfterRequired": false,
+      "scope": "cli-local",
+      "description": "CLI-local (i18nctl) post-apply snapshot-refresh failure AFTER the apply landed (P4-009 fix round H-2): the apply result document is already on stdout with the ULID key. The recovery is retrying the refresh, never re-applying with a fresh key. Governed by cli-error-v1.schema.json. Maps to exit code 12."
     }
   ]
 }

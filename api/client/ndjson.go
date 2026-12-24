@@ -70,19 +70,59 @@ const DetailCursorTrailerKind = "diff-detail-cursor"
 // cursor. It mirrors WriteCellNDJSON's framing contract (buffered writer,
 // flushed before returning) so the diff-review NDJSON shape is defined once
 // in the public client and testable by the conformance suite against the
-// real server (P4-009, CLT-004).
+// real server (P4-009, CLT-004). It is implemented on top of
+// DetailNDJSONWriter so the streaming walk path and the one-shot path emit
+// byte-identical framing.
 func WriteDetailNDJSON(w io.Writer, details []DiffDetail, nextCursor *string) error {
+	stream := NewDetailNDJSONWriter(w)
+	if err := stream.WritePage(details); err != nil {
+		return err
+	}
+	return stream.WriteTrailer(nextCursor)
+}
+
+// DetailNDJSONWriter streams diff-review value details as NDJSON incrementally
+// (P4-009 fix round H-1): each WritePage encodes that page's details as one
+// compact JSON line each and FLUSHES, so a long --all walk emits durable
+// output per page instead of buffering the entire result set in memory
+// (peak allocation stays independent of the total result size). WriteTrailer
+// encodes the single final cursor-trailer line — exactly one per stream, at
+// exhaustion — preserving the WriteDetailNDJSON framing contract byte-for-byte.
+// A mid-walk failure simply stops calling WritePage: the pages already
+// written remain durable on the wire.
+type DetailNDJSONWriter struct {
+	buffered *bufio.Writer
+	encoder  *json.Encoder
+}
+
+// NewDetailNDJSONWriter begins one NDJSON detail stream on w.
+func NewDetailNDJSONWriter(w io.Writer) *DetailNDJSONWriter {
 	buffered := bufio.NewWriter(w)
-	encoder := json.NewEncoder(buffered)
+	return &DetailNDJSONWriter{buffered: buffered, encoder: json.NewEncoder(buffered)}
+}
+
+// WritePage encodes one page of details as NDJSON lines and flushes, making
+// the page durable before the next page is fetched.
+func (d *DetailNDJSONWriter) WritePage(details []DiffDetail) error {
 	for _, detail := range details {
-		if err := encoder.Encode(detail); err != nil {
+		if err := d.encoder.Encode(detail); err != nil {
 			return &Error{Code: CodeLocalInternalError, Message: "could not encode an NDJSON detail line", err: err}
 		}
 	}
-	if err := encoder.Encode(DetailCursorTrailer{SchemaVersion: 1, Kind: DetailCursorTrailerKind, NextCursor: nextCursor}); err != nil {
+	if err := d.buffered.Flush(); err != nil {
+		return &Error{Code: CodeLocalInternalError, Message: "could not write the NDJSON output", err: err}
+	}
+	return nil
+}
+
+// WriteTrailer encodes the single final cursor-trailer line and flushes. It
+// must be called exactly once per stream, at exhaustion (nextCursor nil) or
+// to carry the continuation cursor of a single-page render.
+func (d *DetailNDJSONWriter) WriteTrailer(nextCursor *string) error {
+	if err := d.encoder.Encode(DetailCursorTrailer{SchemaVersion: 1, Kind: DetailCursorTrailerKind, NextCursor: nextCursor}); err != nil {
 		return &Error{Code: CodeLocalInternalError, Message: "could not encode the NDJSON cursor trailer", err: err}
 	}
-	if err := buffered.Flush(); err != nil {
+	if err := d.buffered.Flush(); err != nil {
 		return &Error{Code: CodeLocalInternalError, Message: "could not write the NDJSON output", err: err}
 	}
 	return nil

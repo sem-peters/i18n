@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -270,6 +271,27 @@ func (m *reviewMockMux) countPath(path string) int {
 		}
 	}
 	return count
+}
+
+// decodeJSONStream decodes the consecutive JSON documents of one stdout
+// capture (H-2: an apply with --refresh-snapshot prints the cli-apply-result
+// document FIRST and the cli-snapshot-refresh document SECOND).
+func decodeJSONStream(t *testing.T, raw string) []map[string]any {
+	t.Helper()
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	var documents []map[string]any
+	for {
+		var document map[string]any
+		err := decoder.Decode(&document)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stdout is not a JSON document stream: %v\n%s", err, raw)
+		}
+		documents = append(documents, document)
+	}
+	return documents
 }
 
 // TestDiffPreviewGolden pins the golden stdout shape of `diff preview`: the
@@ -603,12 +625,25 @@ func TestCopyPreviousApplyGolden(t *testing.T) {
 	if request.receipt != goldenReceipt || request.idempotencyKey != "01ARZ3NDEKTSV4RRFFQ69G5FAV" {
 		t.Errorf("receipt/key = %q/%q", request.receipt, request.idempotencyKey)
 	}
+	// H-2/H-7: the apply result prints as the cli-apply-result wrapper that
+	// ALWAYS carries the ULID key used, wrapping the full-shape mutation
+	// result (revisions and hashes visible per H-7).
 	var document map[string]any
 	if err := json.Unmarshal(stdout.Bytes(), &document); err != nil {
 		t.Fatalf("stdout is not JSON: %v", err)
 	}
-	if document["kind"] != "mutation-result" {
-		t.Errorf("stdout kind = %v, want mutation-result", document["kind"])
+	if document["kind"] != "cli-apply-result" {
+		t.Errorf("stdout kind = %v, want cli-apply-result", document["kind"])
+	}
+	if document["idempotencyKey"] != "01ARZ3NDEKTSV4RRFFQ69G5FAV" {
+		t.Errorf("idempotencyKey = %v, want the ULID key used", document["idempotencyKey"])
+	}
+	if document["replayed"] != false {
+		t.Errorf("replayed = %v, want false on a first execution", document["replayed"])
+	}
+	result, ok := document["result"].(map[string]any)
+	if !ok || result["kind"] != "mutation-result" {
+		t.Errorf("result = %v, want the wrapped mutation-result document", document["result"])
 	}
 }
 
@@ -701,7 +736,9 @@ func TestCopyPreviousApplyExpiredGuidance(t *testing.T) {
 	}
 }
 
-// TestCopyPreviousApplyReplayGolden pins the replayed-apply wrapper.
+// TestCopyPreviousApplyReplayGolden pins the replayed-apply wrapper: the
+// cli-apply-result document with replayed:true wrapping the idempotent-replay
+// envelope, still carrying the ULID key (H-2).
 func TestCopyPreviousApplyReplayGolden(t *testing.T) {
 	mux := newReviewMockMux(t)
 	mux.applyDocument = `{"schemaVersion":1,"kind":"idempotent-replay","operation":"applyPreviousCopy","originalStatus":200,"summary":{"resourceType":"environment","state":"replaced"},"record":{"idempotencyKey":"01ARZ3NDEKTSV4RRFFQ69G5FAV","payloadHash":"sha256:abc","completedAt":"2026-01-01T00:00:00Z","expiresAt":"2027-01-01T00:00:00Z"},"resultExpired":false}`
@@ -721,8 +758,15 @@ func TestCopyPreviousApplyReplayGolden(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &document); err != nil {
 		t.Fatalf("stdout is not JSON: %v", err)
 	}
-	if document["kind"] != "cli-mutation-replay" || document["replayed"] != true {
-		t.Errorf("stdout = %v, want the cli-mutation-replay wrapper", document)
+	if document["kind"] != "cli-apply-result" || document["replayed"] != true {
+		t.Errorf("stdout = %v, want the cli-apply-result wrapper with replayed:true", document)
+	}
+	if document["idempotencyKey"] != "01ARZ3NDEKTSV4RRFFQ69G5FAV" {
+		t.Errorf("idempotencyKey = %v, want the ULID key used", document["idempotencyKey"])
+	}
+	result, ok := document["result"].(map[string]any)
+	if !ok || result["kind"] != "idempotent-replay" {
+		t.Errorf("result = %v, want the wrapped idempotent-replay document", document["result"])
 	}
 }
 
@@ -763,14 +807,18 @@ func TestCopyPreviousApplyRefreshUnchanged(t *testing.T) {
 	if string(held) != `{"held":true}` {
 		t.Errorf("held snapshot = %q, want it untouched on a 304", held)
 	}
-	var document map[string]any
-	if err := json.Unmarshal(stdout.Bytes(), &document); err != nil {
-		t.Fatalf("stdout is not JSON: %v", err)
+	// H-2: TWO documents — the apply result FIRST, then the refresh outcome.
+	documents := decodeJSONStream(t, stdout.String())
+	if len(documents) != 2 {
+		t.Fatalf("stdout documents = %d, want 2 (apply result + refresh):\n%s", len(documents), stdout.String())
 	}
-	if document["kind"] != "cli-apply-with-refresh" {
-		t.Errorf("stdout kind = %v, want cli-apply-with-refresh", document["kind"])
+	if documents[0]["kind"] != "cli-apply-result" {
+		t.Errorf("first document kind = %v, want cli-apply-result (the apply result prints FIRST)", documents[0]["kind"])
 	}
-	refresh := document["snapshotRefresh"].(map[string]any)
+	refresh := documents[1]
+	if refresh["kind"] != "cli-snapshot-refresh" {
+		t.Errorf("second document kind = %v, want cli-snapshot-refresh", refresh["kind"])
+	}
 	if refresh["status"] != "unchanged" {
 		t.Errorf("snapshotRefresh = %v, want status unchanged", refresh)
 	}
@@ -805,15 +853,22 @@ func TestCopyPreviousApplyRefreshUpdated(t *testing.T) {
 	if string(updated) != `{"schemaVersion":1,"kind":"snapshot","fresh":true}` {
 		t.Errorf("refreshed snapshot = %q, want the fresh body", updated)
 	}
-	if _, err := os.Stat(snapshotFile + ".tmp"); !os.IsNotExist(err) {
-		t.Error("the temporary file was not cleaned up after the atomic rename")
+	// P4-009 fix round spec minor: no temp-file litter (unique CreateTemp
+	// names, cleaned up on success and failure).
+	matches, err := filepath.Glob(snapshotFile + ".tmp-*")
+	if err != nil || len(matches) != 0 {
+		t.Errorf("temp files left behind: %v (err %v)", matches, err)
 	}
-	var document map[string]any
-	if err := json.Unmarshal(stdout.Bytes(), &document); err != nil {
-		t.Fatalf("stdout is not JSON: %v", err)
+	// H-2: TWO documents — the apply result FIRST, then the refresh outcome.
+	documents := decodeJSONStream(t, stdout.String())
+	if len(documents) != 2 {
+		t.Fatalf("stdout documents = %d, want 2 (apply result + refresh):\n%s", len(documents), stdout.String())
 	}
-	refresh := document["snapshotRefresh"].(map[string]any)
-	if refresh["status"] != "updated" || refresh["contentRevision"] != "6" || refresh["etag"] != `"v1-cafebabe"` {
+	if documents[0]["kind"] != "cli-apply-result" {
+		t.Errorf("first document kind = %v, want cli-apply-result (the apply result prints FIRST)", documents[0]["kind"])
+	}
+	refresh := documents[1]
+	if refresh["kind"] != "cli-snapshot-refresh" || refresh["status"] != "updated" || refresh["contentRevision"] != "6" || refresh["etag"] != `"v1-cafebabe"` {
 		t.Errorf("snapshotRefresh = %v, want updated with revision 6 and the new etag", refresh)
 	}
 }
@@ -883,8 +938,11 @@ func TestExactReplaceApplyGolden(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &document); err != nil {
 		t.Fatalf("stdout is not JSON: %v", err)
 	}
-	if document["kind"] != "mutation-result" {
-		t.Errorf("stdout kind = %v, want mutation-result", document["kind"])
+	if document["kind"] != "cli-apply-result" {
+		t.Errorf("stdout kind = %v, want cli-apply-result", document["kind"])
+	}
+	if document["idempotencyKey"] != "01ARZ3NDEKTSV4RRFFQ69G5FAV" {
+		t.Errorf("idempotencyKey = %v, want the ULID key used", document["idempotencyKey"])
 	}
 }
 
@@ -1055,11 +1113,15 @@ func TestDiffPreviewValidatesInputBeforeNetwork(t *testing.T) {
 	mux := newReviewMockMux(t)
 	deps, _, _ := depsWithServer(t, mux.server.URL)
 	for name, args := range map[string][]string{
-		"bad app slug":           {"diff", "preview", "--app", "Acme", "--source", "dev", "--target", "prod"},
-		"identical pair":         {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "dev"},
-		"bad order":              {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--order", "sideways"},
-		"bad limit":              {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--limit", "1001"},
-		"cursor on diff preview": {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--cursor", "c"},
+		"bad app slug":   {"diff", "preview", "--app", "Acme", "--source", "dev", "--target", "prod"},
+		"identical pair": {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "dev"},
+		"bad order":      {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--order", "sideways"},
+		"bad limit":      {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--limit", "1001"},
+		// P4-009 fix round ux minor: diff preview registers no --cursor or
+		// --receipt flags at all — cobra rejects them as unknown (exit 2)
+		// instead of silently dropping them.
+		"cursor on diff preview":  {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--cursor", "c"},
+		"receipt on diff preview": {"diff", "preview", "--app", "acme", "--source", "dev", "--target", "prod", "--receipt", goldenReceipt},
 	} {
 		_, _, code := executeWithExitCode(deps, args)
 		if code != client.ExitUsage {
