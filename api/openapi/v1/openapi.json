@@ -91,7 +91,7 @@
       "revokeCliToken",
       "getCliTokenStatus"
     ],
-    "registryOperationCount": 63,
+    "registryOperationCount": 72,
     "serverActivationOwner": "P2-001",
     "serverActivationPhase": 2,
     "planRatification": "required-before-implementation-no-plan-file-edited-by-this-increment",
@@ -5011,7 +5011,21 @@
         ],
         "responses": {
           "200": {
-            "description": "The complete receipt-bound diff document under the bound snapshot identity.",
+            "description": "The complete receipt-bound diff document under the bound snapshot identity. Every 200 carries the Content-Revision, Structure-Revision, Export-Structure-Hash, and ETag response headers (P3-001 snapshot-read revision vector plus exact-byte ETag algorithm v1 per ADR-0019 section 5).",
+            "headers": {
+              "Content-Revision": {
+                "$ref": "#/components/headers/ContentRevision"
+              },
+              "Structure-Revision": {
+                "$ref": "#/components/headers/StructureRevision"
+              },
+              "Export-Structure-Hash": {
+                "$ref": "#/components/headers/ExportStructureHash"
+              },
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
             "content": {
               "application/vnd.i18n.canonical+json; schema=1": {
                 "schema": {
@@ -5267,7 +5281,21 @@
         ],
         "responses": {
           "200": {
-            "description": "The complete diff document under the shared snapshot identity.",
+            "description": "The complete diff document under the shared snapshot identity. Every 200 carries the Content-Revision, Structure-Revision, Export-Structure-Hash, and ETag response headers (P3-001 snapshot-read revision vector plus exact-byte ETag algorithm v1 per ADR-0019 section 5).",
+            "headers": {
+              "Content-Revision": {
+                "$ref": "#/components/headers/ContentRevision"
+              },
+              "Structure-Revision": {
+                "$ref": "#/components/headers/StructureRevision"
+              },
+              "Export-Structure-Hash": {
+                "$ref": "#/components/headers/ExportStructureHash"
+              },
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
             "content": {
               "application/vnd.i18n.canonical+json; schema=1": {
                 "schema": {

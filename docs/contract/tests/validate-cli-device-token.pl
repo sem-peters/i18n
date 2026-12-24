@@ -272,11 +272,15 @@ for my $path (keys %{$api->{paths}}) {
 }
 # P2-009/ADR-0036: the translation-surface reconciliation replaced the four
 # contract-only placeholder operationIds (listTranslations/getTranslation/
-# putTranslation/deleteTranslation) with the seven implemented operations, so
-# the registry grew from 60 to 63; ratified by coordinator decision in the P2-009 round-1 review.
-is(scalar(@operations), 63, 'OpenAPI contains 63 operations');
-is(scalar(keys %by_id), 63, 'all 63 operationIds are unique');
-is($api->{'x-cli-device-token-contract'}{registryOperationCount}, 63, 'root registry count agrees');
+# putTranslation/deleteTranslation) with the seven implemented operations;
+# ratified by coordinator decision in the P2-009 round-1 review. The P4-002/
+# P4-003/P4-006/P4-007/P4-008 contract publications (ADR-0052/0053/0055/0056/
+# 0057) then grew the registry; the ADR-0010 catch-up sync (coordinator
+# decision, contract-repair round) sets the exact verified count to 72,
+# matching api/openapi/v1/openapi.json.
+is(scalar(@operations), 72, 'OpenAPI contains 72 operations');
+is(scalar(keys %by_id), 72, 'all 72 operationIds are unique');
+is($api->{'x-cli-device-token-contract'}{registryOperationCount}, 72, 'root registry count agrees');
 
 my $adr = read_bytes("$ROOT/docs/adr/0010-openapi-paths-and-error-codes.md");
 my ($registry) = $adr =~ /### Skeleton operation registry(.*?)### Error envelope/s;
