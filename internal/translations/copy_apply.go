@@ -786,9 +786,19 @@ func copyPreviewRecordedFailure(err error, resourceID string) (idempotency.Outco
 // recordedCopyFailureOutcome builds the recorded failure outcome for one
 // classified rejection of a copy flow.
 func recordedCopyFailureOutcome(status int, code, resourceID string) idempotency.Outcome {
+	return recordedCopyFailureOutcomeDetailed(status, code, resourceID, nil)
+}
+
+// recordedCopyFailureOutcomeDetailed is recordedCopyFailureOutcome plus
+// optional structured rejection details (P4-007 round-2, coordinator ruling
+// D-44): the details ride in the bounded recorded summary, so the recorded
+// outcome and its idempotent replays identify the offense. Populated only for
+// the DFF-007 completeness family (the caller's own payload positions);
+// every other rejection passes nil and the summary shape is unchanged.
+func recordedCopyFailureOutcomeDetailed(status int, code, resourceID string, details []ErrorDetail) idempotency.Outcome {
 	return idempotency.Outcome{
 		Status:  status,
-		Summary: buildSummary("environment", resourceID, code, nil),
+		Summary: buildSummaryDetailed("environment", resourceID, code, nil, details),
 		Failure: &idempotency.Failure{Code: code},
 	}
 }

@@ -28,6 +28,11 @@ var closedSummaryFields = map[string]struct{}{
 	"receiptExpiresAt":   {},
 	"desiredPayloadHash": {},
 	"changeSetHash":      {},
+	// P4-007 round-2 (coordinator ruling D-44): recorded completeness
+	// rejections carry their {field, reason, message} details in the bounded
+	// summary so idempotent replays also identify the offense. Populated only
+	// for the DFF-007 completeness family (the caller's own payload positions).
+	"details": {},
 }
 
 // Service coordinates idempotent execution: durable leader election through

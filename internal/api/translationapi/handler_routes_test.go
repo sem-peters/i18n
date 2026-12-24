@@ -98,6 +98,10 @@ type routesFixture struct {
 	// decision cache — ADR-0035 §6 invalidation wiring — before exercising
 	// the new grant).
 	engine *authz.Engine
+	// api is the constructed *Handler itself (P4-007 round-2 D-44: exposed so
+	// a test can pin NewHandler's DEFAULT dedicated body semaphore — the
+	// mounted http.Handler wrappers hide it).
+	api *Handler
 }
 
 func newRoutesFixture(t testing.TB) *routesFixture {
@@ -345,6 +349,7 @@ func newRoutesFixtureWithAllHooks(t testing.TB, cfg contract.Config, previewHook
 		apiKeys:     apiKeys,
 		actor:       translations.Actor{Subject: authz.Subject{Kind: authz.SubjectAPIKey, ID: key.ID}},
 		engine:      engine,
+		api:         handler,
 	}
 }
 

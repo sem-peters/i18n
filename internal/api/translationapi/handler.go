@@ -599,7 +599,51 @@ func (h *Handler) writeRecordedFailure(w http.ResponseWriter, result translation
 	// minor 6: the former defensive re-derivation was unreachable).
 	status := result.Status
 	setReplayHeaders(w, false, result.Record)
-	h.errors.write(w, status, ce.Code, ce.Message, ce.Retryable, ce.RetryAfterSeconds)
+	// P4-007 round-2 (coordinator ruling D-44): the recorded summary is the
+	// single persisted source of truth, so the structured details of a
+	// recorded completeness rejection are extracted from it and rendered on
+	// the first-execution wire exactly like the fresh path renders them (and
+	// exactly like the replay envelope carries them inside its summary).
+	h.errors.writeDetailed(w, status, ce.Code, ce.Message, ce.Retryable, ce.RetryAfterSeconds, detailsFromSummary(result.Summary))
+}
+
+// detailsFromSummary extracts the structured rejection details a recorded
+// summary carries (P4-007 round-2, ruling D-44). It is defensive by
+// construction: any parse or shape anomaly yields nil, which renders the
+// pre-existing always-empty details array — the wire shape for every summary
+// that carries no details is unchanged.
+func detailsFromSummary(summary []byte) []translations.ErrorDetail {
+	if len(summary) == 0 {
+		return nil
+	}
+	value, err := canonical.Parse(summary)
+	if err != nil {
+		return nil
+	}
+	object, ok := value.(canonical.Object)
+	if !ok {
+		return nil
+	}
+	raw, ok := object["details"]
+	if !ok {
+		return nil
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	details := make([]translations.ErrorDetail, 0, len(items))
+	for _, item := range items {
+		entry, ok := item.(canonical.Object)
+		if !ok {
+			return nil
+		}
+		field, _ := entry["field"].(string)
+		reason, _ := entry["reason"].(string)
+		message, _ := entry["message"].(string)
+		details = append(details, translations.ErrorDetail{Field: field, Reason: reason, Message: message})
+	}
+	return details
 }
 
 // writeReplayEnvelope renders the idempotent-replay-v1 envelope for a replay

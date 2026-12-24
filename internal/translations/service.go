@@ -478,6 +478,21 @@ type ChangeCounts struct {
 //     (GET value → valueRevision), not the mutation summary. ADR-0036 records
 //     the deferral; wiring the full vector remains an unscheduled enhancement.
 func buildSummary(resourceType, resourceID, state string, changeCounts *ChangeCounts) []byte {
+	return buildSummaryDetailed(resourceType, resourceID, state, changeCounts, nil)
+}
+
+// buildSummaryDetailed is buildSummary plus optional structured rejection
+// details (P4-007 round-2, coordinator ruling D-44): a recorded completeness
+// rejection carries its {field, reason, message} details in the bounded
+// summary so the recorded outcome AND its idempotent replays identify the
+// offense (the recorded summary is the single persisted source of truth the
+// HTTP layer renders on both first execution and replay). Details are
+// populated ONLY for the DFF-007 completeness family — the offending
+// key/locale/namespace is the caller's own payload, so naming it leaks
+// nothing about server state; every other path passes nil and the summary
+// shape is unchanged. The slice is capped defensively (summaryDetailsCap) so
+// the 4096-byte summary bound cannot be exceeded by a detail list.
+func buildSummaryDetailed(resourceType, resourceID, state string, changeCounts *ChangeCounts, details []ErrorDetail) []byte {
 	document := map[string]any{
 		"resourceType": resourceType,
 		"state":        state,
@@ -496,6 +511,22 @@ func buildSummary(resourceType, resourceID, state string, changeCounts *ChangeCo
 			"missingValues":  changeCounts.MissingValues,
 		}
 	}
+	if len(details) > 0 {
+		if len(details) > summaryDetailsCap {
+			details = details[:summaryDetailsCap]
+		}
+		// canonical.Marshal supports []any of map[string]any (not the named
+		// slice/map types), so the wire list is built as []any.
+		wire := make([]any, 0, len(details))
+		for _, d := range details {
+			wire = append(wire, map[string]any{
+				"field":   d.Field,
+				"reason":  d.Reason,
+				"message": d.Message,
+			})
+		}
+		document["details"] = wire
+	}
 	raw, err := canonical.Marshal(document)
 	if err != nil {
 		// Round-1 nit: the document is a fixed flat structure of strings and
@@ -506,6 +537,12 @@ func buildSummary(resourceType, resourceID, state string, changeCounts *ChangeCo
 	}
 	return raw
 }
+
+// summaryDetailsCap caps the structured details emitted into one bounded
+// summary (P4-007 round-2, D-44): the recorded completeness rejections this
+// serves carry exactly one detail, and the cap keeps the 4096-byte summary
+// bound unreachable by a detail list even if a future path attaches many.
+const summaryDetailsCap = 8
 
 // boundResourceID keeps one summary resourceId within the published
 // maxLength:128. The readable slash-joined identity is kept when it fits;

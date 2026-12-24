@@ -454,9 +454,12 @@ func exactReplaceNoopApplyEvent(t *testing.T, ctx *Context) {
 // and a SAME-KEY retry re-elects and re-executes. Only the ambiguous
 // post-commit window keeps idempotency_recovery_required (pinned by
 // internal/idempotency/cancellation_test.go), and plain non-storage handler
-// errors keep the designed recovery_required semantics (pinned by the
-// registered write_idempotency recovery_required_no_reexecution case) — both
-// re-verified by the full battery.
+// errors keep the designed recovery_required semantics — pinned at flow level
+// by internal/translations TestCopyApplyFailureInjectionRollsBack
+// (classification + poisoned-key no-reexecution through the D-42 wrapper,
+// the round-2 D-44 mutation pin) and at primitive level by the registered
+// write_idempotency recovery_required_no_reexecution case — both re-verified
+// by the full battery.
 func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 	injected := false
 	hooks := p4_007Hooks{

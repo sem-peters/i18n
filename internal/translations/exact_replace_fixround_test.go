@@ -387,20 +387,29 @@ func fixRoundLocales(n int) []string {
 	return locales
 }
 
-// TestExactReplaceParseNearLinear pins the fix-round M-2(d): the per-key
-// locale-set validation is O(V) via the prebuilt locale hash set, so a
-// crafted many-locales-many-keys payload parses in near-linear time. The
-// bound is a GENEROUS wall-clock ceiling (defined and logged here per the
-// ruling): the payload below carries 12,000 locales × 70 keys = 840,000
-// cells. The matrix is calibrated so the pre-fix O(L×V) per-key scan is
-// separated from the shipped O(V) scan by an order of magnitude: measured on
-// the reference machine under -race, the shipped parser finishes in 3.7s
-// while the pre-fix linear-scan-per-value check (12,000 locales scanned per
-// value, ~6,000 comparisons average × 840,000 values ≈ 5 billion string
-// comparisons) takes 55s and FAILS the ceiling. The 20-second ceiling
-// therefore fails the quadratic regression with ~2.7× margin and passes the
-// shipped linear parse with ~5× margin; the measured elapsed is logged as
-// evidence.
+// TestExactReplaceParseNearLinear pins the fix-round M-2(d) shipped-parse
+// behavior on a many-locales-many-keys payload: the parse of an 840,000-cell
+// crafted payload (12,000 locales × 70 keys, every key carrying EXACTLY the
+// payload locale set) completes within a defined, logged wall-clock ceiling
+// (20 s; measured ~3.7 s under -race on the reference machine, logged below).
+//
+// WHAT THIS LEG DOES AND DOES NOT PROVE (round-2 correction, D-44 — the
+// earlier comment overclaimed, lesson 12): every key of this matrix has
+// len(values) == len(locales), so the LITERAL pre-fix checkDesiredStateKeyValues
+// (512c857) — whose entire O(L×V) nested loop sat behind the cardinality gate
+// `if len(values) != len(locales)` — executes that loop ZERO times here and
+// parses this payload in about the same time as the shipped code. This leg
+// therefore does NOT discriminate shipped-vs-literal-pre-fix; it proves the
+// shipped parse is near-linear overall and catches an UNGATED quadratic
+// re-introduction (temporarily restoring the nested loop WITHOUT the gate
+// measured ~55 s here — 70 × 12,000 × 12,000 ≈ 10^10 comparisons — and fails
+// the ceiling). The literal gated pre-fix loop is exercised by the
+// mismatched-cardinality legs below (TestExactReplaceParseMismatched-
+// CardinalityRejects, TestExactReplaceCheckKeyValuesUnknownFirstMismatched,
+// TestExactReplaceCheckKeyValuesMismatchedNearLinear), and the pre-fix
+// function's acceptance defect is independently caught by the B-1 parse pins
+// (TestExactReplaceLocaleSetExactMatch: the equal-cardinality/different-set
+// map the pre-fix gate accepted and apply then silently deleted).
 func TestExactReplaceParseNearLinear(t *testing.T) {
 	const (
 		localeCount = 12000
@@ -438,6 +447,143 @@ func TestExactReplaceParseNearLinear(t *testing.T) {
 		localeCount, keyCount, localeCount*keyCount, len(raw), elapsed, ceilingSeconds)
 	if elapsed > ceilingSeconds*time.Second {
 		t.Errorf("parse took %s, over the %ds near-linear ceiling — the per-key locale validation regressed toward O(L×V)", elapsed, ceilingSeconds)
+	}
+}
+
+// TestExactReplaceParseMismatchedCardinalityRejects is the round-2 D-44
+// mismatched-cardinality leg at PAYLOAD level: one key carries all 12,000
+// declared locales PLUS one extra valid-shape locale ("qx" — a 2-letter base,
+// guaranteed outside the 3-letter generated set), so len(values) !=
+// len(locales) and the pre-fix cardinality gate is TRUE — the path the
+// equal-cardinality near-linear matrix never exercises. The shipped parser
+// must reject 400 validation_failed with Details {reason unknown_locale}
+// naming the extra locale within the defined ceiling (the same 20 s bound as
+// the near-linear leg; the shipped unknown-first scan is O(V) map lookups and
+// measures in the low milliseconds, logged below). What this leg proves: the
+// gate-true path rejects correctly with details at payload level. What it
+// does not prove alone: the literal pre-fix gated loop also rejects this
+// payload with the same code (its nested loop rejects at the first unknown
+// value in map order), so the code assertion is not the discriminator — the
+// deterministic discriminator is the both-wrong leg below, and the
+// performance discriminator is the large-L unit leg below that.
+func TestExactReplaceParseMismatchedCardinalityRejects(t *testing.T) {
+	const (
+		localeCount    = 12000
+		ceilingSeconds = 20 // defined bound (ruling M-2d: define the bound, log it)
+	)
+	locales := fixRoundLocales(localeCount)
+	vals := make(map[string]*string, localeCount+1)
+	for _, locale := range locales {
+		vals[locale] = nil
+	}
+	vals["qx"] = nil // the extra unknown locale (2-letter base, outside the 3-letter set)
+	keys := []fixRoundKeySpec{{ns: "app", key: "k0000", vals: vals}}
+	raw := buildFixRoundDesiredJSON(t, locales, keys)
+
+	start := time.Now()
+	_, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw, "")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("mismatched-cardinality payload (all locales + 1 extra) accepted, want a 400 rejection")
+	}
+	var svcErr *Error
+	if !errors.As(err, &svcErr) || svcErr.Code != CodeValidationFailed {
+		t.Fatalf("mismatched-cardinality rejection = %v, want 400 %s", err, CodeValidationFailed)
+	}
+	if len(svcErr.Details) != 1 || svcErr.Details[0].Reason != "unknown_locale" {
+		t.Fatalf("mismatched-cardinality details = %+v, want one {reason unknown_locale}", svcErr.Details)
+	}
+	if !strings.Contains(svcErr.Details[0].Message, "qx") {
+		t.Errorf("mismatched-cardinality detail message = %q, want it to name the extra locale qx", svcErr.Details[0].Message)
+	}
+	t.Logf("mismatched-cardinality evidence: %d locales + 1 extra, %d payload bytes, rejected in %s (ceiling %ds)",
+		localeCount, len(raw), elapsed, ceilingSeconds)
+	if elapsed > ceilingSeconds*time.Second {
+		t.Errorf("mismatched-cardinality rejection took %s, over the %ds ceiling", elapsed, ceilingSeconds)
+	}
+}
+
+// TestExactReplaceCheckKeyValuesUnknownFirstMismatched is the round-2 D-44
+// DETERMINISTIC discriminator between the shipped validation and the literal
+// pre-fix gated loop, on a BOTH-WRONG mismatched-cardinality map: the values
+// map omits declared locales AND carries an unknown locale. The shipped
+// unknown-first ordering (D-23: unknown-locale is checked first so a
+// both-wrong map deterministically reports the unknown locale) answers 400
+// validation_failed with Details {reason unknown_locale} naming the extra;
+// the literal pre-fix loop checks the missing locales FIRST and answers 400
+// desired_state_incomplete naming a missing locale. The codes differ, so
+// temporarily restoring the pre-fix gated loop makes this test FAIL
+// deterministically (mutation-verified, no timing involved).
+func TestExactReplaceCheckKeyValuesUnknownFirstMismatched(t *testing.T) {
+	localeSet := map[string]struct{}{"en": {}, "de": {}, "fr": {}}
+	values := map[string]canonical.Value{
+		"en": {},                         // present
+		"qx": {Present: true, Text: "x"}, // unknown extra; de and fr are missing
+	}
+	err := checkDesiredStateKeyValues("app", "k", values, localeSet)
+	if err == nil {
+		t.Fatal("both-wrong mismatched map accepted, want a 400 rejection")
+	}
+	var svcErr *Error
+	if !errors.As(err, &svcErr) {
+		t.Fatalf("rejection is not a service *Error: %T %v", err, err)
+	}
+	if svcErr.Code != CodeValidationFailed {
+		t.Errorf("both-wrong mismatched code = %q, want %s (unknown-first, D-23); the literal pre-fix gated loop answers %s here — mutation-verified",
+			svcErr.Code, CodeValidationFailed, CodeDesiredStateIncomplete)
+	}
+	if len(svcErr.Details) != 1 || svcErr.Details[0].Reason != "unknown_locale" {
+		t.Errorf("both-wrong mismatched details = %+v, want one {reason unknown_locale}", svcErr.Details)
+	} else if !strings.Contains(svcErr.Details[0].Message, "qx") {
+		t.Errorf("both-wrong detail message = %q, want it to name the unknown locale qx", svcErr.Details[0].Message)
+	}
+}
+
+// TestExactReplaceCheckKeyValuesMismatchedNearLinear is the round-2 D-44
+// PERFORMANCE discriminator on the gate-true path, at unit level so the
+// matrix size is not payload-bound: L locales with each value map carrying
+// all L locales plus one extra (cardinality mismatched → the pre-fix gate is
+// TRUE). The shipped validation is O(V+L) hash lookups and rejects at the
+// first unknown locale in map order — measured in the low milliseconds,
+// logged below — within the defined bound. The literal pre-fix gated loop
+// (temporarily restored for the mutation check, adapted to the set signature
+// with the locale slice rebuilt from the set) burns O(position × L)
+// comparisons before rejecting at the first unknown value in map order —
+// expected ~L²/4 comparisons, orders of magnitude over the bound — so the
+// mutation run fails this leg's ceiling (mutation-verified; the measured
+// pre-fix elapsed is recorded in the decisions log D-44). The bound is
+// defined and logged here per ruling M-2(d).
+func TestExactReplaceCheckKeyValuesMismatchedNearLinear(t *testing.T) {
+	const (
+		localeCount    = 200000
+		ceilingSeconds = 2 // defined bound; shipped measures in the low tens of ms (logged)
+	)
+	localeSet := make(map[string]struct{}, localeCount)
+	values := make(map[string]canonical.Value, localeCount+1)
+	for i := 0; i < localeCount; i++ {
+		locale := fmt.Sprintf("l%06d", i)
+		localeSet[locale] = struct{}{}
+		values[locale] = canonical.Value{}
+	}
+	values["zz-extra"] = canonical.Value{} // the one unknown extra (gate TRUE)
+
+	start := time.Now()
+	err := checkDesiredStateKeyValues("app", "k", values, localeSet)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("large-L mismatched map accepted, want a 400 rejection")
+	}
+	var svcErr *Error
+	if !errors.As(err, &svcErr) || svcErr.Code != CodeValidationFailed {
+		t.Fatalf("large-L mismatched rejection = %v, want 400 %s", err, CodeValidationFailed)
+	}
+	if len(svcErr.Details) != 1 || svcErr.Details[0].Reason != "unknown_locale" {
+		t.Errorf("large-L mismatched details = %+v, want one {reason unknown_locale}", svcErr.Details)
+	}
+	t.Logf("large-L mismatched evidence: %d locales + 1 extra, rejected in %s (ceiling %ds)",
+		localeCount, elapsed, ceilingSeconds)
+	if elapsed > ceilingSeconds*time.Second {
+		t.Errorf("large-L mismatched rejection took %s, over the %ds ceiling — the per-key validation regressed toward O(V×L)", elapsed, ceilingSeconds)
 	}
 }
 

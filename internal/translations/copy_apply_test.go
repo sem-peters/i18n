@@ -929,10 +929,17 @@ func TestCopyApplyFailureInjectionRollsBack(t *testing.T) {
 			seedCopyContent(t, fixture.testFixture, application.ID)
 
 			preview := fixture.copyPreview(t, actor, application.Slug, "prod")
+			// A PLAIN non-storage handler error (no sentinel in the chain):
+			// the D-42 wrapper must NOT abort-classify it — plain handler
+			// errors keep the primitive's designed recovery_required semantics
+			// (poisoned key, never auto-re-executed). This leg is the
+			// round-2 mutation pin against an over-broad wrapper: if
+			// abortKnownRollbackStorageFailure wrapped ALL handler errors,
+			// the classification and poisoned-retry assertions below fail.
 			injected := errors.New("injected mid-apply failure")
-			fired := false
+			fires := 0
 			fixture.service.copyApplyAfterWritesHook = func(ctx context.Context) error {
-				fired = true
+				fires++
 				return injected
 			}
 			defer func() { fixture.service.copyApplyAfterWritesHook = nil }()
@@ -947,8 +954,17 @@ func TestCopyApplyFailureInjectionRollsBack(t *testing.T) {
 			if !errors.Is(err, injected) && !strings.Contains(err.Error(), "injected mid-apply failure") {
 				t.Fatalf("apply error = %v, want the injected failure (recovery)", err)
 			}
-			if !fired {
-				t.Fatal("the after-writes hook never fired — the mid-apply window was not exercised")
+			if fires != 1 {
+				t.Fatalf("after-writes hook fired %d times, want exactly 1 (the mid-apply window was exercised once)", fires)
+			}
+			// D-44 round-2 pin: a plain non-storage handler error through the
+			// D-42 wrapper still classifies 503 idempotency_recovery_required
+			// — NOT a fresh un-poisoned abort. An over-broad wrapper (wrapping
+			// every handler error in AbortWithoutRecord) returns the cause
+			// fresh here and fails this assertion.
+			var idemErr *idempotency.Error
+			if !errors.As(err, &idemErr) || idemErr.Code != "idempotency_recovery_required" {
+				t.Errorf("plain-error apply classification = %v, want idempotency_recovery_required (the D-42 wrapper must not abort-classify plain errors)", err)
 			}
 			// No partial mirror, no orphan event, no revision advance. The
 			// receipt consumption rolled back too (the receipt row count is
@@ -961,7 +977,7 @@ func TestCopyApplyFailureInjectionRollsBack(t *testing.T) {
 				t.Fatalf("orphan outbox event survived the rollback: before %d after %d", before.events, after.events)
 			}
 			if after.prodRevision != before.prodRevision {
-				t.Fatalf("revision advanced despite the rollback: before %d after %d", before.prodRevision, after.prodRevision)
+				t.Fatalf("revision advanced despite the rollback: %d → %d", before.prodRevision, after.prodRevision)
 			}
 			record, err := fixture.receipts.Lookup(bg, preview.Receipt.Token)
 			if err != nil {
@@ -972,6 +988,18 @@ func TestCopyApplyFailureInjectionRollsBack(t *testing.T) {
 			}
 			if record.ConsumedAt != nil {
 				t.Errorf("receipt consumed at %v despite the rolled-back apply", record.ConsumedAt)
+			}
+			// D-44 round-2 pin: the key is POISONED for a plain handler error
+			// — a same-key retry answers recovery_required WITHOUT
+			// re-executing (the hook must not fire again). An over-broad
+			// wrapper would un-poison the key and re-execute here.
+			_, retryErr := fixture.service.ApplyPreviousCopy(bg, actor, cmd)
+			var retryIdemErr *idempotency.Error
+			if !errors.As(retryErr, &retryIdemErr) || retryIdemErr.Code != "idempotency_recovery_required" {
+				t.Errorf("plain-error same-key retry = %v, want idempotency_recovery_required (poisoned key, no re-execution)", retryErr)
+			}
+			if fires != 1 {
+				t.Errorf("after-writes hook fired %d times after the same-key retry, want 1 (the poisoned key must not re-execute)", fires)
 			}
 		})
 	}
@@ -986,8 +1014,11 @@ func TestCopyApplyFailureInjectionRollsBack(t *testing.T) {
 // cause FRESH (never idempotency_recovery_required), leave zero writes and an
 // unconsumed receipt, and a SAME-KEY retry must re-elect and re-execute (the
 // key is not poisoned). Plain non-storage handler errors keep the designed
-// recovery_required semantics (TestCopyApplyFailureInjectionRollsBack above
-// and the registered write_idempotency recovery_required_no_reexecution case).
+// recovery_required semantics — asserted at flow level by
+// TestCopyApplyFailureInjectionRollsBack above (classification +
+// poisoned-key no-reexecution through the D-42 wrapper; the round-2 D-44
+// mutation pin against an over-broad wrapper) and at primitive level by the
+// registered write_idempotency recovery_required_no_reexecution case.
 func TestCopyApplyKnownRollbackStorageFailureMapsFresh(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {

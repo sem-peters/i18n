@@ -2,10 +2,12 @@ package conformance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -503,7 +505,10 @@ func exactReplaceRestSnapshotRefreshAfterApply(t *testing.T, ctx *Context) {
 //   - limit/order variants are hashed exactly (wire-distinct spellings under
 //     one key → 409 idempotency_payload_mismatch);
 //   - a concurrent edit between pages invalidates the bound snapshot → 409
-//     (the continuation never paginates outside the receipt's snapshot).
+//     (7a: the same body hits the stale-basis path → revision_conflict; 7b: a
+//     re-based body presenting the old receipt hits the binding check →
+//     receipt_stale — the continuation never paginates outside the receipt's
+//     snapshot; round-2 D-44 implemented this previously overclaimed leg).
 func exactReplacePreviewContinuationCursorMatrix(t *testing.T, ctx *Context) {
 	fixture := newP4_007HTTPFixture(t, ctx)
 	bg := context.Background()
@@ -624,10 +629,35 @@ func exactReplacePreviewContinuationCursorMatrix(t *testing.T, ctx *Context) {
 	desc := post(previewPath+"?limit=1&order=desc", body, orderKey, nil)
 	requireAPIError(t, desc, 409, "idempotency_payload_mismatch")
 
-	// (7) An expired receipt → 409 receipt_expired: advance the clock past
+	// (7) A concurrent edit between pages invalidates the bound snapshot →
+	// 409 (the continuation never paginates outside the receipt's snapshot).
+	// Round-2 D-44: this leg implements the matrix comment's promise (it
+	// previously overclaimed an unimplemented leg, lesson 12). Two shapes:
+	// (7a) the same re-uploaded body (declaring the pre-edit revision) hits
+	// the stale-basis path → recorded 409 revision_conflict (via
+	// exact_replace_snapshot_changed); (7b) a re-based body (declaring the
+	// post-edit revision) presenting the OLD receipt hits the receipt binding
+	// check → recorded 409 receipt_stale (the stored binding no longer matches
+	// the fresh plan).
+	put("prod", "app", "hello", "en", "Hello concurrent") // direct store edit between pages
+	movedSameBody := post(contPath, body, ctx.NextULID().String(), receiptHeader)
+	requireAPIError(t, movedSameBody, 409, "revision_conflict")
+
+	newContentRev, err := domain.EnvironmentContentRevisionOn(bg, ctx.DB, ctx.Backend, app.ID, "prod")
+	if err != nil {
+		t.Fatalf("post-edit content revision: %v", err)
+	}
+	rebasedBody := string(buildERDesiredJSON(t, "acme", "prod", fmt.Sprintf("%d", newContentRev), fmt.Sprintf("%d", revisions.StructureRevision), locales, namespaces, desiredKeys))
+	movedRebased := post(contPath, rebasedBody, ctx.NextULID().String(), receiptHeader)
+	requireAPIError(t, movedRebased, 409, "receipt_stale")
+
+	// (8) An expired receipt → 409 receipt_expired: advance the clock past
 	// the fixed 900-second validity and continue with the cursor + receipt.
+	// The re-based body (declaring the post-edit revision) keeps the declared
+	// basis current after leg (7)'s edit, so the expiry check — not the
+	// stale-basis path — classifies this continuation.
 	ctx.Clock.Advance(901 * time.Second)
-	expired := post(contPath, body, ctx.NextULID().String(), receiptHeader)
+	expired := post(contPath, rebasedBody, ctx.NextULID().String(), receiptHeader)
 	requireAPIError(t, expired, 409, "receipt_expired")
 }
 
@@ -785,5 +815,263 @@ func exactReplaceReceiptRouteFamilyIsolationReverse(t *testing.T, ctx *Context) 
 			map[string]string{"Content-Type": "application/vnd.i18n.canonical+json;schema=1", "X-I18N-Receipt": copyToken}))
 	if copyOk.Code != http.StatusOK {
 		t.Errorf("copy session own-receipt apply = %d, want 200 (body %s)", copyOk.Code, copyOk.Body.String())
+	}
+}
+
+// exactReplaceRecordedCompletenessDetailsWirePin proves the P4-007 round-2
+// coordinator ruling D-44 on the wire: the payload-level completeness
+// rejections (omits_application_locale / omits_application_namespace) carry
+// their {field, reason, message} details on BOTH routes and on the replay.
+// Before D-44 the apply route's RECORDED completeness rejections dropped the
+// details at three points (recorded-failure converter → recorded outcome →
+// wire renderer), so within one error family the preview identified the
+// offending locale while the data-critical apply route answered details:[].
+// The fix carries the details in the bounded recorded summary — the single
+// persisted source of truth — so the first-execution error envelope and the
+// idempotent-replay envelope both identify the offense:
+//   - preview (fresh 400; the plan compute precedes the primitive) →
+//     structured error envelope with details[0].reason == the omission token;
+//   - apply (RECORDED 400, golden-matrix executionStarts=1) → first-execution
+//     structured error envelope carries the same details, zero writes;
+//   - same-key apply retry → idempotent-replay envelope whose summary carries
+//     the same details (replays identify the offense too).
+//
+// The receipt token comes from a real preview of the VALID payload: the
+// in-tx completeness re-verification runs before the receipt validation, so
+// the recorded 400 fires first (fail-closed precedence, D-21).
+func exactReplaceRecordedCompletenessDetailsWirePin(t *testing.T, ctx *Context) {
+	fixture := newP4_007HTTPFixture(t, ctx, "acme-det")
+	bg := context.Background()
+	app := fixture.app
+	store := domain.NewTranslationStore(ctx.DB, ctx.Backend,
+		domain.WithClock(ctx.Clock.Now),
+		domain.WithIDGenerator(fixture.base.newID),
+	)
+	if _, err := store.PutValue(bg, app.ID, "prod", "app", "a.literal", "en", "Old"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	revisions, err := fixture.base.applications.Revisions(bg, app.ID)
+	if err != nil {
+		t.Fatalf("revisions: %v", err)
+	}
+	contentRev, err := domain.EnvironmentContentRevisionOn(bg, ctx.DB, ctx.Backend, app.ID, "prod")
+	if err != nil {
+		t.Fatalf("content revision: %v", err)
+	}
+	contentRevStr := strconv.FormatInt(contentRev, 10)
+	structRevStr := strconv.FormatInt(revisions.StructureRevision, 10)
+
+	previewPath := "/v1/applications/acme-det/environments/prod/exact-replace:preview"
+	applyPath := "/v1/applications/acme-det/environments/prod/exact-replace:apply"
+	contentType := map[string]string{"Content-Type": "application/vnd.i18n.canonical+json;schema=1"}
+
+	// One valid key (both application locales present) for the valid payload
+	// and the namespace-omission payload.
+	enVal, deVal := "Hello", "Hallo"
+	validKeys := []erFixKeySpec{
+		{ns: "app", key: "a.literal", vals: map[string]*string{"en": &enVal, "de": &deVal}},
+	}
+	validRaw := buildERDesiredJSON(t, "acme-det", "prod", contentRevStr, structRevStr,
+		[]string{"en", "de"}, []string{"admin", "app"}, validKeys)
+	validPreview := doRequest(t, fixture.handler, http.MethodPost, previewPath, string(validRaw),
+		mergeHeaders(bearerAuth(fixture.secret), withIdempotencyKey(ctx.NextULID().String()), contentType))
+	if validPreview.Code != http.StatusOK {
+		t.Fatalf("valid preview status = %d, want 200 (body %s)", validPreview.Code, validPreview.Body.String())
+	}
+	token, _ := decodeCanonical(t, validPreview)["receipt"].(string)
+	if token == "" {
+		t.Fatalf("valid preview missing receipt: %v", decodeCanonical(t, validPreview))
+	}
+	eventsBefore := countRows(t, ctx, "outbox_events")
+
+	// erDecodeErrorEnvelope decodes one structured error envelope's code and
+	// details from the wire body.
+	type wireDetail struct {
+		Field   string `json:"field"`
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+	}
+	decodeError := func(rec *httptest.ResponseRecorder) (string, []wireDetail) {
+		t.Helper()
+		var envelope struct {
+			Error struct {
+				Code    string       `json:"code"`
+				Details []wireDetail `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("decode error envelope: %v (body %s)", err, rec.Body.String())
+		}
+		return envelope.Error.Code, envelope.Error.Details
+	}
+
+	// ---- locale omission: payload locales ["en"] omit application locale "de".
+	// Keys carry only "en" values, so the per-key parser rule (values == the
+	// payload's own locale set) accepts and the SERVICE completeness check
+	// classifies the payload-level omission.
+	enOnly := "Hello"
+	localeOmittedKeys := []erFixKeySpec{
+		{ns: "app", key: "a.literal", vals: map[string]*string{"en": &enOnly}},
+		{ns: "admin", key: "b.literal", vals: map[string]*string{"en": &enOnly}},
+	}
+	localeOmittedRaw := buildERDesiredJSON(t, "acme-det", "prod", contentRevStr, structRevStr,
+		[]string{"en"}, []string{"admin", "app"}, localeOmittedKeys)
+
+	// (a) PREVIEW → fresh 400 with the details on the wire.
+	previewRec := doRequest(t, fixture.handler, http.MethodPost, previewPath, string(localeOmittedRaw),
+		mergeHeaders(bearerAuth(fixture.secret), withIdempotencyKey(ctx.NextULID().String()), contentType))
+	if previewRec.Code != http.StatusBadRequest {
+		t.Fatalf("locale-omitted preview status = %d, want 400 (body %s)", previewRec.Code, previewRec.Body.String())
+	}
+	code, details := decodeError(previewRec)
+	if code != "desired_state_incomplete" {
+		t.Errorf("locale-omitted preview code = %q, want desired_state_incomplete", code)
+	}
+	if len(details) != 1 || details[0].Reason != "omits_application_locale" {
+		t.Errorf("locale-omitted preview details = %+v, want one {reason omits_application_locale}", details)
+	} else {
+		if details[0].Field != "locales" {
+			t.Errorf("locale-omitted preview detail field = %q, want locales", details[0].Field)
+		}
+		if !strings.Contains(details[0].Message, "de") {
+			t.Errorf("locale-omitted preview detail message = %q, want it to name the omitted locale de", details[0].Message)
+		}
+	}
+
+	// (b) APPLY → RECORDED 400 (executionStarts=1) with the same details on
+	// the first-execution wire, zero writes.
+	applyKey := ctx.NextULID().String()
+	applyRec := doRequest(t, fixture.handler, http.MethodPost, applyPath, string(localeOmittedRaw),
+		mergeHeaders(bearerAuth(fixture.secret), withIdempotencyKey(applyKey), contentType,
+			map[string]string{"X-I18N-Receipt": token}))
+	if applyRec.Code != http.StatusBadRequest {
+		t.Fatalf("locale-omitted apply status = %d, want 400 (body %s)", applyRec.Code, applyRec.Body.String())
+	}
+	code, details = decodeError(applyRec)
+	if code != "desired_state_incomplete" {
+		t.Errorf("locale-omitted apply code = %q, want desired_state_incomplete", code)
+	}
+	if len(details) != 1 || details[0].Reason != "omits_application_locale" {
+		t.Errorf("locale-omitted apply details = %+v, want one {reason omits_application_locale} (D-44)", details)
+	} else if !strings.Contains(details[0].Message, "de") {
+		t.Errorf("locale-omitted apply detail message = %q, want it to name de", details[0].Message)
+	}
+	if applyRec.Header().Get("Idempotency-Replayed") != "false" {
+		t.Errorf("locale-omitted apply Idempotency-Replayed = %q, want false (first recorded execution)",
+			applyRec.Header().Get("Idempotency-Replayed"))
+	}
+	cells, _ := readEnvCellsDirect(t, store, app.ID, "prod")
+	if cells["app/a.literal/en"] != "Old" {
+		t.Errorf("locale-omitted apply wrote content: cell = %q, want the untouched Old", cells["app/a.literal/en"])
+	}
+	if got := countRows(t, ctx, "outbox_events"); got != eventsBefore {
+		t.Errorf("locale-omitted apply outbox events = %d, want unchanged %d", got, eventsBefore)
+	}
+
+	// (c) same-key RETRY → the idempotent-replay envelope carries the same
+	// details inside its summary (the recorded summary is the persisted
+	// source of truth).
+	replayRec := doRequest(t, fixture.handler, http.MethodPost, applyPath, string(localeOmittedRaw),
+		mergeHeaders(bearerAuth(fixture.secret), withIdempotencyKey(applyKey), contentType,
+			map[string]string{"X-I18N-Receipt": token}))
+	if replayRec.Code != http.StatusBadRequest {
+		t.Fatalf("locale-omitted replay status = %d, want 400 (body %s)", replayRec.Code, replayRec.Body.String())
+	}
+	if replayRec.Header().Get("Idempotency-Replayed") != "true" {
+		t.Errorf("locale-omitted replay Idempotency-Replayed = %q, want true", replayRec.Header().Get("Idempotency-Replayed"))
+	}
+	var replayEnv struct {
+		Kind           string `json:"kind"`
+		OriginalStatus int    `json:"originalStatus"`
+		Summary        struct {
+			Details []wireDetail `json:"details"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(replayRec.Body.Bytes(), &replayEnv); err != nil {
+		t.Fatalf("decode replay envelope: %v (body %s)", err, replayRec.Body.String())
+	}
+	if replayEnv.Kind != "idempotent-replay" || replayEnv.OriginalStatus != 400 {
+		t.Errorf("locale-omitted replay envelope = kind %q originalStatus %d, want idempotent-replay 400",
+			replayEnv.Kind, replayEnv.OriginalStatus)
+	}
+	if len(replayEnv.Summary.Details) != 1 || replayEnv.Summary.Details[0].Reason != "omits_application_locale" {
+		t.Errorf("locale-omitted replay summary details = %+v, want one {reason omits_application_locale} (D-44)",
+			replayEnv.Summary.Details)
+	}
+
+	// ---- namespace omission: payload namespaces ["app"] omit "admin".
+	namespaceOmittedRaw := buildERDesiredJSON(t, "acme-det", "prod", contentRevStr, structRevStr,
+		[]string{"en", "de"}, []string{"app"}, validKeys)
+
+	// (d) PREVIEW → fresh 400 with omits_application_namespace details.
+	nsPreviewRec := doRequest(t, fixture.handler, http.MethodPost, previewPath, string(namespaceOmittedRaw),
+		mergeHeaders(bearerAuth(fixture.secret), withIdempotencyKey(ctx.NextULID().String()), contentType))
+	if nsPreviewRec.Code != http.StatusBadRequest {
+		t.Fatalf("namespace-omitted preview status = %d, want 400 (body %s)", nsPreviewRec.Code, nsPreviewRec.Body.String())
+	}
+	code, details = decodeError(nsPreviewRec)
+	if code != "desired_state_incomplete" {
+		t.Errorf("namespace-omitted preview code = %q, want desired_state_incomplete", code)
+	}
+	if len(details) != 1 || details[0].Reason != "omits_application_namespace" {
+		t.Errorf("namespace-omitted preview details = %+v, want one {reason omits_application_namespace}", details)
+	} else {
+		if details[0].Field != "namespaces" {
+			t.Errorf("namespace-omitted preview detail field = %q, want namespaces", details[0].Field)
+		}
+		if !strings.Contains(details[0].Message, "admin") {
+			t.Errorf("namespace-omitted preview detail message = %q, want it to name admin", details[0].Message)
+		}
+	}
+
+	// (e) APPLY → RECORDED 400 with omits_application_namespace details.
+	nsApplyKey := ctx.NextULID().String()
+	nsApplyRec := doRequest(t, fixture.handler, http.MethodPost, applyPath, string(namespaceOmittedRaw),
+		mergeHeaders(bearerAuth(fixture.secret), withIdempotencyKey(nsApplyKey), contentType,
+			map[string]string{"X-I18N-Receipt": token}))
+	if nsApplyRec.Code != http.StatusBadRequest {
+		t.Fatalf("namespace-omitted apply status = %d, want 400 (body %s)", nsApplyRec.Code, nsApplyRec.Body.String())
+	}
+	code, details = decodeError(nsApplyRec)
+	if code != "desired_state_incomplete" {
+		t.Errorf("namespace-omitted apply code = %q, want desired_state_incomplete", code)
+	}
+	if len(details) != 1 || details[0].Reason != "omits_application_namespace" {
+		t.Errorf("namespace-omitted apply details = %+v, want one {reason omits_application_namespace} (D-44)", details)
+	}
+
+	// (f) same-key RETRY → replay envelope summary carries the namespace detail.
+	nsReplayRec := doRequest(t, fixture.handler, http.MethodPost, applyPath, string(namespaceOmittedRaw),
+		mergeHeaders(bearerAuth(fixture.secret), withIdempotencyKey(nsApplyKey), contentType,
+			map[string]string{"X-I18N-Receipt": token}))
+	if nsReplayRec.Code != http.StatusBadRequest {
+		t.Fatalf("namespace-omitted replay status = %d, want 400 (body %s)", nsReplayRec.Code, nsReplayRec.Body.String())
+	}
+	var nsReplayEnv struct {
+		Kind           string `json:"kind"`
+		OriginalStatus int    `json:"originalStatus"`
+		Summary        struct {
+			Details []wireDetail `json:"details"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(nsReplayRec.Body.Bytes(), &nsReplayEnv); err != nil {
+		t.Fatalf("decode namespace replay envelope: %v (body %s)", err, nsReplayRec.Body.String())
+	}
+	if nsReplayEnv.Kind != "idempotent-replay" || nsReplayEnv.OriginalStatus != 400 {
+		t.Errorf("namespace-omitted replay envelope = kind %q originalStatus %d, want idempotent-replay 400",
+			nsReplayEnv.Kind, nsReplayEnv.OriginalStatus)
+	}
+	if len(nsReplayEnv.Summary.Details) != 1 || nsReplayEnv.Summary.Details[0].Reason != "omits_application_namespace" {
+		t.Errorf("namespace-omitted replay summary details = %+v, want one {reason omits_application_namespace} (D-44)",
+			nsReplayEnv.Summary.Details)
+	}
+
+	// No write leaked anywhere across all six legs.
+	cells, _ = readEnvCellsDirect(t, store, app.ID, "prod")
+	if cells["app/a.literal/en"] != "Old" {
+		t.Errorf("final cell = %q, want the untouched Old (no leg wrote content)", cells["app/a.literal/en"])
+	}
+	if got := countRows(t, ctx, "outbox_events"); got != eventsBefore {
+		t.Errorf("final outbox events = %d, want unchanged %d", got, eventsBefore)
 	}
 }

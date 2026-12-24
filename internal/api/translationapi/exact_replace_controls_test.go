@@ -199,6 +199,28 @@ func TestExactReplaceRouteOrderingM1(t *testing.T) {
 		t.Errorf("unauthorized code = %q, want %q", envelope.Error.Code, CodePermissionDenied)
 	}
 
+	// (1c) APPLY-route mirror of (1a): unauthenticated + malformed body → 401
+	// on the apply route too (round-2 D-44: the ordering pin previously ran
+	// its 401/403 legs on the preview route only; the apply handler's gate
+	// order is symmetric — authn+authz precede the body read and the receipt
+	// validation, so no receipt header is needed for these legs).
+	recorder = erWireRequest(t, fixture, http.MethodPost, applyPath, badBody, fixture.nextKey(), nil, false)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated malformed apply status = %d, want 401 (body %s)", recorder.Code, recorder.Body.String())
+	}
+	if envelope := erDecodeError(t, recorder); envelope.Error.Code != "authentication_required" {
+		t.Errorf("unauthenticated apply code = %q, want authentication_required", envelope.Error.Code)
+	}
+
+	// (1d) APPLY-route mirror of (1b): no-read key + malformed body → 403.
+	recorder = erWireRequest(t, &noReadFixture, http.MethodPost, applyPath, badBody, fixture.nextKey(), nil, true)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized malformed apply status = %d, want 403 (body %s)", recorder.Code, recorder.Body.String())
+	}
+	if envelope := erDecodeError(t, recorder); envelope.Error.Code != CodePermissionDenied {
+		t.Errorf("unauthorized apply code = %q, want %q", envelope.Error.Code, CodePermissionDenied)
+	}
+
 	// (2) Control: the same malformed body with valid credentials → the
 	// registered parse 400 unknown_field (the parse runs after the gate).
 	recordsBefore := countRows(t, fixture, "idempotency_records")
@@ -306,6 +328,15 @@ func TestExactReplaceRouteOrderingM1(t *testing.T) {
 	}
 	if envelope := erDecodeError(t, recorder); envelope.Error.Code != CodePayloadTooLarge {
 		t.Errorf("over-cap code = %q, want %q", envelope.Error.Code, CodePayloadTooLarge)
+	}
+	// APPLY-route mirror (round-2 D-44): the same configured cap fires during
+	// the apply route's read too — every ordering leg now runs on BOTH routes.
+	recorder = erWireRequest(t, capped, http.MethodPost, applyPath, overCap, capped.nextKey(), nil, true)
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-cap apply status = %d, want 413 (body %s)", recorder.Code, recorder.Body.String())
+	}
+	if envelope := erDecodeError(t, recorder); envelope.Error.Code != CodePayloadTooLarge {
+		t.Errorf("over-cap apply code = %q, want %q", envelope.Error.Code, CodePayloadTooLarge)
 	}
 	// A valid payload under the cap is accepted (the ceiling does not
 	// reject legitimate near-cap bodies).
@@ -423,5 +454,64 @@ func TestExactReplaceApplyRouteInTxDeniedCarriesNoReplayHeaders(t *testing.T) {
 	}
 	if got := countRows(t, fixture, "outbox_events"); got != eventsBefore+1 {
 		t.Errorf("outbox events after retry = %d, want %d (exactly one fresh execution)", got, eventsBefore+1)
+	}
+}
+
+// TestExactReplaceBodySemaphoreDefault pins NewHandler's DEFAULT dedicated
+// exact-replace body-buffering semaphore (P4-007 round-2 D-44, handler.go:281):
+// the fix-round M-1 ruling made the 4-slot bound the production default so
+// every composition root gets bounded body buffering without extra wiring.
+// TestExactReplaceRouteOrderingM1 always injects its own semaphore via
+// WithExactReplaceBodyConcurrencyLimit, so deleting the NewHandler default
+// line (production → nil → UNBOUNDED body buffering) passed every test before
+// this pin. The fixture here passes NO concurrency option, so the default
+// must be live; the drain leg executes the bound (4 acquisitions succeed, the
+// 5th fails, release re-opens a slot).
+func TestExactReplaceBodySemaphoreDefault(t *testing.T) {
+	fixture := newRoutesFixtureWithHookAndOptions(t,
+		contract.Config{Backend: contract.BackendSQLite, Directory: t.TempDir()},
+		nil, // no hook, and NO WithExactReplaceBodyConcurrencyLimit option
+	)
+	sem := fixture.api.exactReplaceBodySemaphore
+	if sem == nil {
+		t.Fatal("NewHandler default exact-replace body semaphore is nil — production body buffering would be unbounded (the M-1 dedicated bound must default to 4 slots)")
+	}
+	if got := sem.Capacity(); got != defaultExactReplaceBodyConcurrency {
+		t.Errorf("default body semaphore capacity = %d, want %d", got, defaultExactReplaceBodyConcurrency)
+	}
+	for i := 0; i < defaultExactReplaceBodyConcurrency; i++ {
+		if !sem.Acquire() {
+			t.Fatalf("acquire %d failed, want success (default capacity %d)", i+1, defaultExactReplaceBodyConcurrency)
+		}
+	}
+	if sem.Acquire() {
+		t.Error("acquire beyond the default capacity succeeded, want failure (the dedicated bound is 4 slots)")
+	}
+	for i := 0; i < defaultExactReplaceBodyConcurrency; i++ {
+		sem.Release()
+	}
+	if !sem.Acquire() {
+		t.Error("acquire after release failed, want success (released slots re-open)")
+	}
+	sem.Release()
+
+	// The option still overrides the default (nil disables; a custom
+	// semaphore replaces it) — the M-1 configurability half of the ruling.
+	custom := overload.NewSemaphore(7)
+	fixture2 := newRoutesFixtureWithHookAndOptions(t,
+		contract.Config{Backend: contract.BackendSQLite, Directory: t.TempDir()},
+		nil,
+		WithExactReplaceBodyConcurrencyLimit(custom),
+	)
+	if fixture2.api.exactReplaceBodySemaphore != custom {
+		t.Error("WithExactReplaceBodyConcurrencyLimit did not replace the default semaphore")
+	}
+	fixture3 := newRoutesFixtureWithHookAndOptions(t,
+		contract.Config{Backend: contract.BackendSQLite, Directory: t.TempDir()},
+		nil,
+		WithExactReplaceBodyConcurrencyLimit(nil),
+	)
+	if fixture3.api.exactReplaceBodySemaphore != nil {
+		t.Error("WithExactReplaceBodyConcurrencyLimit(nil) did not disable the semaphore")
 	}
 }

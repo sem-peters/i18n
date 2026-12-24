@@ -80,9 +80,16 @@ headers, M-8 attack-matrix completeness, minors) are implemented in the fix roun
   slot. cmd/server does not pass the option: production runs the `NewHandler` default of 4.
   The handler re-derives the request context with the resolved application
   (`translations.WithResolvedApplication`) so the resolved-application cancellation semantics
-  survive the reordering. Pinned by `TestExactReplaceRouteOrderingM1` (401/403 before parse on
-  both routes, dedicated-semaphore drain → 503 `overloaded` with zero records, release →
-  same-key 200, body-cap 413).
+  survive the reordering. Pinned by `TestExactReplaceRouteOrderingM1` — exactly what is
+  pinned where (round-2 D-44 corrected the earlier "both routes" overclaim): 401
+  `authentication_required` and 403 `permission_denied` before any body read on BOTH routes
+  (legs 1a/1b preview, 1c/1d apply), the parse-400 control with valid credentials (preview),
+  the dedicated-semaphore drain → 503 `overloaded` with zero records and release → same-key
+  200 on BOTH routes (legs 3/3b), the configured body cap → 413 `payload_too_large` during
+  the read on BOTH routes (leg 4 + apply mirror), and the per-key completeness Details on the
+  wire (leg 5, preview; the payload-level omission Details on both routes + replay are pinned
+  by the conformance case `recorded_completeness_details_wire_pin`, D-44). The apply route's
+  authz-before-body precedence is thereby pinned by an executing test, not code reading.
 - **Stale∧incomplete precedence divergence (fix round, D-41)**: when the declared basis is
   stale AND the payload is incomplete, APPLY returns the recorded 400
   `desired_state_incomplete` — completeness wins: the phase-C handler re-verifies completeness
@@ -111,13 +118,28 @@ headers, M-8 attack-matrix completeness, minors) are implemented in the fix roun
   structure; the per-key locale scan is NOT repeated — M-2/D-25). **Single-pass reality (M-3,
   fix round, D-26)**: the parser makes ONE pass over the wire bytes — NDJSON is framed and
   validated record-at-a-time via `canonical.ReadNDJSON` while the exact wire bytes tee into the
-  SHA-256 hasher once; the discarded first-pass `NDJSONHashes` is deleted; there is no
-  re-encoding pass and no second tree. The wire hash binds the payload: JSON uses the wire hash
-  as the desired-payload hash; NDJSON cross-checks the wire hash against the canonical
-  representation hash and fails closed with 500 on mismatch. Parse rejections carry registered
-  codes directly: `unknown_field`, `duplicate_key`, `invalid_json`, `invalid_canonical_json`,
-  `invalid_ndjson`, `validation_failed`, `desired_state_incomplete`, `payload_too_large` — with
-  the sort-violation split aligned across representations (D-37): a DUPLICATE field/namespace/key
+  SHA-256 hasher once; the discarded first-pass `NDJSONHashes` is deleted. Round-2 D-44 wording
+  correction (the earlier "no re-encoding pass and no second tree" was an absolute overclaim):
+  what was eliminated is the SEPARATE pass and the post-parse retention — on the JSON path
+  `canonical.Validate` still builds the generic tree and transiently emits the canonical
+  re-encoding inside the single pass, coexisting with the accumulating `DesiredState` during
+  the parse window; that transient coexistence is bounded by the 4-slot body semaphore and
+  covered by the proven 6× memory multiple (§memory). The wire hash binds the payload: JSON
+  uses the wire hash as the desired-payload hash; NDJSON cross-checks the wire hash against the
+  canonical representation hash and fails closed with 500 on mismatch. Record-only (D-44): the
+  JSON path has no NDJSON-style cross-check — safe today by construction, because the
+  registered JSON desired-payload algorithm IS the sha256 over the exact wire bytes (the wire
+  hash is used as-is, so there is no second domain to disagree with); the NDJSON cross-check
+  exists because its two hash domains (wire vs canonical representation) are distinct.
+  Parse rejections carry registered codes: `unknown_field`, `duplicate_key`, `invalid_json`,
+  `invalid_canonical_json`, `invalid_ndjson`, `validation_failed`, `desired_state_incomplete`,
+  `payload_too_large` (413 — enforced by the handler's ceiling-during-read and the parser's
+  normative ceiling), `translation_value_too_large` (413 — a per-value DOM-013 bound violation
+  inside `parseDesiredStateValues`; the service code maps to the registered wire code
+  `value_too_large` via `mapServiceCode`, so it is mapped rather than carried directly), and
+  `unsupported_media_type` (415 — the handler's media-type gate ahead of authn, not the parser).
+  Round-2 D-44 completed this list (it previously omitted the two 413/415 codes). With the
+  sort-violation split aligned across representations (D-37): a DUPLICATE field/namespace/key
   → `duplicate_key`; an ORDERING violation (unsorted keys/records) → `invalid_canonical_json`
   (JSON) / `invalid_ndjson` (NDJSON).
 - **Three hash domains, each pinned**: (1) `desiredPayloadHash` = SHA-256 over the EXACT wire
@@ -137,7 +159,13 @@ headers, M-8 attack-matrix completeness, minors) are implemented in the fix roun
   whole-environment comparison), retained once per in-flight request under the dedicated 4-slot
   body semaphore (§1). The memory-instrumentation test (`TestExactReplaceParseMemoryBounded`,
   32 MiB payload, `runtime.ReadMemStats` HeapAlloc delta) defines the bound as **6× the payload
-  size** and measures **4.24×** — the delta is the staged representation, because the raw wire
+  size** and measures **4.24×** — record-only caveats (round-2 D-44, perf re-review): the
+  measurement is a two-sample HeapAlloc delta, not peak sampling (a mid-window GC can understate
+  peak — the error direction favors passing; mitigated by the runtime.GC() before the baseline);
+  only the JSON path is instrumented (the NDJSON path's retained memory is unmeasured); and the
+  6× bound vs 4.24× measured leaves ~1.4× headroom — it catches a second full tree (~+2-3×) but
+  would not catch re-adding a ~1× transient (e.g., a retained re-encoding buffer). The delta is
+  the staged representation, because the raw wire
   buffer is built before the measurement window and released after parse. DFF-007 exempts exact
   replace from DOM-013's small-upsert limit. Suite evidence: `bounded_memory_large_payload`
   (2,000 keys × 2 locales preview + apply, plus over-ceiling 413 and near-ceiling accepted).
@@ -154,10 +182,24 @@ headers, M-8 attack-matrix completeness, minors) are implemented in the fix roun
   in-tx at apply phase C (the structure may have changed between phase A and the write tx;
   DFF-007 mandates the in-tx re-verification before any write). The plan construction
   (`desiredSideRows`) keeps a fail-closed backstop that rejects any unexpected locale rather than
-  silently dropping it (B-1 defense in depth). Near-linear behavior is pinned by
-  `TestExactReplaceParseNearLinear` (12,000 locales × 70 keys = 840k cells under a 20 s ceiling;
-  measured 3.74 s linear vs 55.2 s for the old quadratic scan — the teeth were verified by
-  temporarily patching the old scan back in).
+  silently dropping it (B-1 defense in depth). Near-linear behavior is pinned by four legs
+  (round-2 D-44 corrected the earlier overclaim — the first fix-round narrative claimed the
+  equal-cardinality matrix discriminated the literal pre-fix loop, which its cardinality gate
+  never runs on that matrix): `TestExactReplaceParseNearLinear` (equal-cardinality 840k-cell
+  payload under a 20 s ceiling, measured ~3.7 s — proves the shipped parse is near-linear
+  overall and catches an UNGATED quadratic re-introduction, measured ~55 s with the nested
+  loop temporarily restored without the gate; it does NOT discriminate the literal pre-fix
+  gated loop, which skips its loop on this matrix — verified by mutation, it passes at
+  ~3.7 s); `TestExactReplaceParseMismatchedCardinalityRejects` (payload-level gate-TRUE path:
+  all 12,000 locales + 1 extra → 400 `validation_failed` with `unknown_locale` details naming
+  the extra, measured ~0.1 s under the 20 s ceiling); `TestExactReplaceCheckKeyValues-
+  UnknownFirstMismatched` (unit-level both-wrong mismatched map — deterministic code
+  discriminator: shipped unknown-first answers `validation_failed`/`unknown_locale`, the
+  literal pre-fix gated loop answers `desired_state_incomplete` — mutation-verified); and
+  `TestExactReplaceCheckKeyValuesMismatchedNearLinear` (unit-level 200,000 locales + 1 extra,
+  2 s ceiling — shipped measures ~9 ms; the literal pre-fix gated loop restored for the
+  mutation check measured ~30 s and FAILS the ceiling — mutation-verified). The literal
+  pre-fix function's acceptance defect is independently caught by the B-1 parse pins.
 
 ### 3. Diff, change set, and completeness semantics (D-03, D-09, D-10, D-11, D-15)
 
@@ -187,10 +229,19 @@ headers, M-8 attack-matrix completeness, minors) are implemented in the fix roun
   `desiredSideRows` fail-closed backstop rejects any unexpected locale rather than silently
   dropping it). Completeness rejections carry error `Details {field, reason, message}` — the
   offending key/locale is the CLIENT's own payload, so it leaks nothing about server state;
-  authz/existence paths keep the generic anti-enumeration pattern (D-36). The `reason` token
+  authz/existence paths keep the generic anti-enumeration pattern (D-36). Round-2 D-44 refined
+  where the details appear (the fix-round wording stated this unconditionally while the apply
+  route's RECORDED path dropped them — ux re-review finding 1): fresh rejections (parser and
+  preview) render them at the error envelope's top level; RECORDED apply rejections carry them
+  inside the bounded recorded summary — rendered on the first-execution error envelope and
+  inside the idempotent-replay envelope's summary, so replays identify the offense too (the
+  summary schema `idempotent-replay-v1.schema.json` gained the bounded `details` property and
+  the primitive's closed summary field set with it). The `reason` token
   matches the error-v1 schema (`^[a-z][a-z0-9_]{1,63}$`: `unknown_locale`, `omits_locale`,
   `omits_application_locale`, `omits_application_namespace`) and `message` is a 1-512 char human
-  sentence naming the client's own payload locale/key.
+  sentence naming the client's own payload locale/key. Pinned on both routes + replay by the
+  conformance case `recorded_completeness_details_wire_pin` (D-44, mutation-checked) and
+  `TestExactReplaceRouteOrderingM1` leg 5.
 - Preview details render through the shared `diffDetailsWire` with sourceValue = the DESIRED cell,
   targetValue = the CURRENT cell, sourceValueRevision = null (a payload side has no stored
   revision — truthful) (D-15).
@@ -300,7 +351,7 @@ idempotency rejections). Implemented exactly:
 
 ### 6. Suite shape, contract-suite pins, and openapi (D-07, D-08, D-14)
 
-- ONE registered suite `exact_replace` (16 cases after the fix round) in `conformance.SuiteManifest` runs under BOTH
+- ONE registered suite `exact_replace` (17 cases after the fix round and round-2) in `conformance.SuiteManifest` runs under BOTH
   verification kinds — `make conformance SUITE=exact_replace` and `make security SUITE=exact_replace`
   look the suite up by name and validate the envelope's suite name against the selector (the
   diff_receipts precedent). Wrapper scripts mirror `atomic_copy.sh` with
@@ -318,6 +369,9 @@ idempotency rejections). Implemented exactly:
   (a same-key retry replays the first page's completed record, so pagination cannot reuse the
   first page's key; the M-6 matrix pins the limit/order variants hashed exactly under fresh
   keys).
+- **Round-2 suite addition (D-44)**: `recorded_completeness_details_wire_pin` — the
+  omits_application_locale / omits_application_namespace Details on preview (fresh), apply
+  (recorded first execution) and the same-key replay envelope, both backends, mutation-checked.
 - **Fix-round suite additions (D-23, D-27..D-35)**: `locale_set_exact_match_data_loss_pin` (B-1),
   `rest_snapshot_refresh_after_apply` (M-5), `preview_continuation_cursor_matrix` (M-6) and
   `receipt_route_family_isolation_reverse` (M-7a) join the registered suite; the attack cases

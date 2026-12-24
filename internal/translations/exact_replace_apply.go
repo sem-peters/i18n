@@ -618,10 +618,14 @@ func (s *Service) ApplyExactReplace(ctx context.Context, actor Actor, cmd ExactR
 // classified rejection (infrastructure failures follow recovery instead of
 // being recorded). It is used ONLY before the first content write; at or after
 // the first write every error propagates so the transaction rolls back.
+// Structured details ride into the recorded summary (P4-007 round-2, ruling
+// D-44): a recorded completeness rejection identifies the offending payload
+// position on the wire and on every idempotent replay, exactly like the fresh
+// preview path does.
 func exactReplaceApplyRecordedFailure(err error, resourceID string) (idempotency.Outcome, error) {
 	var svcErr *Error
 	if errors.As(err, &svcErr) && svcErr.Status >= 400 && svcErr.Status < 500 {
-		return recordedCopyFailureOutcome(svcErr.Status, svcErr.Code, resourceID), nil
+		return recordedCopyFailureOutcomeDetailed(svcErr.Status, svcErr.Code, resourceID, svcErr.Details), nil
 	}
 	var receiptErr *receipts.Error
 	if errors.As(err, &receiptErr) {

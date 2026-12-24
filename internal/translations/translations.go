@@ -696,9 +696,14 @@ func mapIdempotencyError(err error) error {
 // registered retryable 503 database_unavailable with Retry-After. Plain
 // (non-storage) handler errors are NOT wrapped: they keep the primitive's
 // designed recovery_required semantics for handler-decided mid-write
-// failures (ADR-0055 §16; pinned by the registered write_idempotency
+// failures (ADR-0055 §16) — pinned at flow level by
+// TestCopyApplyFailureInjectionRollsBack (internal/translations/
+// copy_apply_test.go: classification + poisoned-key no-reexecution through
+// this wrapper, the round-2 D-44 mutation pin against an over-broad
+// wrapper) and at primitive level by the registered write_idempotency
 // recovery_required_no_reexecution case and
-// TestDoTxRollbackThenRecovery_API008). Existing G-2 abort signals carry
+// TestDoTxRollbackThenRecovery_API008 (which drive the primitive directly).
+// Existing G-2 abort signals carry
 // authorization causes, never storage sentinels, so they never match this
 // check and are never double-wrapped. CANCELLATION GUARD (O-1, D-42
 // correction): the primitive checks its abort branch BEFORE its cancellation

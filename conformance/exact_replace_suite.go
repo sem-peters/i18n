@@ -74,6 +74,8 @@ func ExactReplaceSuite() Suite {
 			{Name: "rest_snapshot_refresh_after_apply", Requirements: []string{"DFF-005", "DOM-011", "API-002"}, Run: exactReplaceRestSnapshotRefreshAfterApply},
 			{Name: "preview_continuation_cursor_matrix", Requirements: []string{"DFF-004", "API-008", "DFF-007"}, Run: exactReplacePreviewContinuationCursorMatrix},
 			{Name: "receipt_route_family_isolation_reverse", Requirements: []string{"DFF-004", "AUTH-003"}, Run: exactReplaceReceiptRouteFamilyIsolationReverse},
+			// P4-007 round-2 (coordinator ruling D-44: recorded completeness rejections carry Details).
+			{Name: "recorded_completeness_details_wire_pin", Requirements: []string{"DFF-007", "API-008", "API-005"}, Run: exactReplaceRecordedCompletenessDetailsWirePin},
 		},
 	}
 }

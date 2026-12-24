@@ -25,7 +25,22 @@
         "receiptRedacted": {"type": "boolean"},
         "receiptExpiresAt": {"$ref": "common-v1.schema.json#/$defs/timestamp"},
         "desiredPayloadHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
-        "changeSetHash": {"$ref": "common-v1.schema.json#/$defs/sha256"}
+        "changeSetHash": {"$ref": "common-v1.schema.json#/$defs/sha256"},
+        "details": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field", "reason", "message"],
+            "properties": {
+              "field": {"type": "string", "maxLength": 512},
+              "reason": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,63}$"},
+              "message": {"type": "string", "minLength": 1, "maxLength": 512}
+            }
+          },
+          "description": "Structured rejection details (P4-007 round-2, coordinator ruling D-44): the offending field/reason/message of a recorded completeness rejection, carried in the bounded summary so idempotent replays also identify the offense. Populated only for the DFF-007 completeness family — the offending key/locale/namespace is the caller's own payload, so naming it leaks nothing about server state."
+        }
       },
       "description": "Closed bounded metadata only. This schema intentionally has no secret, token, credential, request-payload, response-payload, or translation-value property."
     },
