@@ -5488,16 +5488,6 @@
           "minLength": 1
         }
       },
-      "LocaleRequired": {
-        "name": "locale",
-        "in": "query",
-        "required": true,
-        "description": "Exact application locale whose value is read or written.",
-        "schema": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
       "ValueState": {
         "name": "valueState",
         "in": "query",
@@ -8646,20 +8636,6 @@
           },
           "Vary": {
             "$ref": "#/components/headers/Vary"
-          }
-        }
-      },
-      "ResourceNotModified": {
-        "description": "304 for an unchanged single-resource conditional GET; no payload is returned.",
-        "headers": {
-          "ETag": {
-            "$ref": "#/components/headers/ETag"
-          },
-          "Value-Revision": {
-            "$ref": "#/components/headers/ValueRevision"
-          },
-          "Content-Revision": {
-            "$ref": "#/components/headers/ContentRevision"
           }
         }
       }
