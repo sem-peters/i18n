@@ -256,6 +256,16 @@ func spaCopyApplySnapshotRefresh(t *testing.T, ctx *Context) {
 	config["pageSize"] = "2"
 	config["mergedKey"] = "greeting"
 	config["mergedLocales"] = []string{"de", "en"}
+	// The exact key-level summary counts (D-21) of the seeded scenario —
+	// farewell is a creation (key missing in prod), greeting a modification
+	// (present in both with different values), nothing deleted or unchanged.
+	// The driver asserts these EXACT numbers: ReviewSummaryCounts renders
+	// all four labels unconditionally, so a label-presence check cannot
+	// fail on a wrong-count regression (final-polish minor, D-41).
+	config["summaryCreations"] = 1
+	config["summaryDeletions"] = 0
+	config["summaryModifications"] = 1
+	config["summaryUnchanged"] = 0
 	result, err := env.driver.run(spaCaseContext(t), t, "copy_apply_snapshot_refresh", env.server.URL, config, nil)
 	if err != nil {
 		t.Fatalf("copy_apply_snapshot_refresh driver: %v", err)

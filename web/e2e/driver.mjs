@@ -2481,18 +2481,30 @@ const scenarios = {
     // receipt, adopting the re-issued receipt).
     await page.getByLabel('Details page size').selectOption(config.pageSize);
     await runPreviewAndWait();
-    const summaryText = await page
-      .locator('.review-summary-counts')
-      .first()
-      .textContent();
-    // Fix-round strict assertion: the seed produces BOTH a creation and a
-    // modification — an either/or (||) check would pass on a half-broken
-    // summary rendering only one change type.
+    // Final-polish strict assertion (D-41): ReviewSummaryCounts renders all
+    // four labels UNCONDITIONALLY, so a label-presence check cannot fail on
+    // wrong counts — assert the EXACT per-count texts of the seeded
+    // scenario (key-level summary per D-21: farewell = creation, greeting =
+    // modification, nothing deleted or unchanged). Whitespace is normalized
+    // on both sides (JSX text nuances), but the comparison is exact, so a
+    // wrong-count regression — including 10 vs 1 — fails.
+    const summaryItems = (
+      await page
+        .locator('.review-summary-counts')
+        .first()
+        .locator('li')
+        .allTextContents()
+    ).map((text) => text.replace(/\s+/g, ' ').trim());
+    const expectedSummary = [
+      `+ creation: ${config.summaryCreations}`,
+      `− deletion: ${config.summaryDeletions}`,
+      `~ modification: ${config.summaryModifications}`,
+      `= unchanged: ${config.summaryUnchanged}`,
+    ];
     check(
       'preview_summary_shown',
-      summaryText.includes('+ creation') &&
-        summaryText.includes('~ modification'),
-      `summary: ${summaryText}`,
+      JSON.stringify(summaryItems) === JSON.stringify(expectedSummary),
+      `summary items: ${JSON.stringify(summaryItems)} (want exactly ${JSON.stringify(expectedSummary)})`,
     );
 
     // Fix-round ux minor: while detail pages remain unloaded, Apply is

@@ -294,8 +294,14 @@ export function mergeDetailPage(
 
 /**
  * reassembleDetails reassembles a complete detail list from every loaded
- * page (contract item (b)) — the batch form of mergeDetailPage, exported for
- * unit tests and for export-document verification.
+ * page (contract item (b)) — the pure BATCH form of mergeDetailPage,
+ * folding the pages left to right. Exported for the unit tests, which prove
+ * the reassembly semantics over multi-page inputs (including the F-1
+ * collision pins). The live review page does not call it: the reducer
+ * reassembles INCREMENTALLY, merging each loaded page into the session's
+ * details through mergeDetailPage on every details-loaded action, and the
+ * full export arrives as one complete unpaginated document (rendered
+ * directly, no reassembly needed).
  */
 export function reassembleDetails(pages: DiffDetailWire[][]): DiffDetailWire[] {
   let merged: DiffDetailWire[] = [];
