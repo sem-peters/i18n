@@ -1172,16 +1172,18 @@ func canonicalOpenAPIContract(t *testing.T, ctx *Context) {
 	}
 
 	// P2-009 round-1 tests minor 8: pin the document-wide operation count
-	// (68 at the P4-003 close-out: 65 after the P2-009/ADR-0036
-	// reconciliation, ratified, plus the two P3-004 per-locale export
-	// operations, plus the three P4-003 fix-round-C receipt-bound review
+	// (72, verified by counting the document at each committing revision:
+	// 65 at the ratified 621ade8 baseline — which ALREADY includes the
+	// P3-001 environment/namespace exports and the P3-004 per-locale
+	// exports — plus the three P4-003 fix-round-C receipt-bound review
 	// operations previewDiffValues/previewDiffKeys/previewDiffExport added
-	// by coordinator ruling R-F, ADR-0053; now 72 after P4-008 deliberately
-	// published the four P4-002 diff presentation operations
-	// diffSummary/diffValues/diffKeys/diffExport in the confirmed public
-	// contract — ADR-0057 contract item (a), a contract extension asserted
-	// as the new exact count, not a weakening) and that every operation's
-	// success response declares a resolvable schema.
+	// by coordinator ruling R-F, ADR-0053 (68 from 4fa2aa9 onward), plus
+	// the four P4-002 diff presentation operations
+	// diffSummary/diffValues/diffKeys/diffExport that P4-008 deliberately
+	// published in the confirmed public contract — ADR-0057 contract item
+	// (a), a contract extension asserted as the new exact count, not a
+	// weakening; zero operations were removed at any step) and that every
+	// operation's success response declares a resolvable schema.
 	totalOperations := 0
 	for route, pathItem := range paths {
 		item, ok := pathItem.(map[string]any)

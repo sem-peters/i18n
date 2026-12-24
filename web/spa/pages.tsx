@@ -48,12 +48,14 @@ import type {
 } from './api';
 import type { ApplyOutcome, PreviewOutcome, ReviewExportDocument } from './api';
 import {
-  ChangeBadge,
   ConflictAlert,
   FilterBar,
   ReviewSummaryCounts,
+  ReviewExportView,
   StatusMessage,
   TranslationTable,
+  WindowedDetailRows,
+  WindowedKeyRows,
   type FilterValues,
   type TableRow,
 } from './components';
@@ -74,9 +76,13 @@ import {
 import {
   buildDesiredState,
   classifyApplyFailure,
+  collectNamespaceCells,
   copyApplyBody,
+  DESIRED_STATE_FETCH_CONCURRENCY,
+  reviewFocusTarget,
   reviewReducer,
   REVIEW_IDLE,
+  type ReviewAction,
   type ReviewSession,
   type ReviewState,
 } from './review';
@@ -936,10 +942,15 @@ export function TranslationsPage({
 // partial-values reassembly (contract item (b)), the full export, apply with
 // X-I18N-Receipt + ULID key and replay/409/410 handling, and the authorized
 // REST snapshot refresh (conditional GET, If-None-Match/304/200). Every
-// transition that replaces the page content moves focus deliberately (alert
-// on failure, status on success, result heading after a preview) — never to
-// the document body (WCAG 2.4.3). All change meaning is carried as TEXT
-// (ChangeBadge words), never color-only (WCAG 1.4.1).
+// transition that replaces or disables the focused content moves focus
+// deliberately per the pure reviewFocusTarget mapping (alert on failure,
+// status on success, result heading after a preview, in-flight status while
+// previewing/applying, setup heading on a fresh review), plus the R3 FIX-1
+// general rescue for unmounts — never to the document body (WCAG 2.4.3).
+// Rendered rows are bounded by a visible window with memoized row components
+// (F-5); the full export renders as inspectable content (F-3). All change
+// meaning is carried as TEXT (ChangeBadge words), never color-only
+// (WCAG 1.4.1).
 // ---------------------------------------------------------------------------
 
 /** REVIEW_PAGE_SIZES are the selectable details page sizes; 2 exists so the
@@ -964,18 +975,6 @@ interface SnapshotState {
 /** errorMessageOf renders one caught unknown as display text. */
 function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : 'the request failed';
-}
-
-/** formatReviewValue renders one side of a value cell as text: missing and
- *  present-empty stay distinct (DOM-009) with explicit TEXT indicators. */
-function formatReviewValue(value: string | null): string {
-  if (value === null) {
-    return 'Missing';
-  }
-  if (value === '') {
-    return 'Empty ("")';
-  }
-  return value;
 }
 
 /** environmentsByPosition returns the environments sorted by ascending
@@ -1029,6 +1028,7 @@ export function EnvironmentReviewPage({
   const [detailsBusy, setDetailsBusy] = useState(false);
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [keysBusy, setKeysBusy] = useState(false);
+  const [keysError, setKeysError] = useState<string | null>(null);
   const [exportDoc, setExportDoc] = useState<ReviewExportDocument | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<SnapshotState | null>(null);
@@ -1045,38 +1045,97 @@ export function EnvironmentReviewPage({
   const alertRef = useRef<HTMLDivElement>(null);
   const statusRef = useRef<HTMLParagraphElement>(null);
   const reviewHeadingRef = useRef<HTMLHeadingElement>(null);
+  const setupHeadingRef = useRef<HTMLHeadingElement>(null);
+  const previewingStatusRef = useRef<HTMLParagraphElement>(null);
+  const applyingStatusRef = useRef<HTMLParagraphElement>(null);
   const previousStatusRef = useRef(state.status);
+  // F-4 (R3 FIX-1 mirror): the element that most recently held focus inside
+  // the review regions, tracked so the rescue below can tell "focus fell to
+  // the body because our re-render disabled/unmounted it" apart from a
+  // deliberate focus somewhere else.
+  const lastFocusedElement = useRef<HTMLElement | null>(null);
 
-  // Deliberate focus management on every state transition that replaces the
-  // content: failures take focus in the assertive alert, a success takes it
-  // in the status message, and a completed preview takes it to the result
-  // heading. Focus never drops to the document body (WCAG 2.4.3).
+  // Deliberate focus management on every state transition that replaces or
+  // disables the focused content (F-4): the pure reviewFocusTarget mapping
+  // names the target — failures take focus in the assertive alert, a success
+  // in the status message, a completed preview in the result heading, an
+  // in-flight preview/apply in its status paragraph (the clicked button
+  // disables or unmounts on those transitions), and a fresh review (→idle,
+  // which unmounts the result section and its alerts) in the setup heading.
+  // Focus never drops to the document body (WCAG 2.4.3).
   useEffect(() => {
     const previous = previousStatusRef.current;
     previousStatusRef.current = state.status;
     if (previous === state.status) {
       return;
     }
-    switch (state.status) {
-      case 'stale':
-      case 'mismatch':
-      case 'expired':
-      case 'retryable':
-      case 'error':
+    switch (reviewFocusTarget(state.status, previous)) {
+      case 'alert':
         alertRef.current?.focus();
         break;
-      case 'applied':
+      case 'applied-status':
         statusRef.current?.focus();
         break;
-      case 'reviewing':
-        if (previous === 'previewing') {
-          reviewHeadingRef.current?.focus();
-        }
+      case 'applying-status':
+        applyingStatusRef.current?.focus();
         break;
-      default:
+      case 'previewing-status':
+        previewingStatusRef.current?.focus();
+        break;
+      case 'review-heading':
+        reviewHeadingRef.current?.focus();
+        break;
+      case 'setup-heading':
+        setupHeadingRef.current?.focus();
+        break;
+      case 'none':
         break;
     }
   }, [state.status]);
+
+  // F-4 general focus rescue (the TranslationsPage R3 FIX-1 pattern): after
+  // every commit, when the element that held focus inside the review regions
+  // became unfocusable (unmounted or disabled) and focus fell to the body,
+  // move it to the contextual target. A connected, enabled, deliberately
+  // focused element is never stolen from (R3 FIX-3).
+  useEffect(() => {
+    const element = lastFocusedElement.current;
+    if (element === null) {
+      return;
+    }
+    const focusable = element.isConnected && !element.hasAttribute('disabled');
+    if (focusable) {
+      return;
+    }
+    lastFocusedElement.current = null;
+    const active = document.activeElement;
+    if (active === null || active === document.body) {
+      const target =
+        alertRef.current ??
+        statusRef.current ??
+        reviewHeadingRef.current ??
+        setupHeadingRef.current ??
+        headingRef.current;
+      target?.focus();
+    }
+  });
+
+  /** trackFocus records the element that received focus inside a review
+   *  region (React's onFocus bubbles like focusin) — the rescue above reads
+   *  it after each commit. */
+  function trackFocus(event: { target: EventTarget | null }): void {
+    lastFocusedElement.current = event.target as HTMLElement | null;
+  }
+
+  // The held-snapshot mirror: refreshSnapshot and the post-apply trigger in
+  // executeApply read the latest held snapshot through this ref (updated
+  // after each commit), never through a render closure — so both are correct
+  // from any caller (fix-round minor: the removed status effect's
+  // eslint-disable rationale claimed a stability the closure did not have).
+  const snapshotRef = useRef(snapshot);
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+  }, [snapshot]);
 
   const data = load.data;
   const orderedEnvironments = useMemo(
@@ -1126,8 +1185,11 @@ export function EnvironmentReviewPage({
     if (data === null) {
       throw new Error('the review workspace is still loading');
     }
-    const environments = await freshEnvironments();
     if (kind === 'diff') {
+      // The fresh revision read (see freshEnvironments) happens only in the
+      // branches that declare revisions (fix-round minor: the exact-replace
+      // branch sends no revisions, so it must not pay for the read).
+      const environments = await freshEnvironments();
       const source = environments.find(
         (candidate) => candidate.environmentSlug === sourceSlug,
       );
@@ -1157,6 +1219,7 @@ export function EnvironmentReviewPage({
       };
     }
     if (kind === 'copy') {
+      const environments = await freshEnvironments();
       const target = environments.find(
         (candidate) => candidate.environmentSlug === environment,
       );
@@ -1222,6 +1285,7 @@ export function EnvironmentReviewPage({
     setExportDoc(null);
     setExportError(null);
     setDetailsError(null);
+    setKeysError(null);
     try {
       const {
         outcome,
@@ -1234,11 +1298,8 @@ export function EnvironmentReviewPage({
         // cannot be recovered through the same key; offer a fresh preview.
         dispatch({
           type: 'preview-failed',
-          failure: {
-            kind: 'replayed',
-            message:
-              'The server replayed a recorded preview for this idempotency key and never returns the receipt token, so this review session cannot be recovered. Run a fresh preview (a fresh key is generated).',
-          },
+          message:
+            'The server replayed a recorded preview for this idempotency key and never returns the receipt token, so this review session cannot be recovered. Run a fresh preview (a fresh key is generated).',
         });
         return;
       }
@@ -1269,7 +1330,7 @@ export function EnvironmentReviewPage({
     } catch (error) {
       dispatch({
         type: 'preview-failed',
-        failure: { kind: 'other', message: errorMessageOf(error) },
+        message: errorMessageOf(error),
       });
     }
   }
@@ -1356,14 +1417,17 @@ export function EnvironmentReviewPage({
   }
 
   /** loadMoreKeys loads the next key-summary page (diff family only — the
-   *  receipt-bound keys route expects a previewDiff-bound receipt). */
+   *  receipt-bound keys route expects a previewDiff-bound receipt). Failures
+   *  surface in the KEYS error slot, not the value-details slot (fix-round
+   *  ux minor: a keys-route failure must not misattribute itself to the
+   *  details section). */
   async function loadMoreKeys(): Promise<void> {
     const session = currentSession();
     if (session === null || session.kind !== 'diff') {
       return;
     }
     setKeysBusy(true);
-    setDetailsError(null);
+    setKeysError(null);
     try {
       const page = await api.reviewKeyPage(
         application,
@@ -1381,7 +1445,7 @@ export function EnvironmentReviewPage({
         nextCursor: page.nextCursor,
       });
     } catch (error) {
-      setDetailsError(errorMessageOf(error));
+      setKeysError(errorMessageOf(error));
     } finally {
       setKeysBusy(false);
     }
@@ -1436,7 +1500,23 @@ export function EnvironmentReviewPage({
       } else {
         return;
       }
-      dispatch({ type: 'apply-succeeded', replayed: outcome.replayed });
+      dispatch({
+        type: 'apply-succeeded',
+        replayed: outcome.replayed,
+        originalStatus: outcome.originalStatus,
+        operation: outcome.operation,
+      });
+      // D-8: a successful apply refreshes the authorized REST snapshot —
+      // UNCONDITIONALLY (fix-round minor: the old status effect was a silent
+      // no-op when no snapshot was held). The conditional GET when an ETag
+      // is held, a full GET otherwise. The trigger lives here — not in a
+      // status effect — so it fires exactly once per accepted apply and
+      // needs no eslint-disable.
+      if (snapshotRef.current !== null) {
+        void refreshSnapshot();
+      } else {
+        void loadSnapshot();
+      }
     } catch (error) {
       dispatch({
         type: 'apply-failed',
@@ -1446,12 +1526,20 @@ export function EnvironmentReviewPage({
   }
 
   function onApply(): void {
-    const session = currentSession();
+    const current = stateRef.current;
+    const session = sessionOfState(current);
     if (session === null) {
       return;
     }
     const key = freshKey();
-    dispatch({ type: 'apply-started', freshKey: key });
+    const action: ReviewAction = { type: 'apply-started', freshKey: key };
+    // Gate the HTTP on the reducer ACCEPTING the transition (fix-round ux
+    // minor): the pure reducer runs over the latest committed state, so the
+    // check has no ref lag — a refused transition fires no request.
+    if (reviewReducer(current, action).status !== 'applying') {
+      return;
+    }
+    dispatch(action);
     void executeApply(session, key);
   }
 
@@ -1460,8 +1548,12 @@ export function EnvironmentReviewPage({
     if (current.status !== 'retryable') {
       return;
     }
+    const action: ReviewAction = { type: 'retry-apply' };
+    if (reviewReducer(current, action).status !== 'applying') {
+      return;
+    }
     // Retry resends the IDENTICAL request: same key, same session payload.
-    dispatch({ type: 'retry-apply' });
+    dispatch(action);
     void executeApply(current.session, current.idempotencyKey);
   }
 
@@ -1473,19 +1565,27 @@ export function EnvironmentReviewPage({
     // 410 recovery: the KEY's record expired, not the session — re-apply
     // the same session with a FRESH ULID (never a silent re-execution).
     const key = freshKey();
-    dispatch({ type: 'apply-started', freshKey: key });
+    const action: ReviewAction = { type: 'apply-started', freshKey: key };
+    if (reviewReducer(current, action).status !== 'applying') {
+      return;
+    }
+    dispatch(action);
     void executeApply(current.session, key);
   }
 
   function onFreshReview(): void {
     dispatch({ type: 'fresh-review' });
     setExportDoc(null);
+    setExportError(null);
     setDetailsError(null);
+    setKeysError(null);
   }
 
   /** assembleDesiredState builds the complete desired-state document of the
    *  target environment from its current grid and canonically serializes it
-   *  into the editable textarea (D-5). */
+   *  into the editable textarea (D-5). The per-namespace cell fetches run
+   *  through the bounded-parallel pool (F-6: no serial waterfall, no
+   *  spread-push RangeError at scale). */
   async function assembleDesiredState(): Promise<void> {
     if (data === null) {
       return;
@@ -1500,15 +1600,12 @@ export function EnvironmentReviewPage({
       if (target === undefined) {
         throw new Error(`environment ${environment} is not listed`);
       }
-      const cells: Cell[] = [];
-      for (const namespace of data.namespaces) {
-        const namespaceCells = await api.listCells(
-          application,
-          environment,
-          namespace.namespaceSlug,
-        );
-        cells.push(...namespaceCells);
-      }
+      const cells: Cell[] = await collectNamespaceCells(
+        data.namespaces.map((namespace) => namespace.namespaceSlug),
+        (namespaceSlug) =>
+          api.listCells(application, environment, namespaceSlug),
+        DESIRED_STATE_FETCH_CONCURRENCY,
+      );
       const document = buildDesiredState({
         application,
         environment,
@@ -1562,9 +1659,13 @@ export function EnvironmentReviewPage({
   }
 
   /** refreshSnapshot issues the conditional GET with the held ETag: 304
-   *  means the snapshot is unchanged, 200 replaces the local snapshot. */
+   *  means the snapshot is unchanged, 200 replaces the local snapshot. It
+   *  reads the held snapshot through the ref, so it is correct from any
+   *  caller — the manual button and the post-apply trigger in executeApply
+   *  alike. */
   async function refreshSnapshot(): Promise<void> {
-    if (snapshot === null) {
+    const held = snapshotRef.current;
+    if (held === null) {
       return;
     }
     setSnapshotBusy(true);
@@ -1574,11 +1675,11 @@ export function EnvironmentReviewPage({
         application,
         environment,
         'canonical-json',
-        snapshot.etag,
+        held.etag,
       );
       if (outcome.notModified) {
         setSnapshotNotice(
-          `Snapshot unchanged at content revision ${snapshot.contentRevision} (the server answered 304 Not Modified).`,
+          `Snapshot unchanged at content revision ${held.contentRevision} (the server answered 304 Not Modified).`,
         );
       } else if (outcome.result !== null) {
         setSnapshot({
@@ -1597,49 +1698,31 @@ export function EnvironmentReviewPage({
     }
   }
 
-  // D-8: a successful apply automatically refreshes the held snapshot
-  // through the conditional GET.
-  const snapshotRef = useRef(snapshot);
-  useEffect(() => {
-    snapshotRef.current = snapshot;
-  }, [snapshot]);
-  const appliedOnceRef = useRef(false);
-  useEffect(() => {
-    if (state.status === 'applied' && !appliedOnceRef.current) {
-      appliedOnceRef.current = true;
-      if (snapshotRef.current !== null) {
-        void refreshSnapshot();
-      }
-    }
-    if (state.status !== 'applied') {
-      appliedOnceRef.current = false;
-    }
-    // refreshSnapshot is stable across renders (it reads refs/state
-    // setters only); the effect keys on the status transition.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.status]);
-
   const busy =
     state.status === 'previewing' || state.status === 'applying' || desiredBusy;
   // The render path derives the session from the reducer state itself — a
   // ref read here would lag one commit behind and never re-render.
   const session = sessionOfState(state);
 
-  /** renderDetailValue renders one locale cell of a detail with text cues. */
-  function renderDetailValue(value: {
-    locale: string;
-    changeType: 'creation' | 'deletion' | 'modification' | 'unchanged';
-    sourceValue: string | null;
-    targetValue: string | null;
-  }) {
-    return (
-      <li key={value.locale}>
-        <ChangeBadge changeType={value.changeType} /> {value.locale}: source{' '}
-        <span dir="auto">{formatReviewValue(value.sourceValue)}</span> → target{' '}
-        <span dir="auto">{formatReviewValue(value.targetValue)}</span>
-      </li>
-    );
-  }
+  // Inspection is deterministically rejected in the settled states where the
+  // receipt can no longer serve it (fix-round ux minor): a successful apply
+  // CONSUMES the receipt and a stale receipt is already rejected — the
+  // server answers 409 receipt_stale (server-proven). The controls disable
+  // with an explanatory cue instead of producing raw unguided 409s; the
+  // reducer refuses the details-loaded/keys-loaded transitions there too.
+  const inspectionBlocked =
+    state.status === 'applied' || state.status === 'stale';
+
+  // The 410 alert compares the session receipt's expiry against now
+  // (fix-round ux minor): under the default retention (400-day idempotency
+  // records vs the fixed 900-second receipt validity) a genuine key-record
+  // expiry implies the receipt is long expired too — the alert must not
+  // claim the session is still valid unconditionally. The comparison is a
+  // UX cue only; the server remains authoritative (an expired receipt still
+  // answers 409 receipt_expired → the stale alert).
+  const expiredReceiptStillValid =
+    state.status === 'expired' &&
+    new Date(state.session.expiresAt).getTime() > Date.now();
 
   return (
     <>
@@ -1662,8 +1745,10 @@ export function EnvironmentReviewPage({
       ) : null}
       {data !== null ? (
         <>
-          <section aria-labelledby="review-setup-heading">
-            <h2 id="review-setup-heading">Review setup</h2>
+          <section aria-labelledby="review-setup-heading" onFocus={trackFocus}>
+            <h2 id="review-setup-heading" ref={setupHeadingRef} tabIndex={-1}>
+              Review setup
+            </h2>
             <fieldset disabled={busy}>
               <legend>Review kind</legend>
               <label>
@@ -1813,7 +1898,9 @@ export function EnvironmentReviewPage({
           </section>
 
           {state.status === 'previewing' ? (
-            <p role="status">Running the preview…</p>
+            <p role="status" ref={previewingStatusRef} tabIndex={-1}>
+              Running the preview…
+            </p>
           ) : null}
 
           {session !== null &&
@@ -1824,7 +1911,10 @@ export function EnvironmentReviewPage({
             state.status === 'stale' ||
             state.status === 'mismatch' ||
             state.status === 'expired') ? (
-            <section aria-labelledby="review-result-heading">
+            <section
+              aria-labelledby="review-result-heading"
+              onFocus={trackFocus}
+            >
               <h2
                 id="review-result-heading"
                 ref={reviewHeadingRef}
@@ -1839,25 +1929,18 @@ export function EnvironmentReviewPage({
               </p>
               <ReviewSummaryCounts summary={session.summary} />
               <h3>Value details</h3>
-              {session.details.length === 0 ? (
-                <p>No value-level changes in the loaded pages.</p>
-              ) : (
-                <ul className="review-details">
-                  {session.details.map((detail) => (
-                    <li
-                      key={`${detail.namespaceSlug}/${detail.translationKey}`}
-                    >
-                      <ChangeBadge changeType={detail.changeType} />{' '}
-                      <strong>
-                        {detail.namespaceSlug} / {detail.translationKey}
-                      </strong>
-                      <ul>
-                        {detail.values.map((value) => renderDetailValue(value))}
-                      </ul>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <WindowedDetailRows
+                details={session.details}
+                emptyMessage="No value-level changes in the loaded pages."
+                rowNoun="detail rows"
+              />
+              {session.nextCursor !== null ? (
+                <p className="review-partial-cue">
+                  Some loaded rows may be partial — more detail pages are not
+                  loaded yet. Load every page to review complete rows (and
+                  before applying).
+                </p>
+              ) : null}
               {detailsError !== null ? (
                 <p role="alert" className="form-error">
                   {detailsError}
@@ -1868,41 +1951,48 @@ export function EnvironmentReviewPage({
                   <button
                     type="button"
                     onClick={() => void loadMoreDetails()}
-                    disabled={detailsBusy || state.status === 'applying'}
+                    disabled={
+                      detailsBusy ||
+                      state.status === 'applying' ||
+                      inspectionBlocked
+                    }
                     aria-busy={detailsBusy}
                   >
                     Load more details
                   </button>
                 </p>
               ) : null}
+              {inspectionBlocked ? (
+                <p className="review-inspection-cue">
+                  {state.status === 'applied'
+                    ? 'The receipt was consumed by the apply — further inspection requests would be rejected (409 receipt_stale). Start a fresh review to inspect again.'
+                    : 'The receipt was rejected as stale — further inspection requests would be rejected (409). Start a fresh review to inspect again.'}
+                </p>
+              ) : null}
               {session.kind === 'diff' ? (
                 <>
                   <h3>Key summaries</h3>
-                  {session.keys.length === 0 ? (
-                    <p>No key summaries loaded yet.</p>
-                  ) : (
-                    <ul className="review-keys">
-                      {session.keys.map((key) => (
-                        <li key={`${key.namespaceSlug}/${key.translationKey}`}>
-                          <ChangeBadge changeType={key.changeType} />{' '}
-                          <strong>
-                            {key.namespaceSlug} / {key.translationKey}
-                          </strong>{' '}
-                          — created {key.createdValues}, modified{' '}
-                          {key.modifiedValues}, deleted {key.deletedValues},
-                          missing {key.missingValues}, unchanged{' '}
-                          {key.unchangedValues}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  <WindowedKeyRows
+                    keys={session.keys}
+                    emptyMessage="No key summaries loaded yet."
+                    rowNoun="key rows"
+                  />
+                  {keysError !== null ? (
+                    <p role="alert" className="form-error">
+                      {keysError}
+                    </p>
+                  ) : null}
                   <p>
                     {session.keysNextCursor !== null ||
                     session.keys.length === 0 ? (
                       <button
                         type="button"
                         onClick={() => void loadMoreKeys()}
-                        disabled={keysBusy || state.status === 'applying'}
+                        disabled={
+                          keysBusy ||
+                          state.status === 'applying' ||
+                          inspectionBlocked
+                        }
                         aria-busy={keysBusy}
                       >
                         {session.keys.length === 0
@@ -1913,7 +2003,9 @@ export function EnvironmentReviewPage({
                     <button
                       type="button"
                       onClick={() => void loadFullExport()}
-                      disabled={state.status === 'applying'}
+                      disabled={
+                        state.status === 'applying' || inspectionBlocked
+                      }
                     >
                       Load full export
                     </button>
@@ -1924,33 +2016,35 @@ export function EnvironmentReviewPage({
                     </p>
                   ) : null}
                   {exportDoc !== null ? (
-                    <div className="review-export">
-                      <h4>Full diff export</h4>
-                      <p>
-                        Export of {exportDoc.source} → {exportDoc.target}:{' '}
-                        {exportDoc.details.length} detail entries,{' '}
-                        {exportDoc.keys.length} key summaries, locales{' '}
-                        {exportDoc.locales.join(', ')}.
-                      </p>
-                      <ReviewSummaryCounts summary={exportDoc.summary} />
-                    </div>
+                    <ReviewExportView document={exportDoc} />
                   ) : null}
                 </>
               ) : null}
 
               {state.status === 'applying' ? (
-                <p role="status">Applying the reviewed change…</p>
+                <p role="status" ref={applyingStatusRef} tabIndex={-1}>
+                  Applying the reviewed change…
+                </p>
               ) : null}
               {state.status === 'reviewing' && session.kind !== 'diff' ? (
-                <p>
-                  <button
-                    type="button"
-                    onClick={onApply}
-                    disabled={state.status !== 'reviewing'}
-                  >
-                    Apply
-                  </button>
-                </p>
+                <>
+                  <p>
+                    <button
+                      type="button"
+                      onClick={onApply}
+                      disabled={session.nextCursor !== null}
+                    >
+                      Apply
+                    </button>
+                  </p>
+                  {session.nextCursor !== null ? (
+                    <p className="review-apply-gate-cue">
+                      Apply is disabled until every detail page is loaded — the
+                      review must cover the complete change set before it is
+                      applied.
+                    </p>
+                  ) : null}
+                </>
               ) : null}
               {state.status === 'applied' ? (
                 <>
@@ -2045,13 +2139,21 @@ export function EnvironmentReviewPage({
                   <p>{state.message}</p>
                   <p>
                     The apply was NOT executed and is never silently
-                    re-executed. The review session is still valid — apply again
-                    with a fresh key, or start a fresh review.
+                    re-executed. The KEY's record expired (idempotency records
+                    are retained 400 days by default); the review receipt is a
+                    separate capability, valid 900 seconds from issuance — this
+                    session's receipt expires at {state.session.expiresAt}
+                    {expiredReceiptStillValid
+                      ? ', which is still in the future, so the session can be applied again with a fresh key'
+                      : ', which is in the past, so the session can no longer be applied'}
+                    .
                   </p>
                   <div className="conflict-actions">
-                    <button type="button" onClick={onApplyWithFreshKey}>
-                      Apply with a fresh key
-                    </button>
+                    {expiredReceiptStillValid ? (
+                      <button type="button" onClick={onApplyWithFreshKey}>
+                        Apply with a fresh key
+                      </button>
+                    ) : null}
                     <button type="button" onClick={onFreshReview}>
                       Start a fresh review
                     </button>
@@ -2067,6 +2169,7 @@ export function EnvironmentReviewPage({
               tabIndex={-1}
               ref={alertRef}
               className="conflict-alert review-alert"
+              onFocus={trackFocus}
             >
               <h3>Review failed</h3>
               <p>{state.message}</p>
@@ -2078,7 +2181,7 @@ export function EnvironmentReviewPage({
             </div>
           ) : null}
 
-          <section aria-labelledby="snapshot-heading">
+          <section aria-labelledby="snapshot-heading" onFocus={trackFocus}>
             <h2 id="snapshot-heading">Authorized REST snapshot</h2>
             <p>
               <button

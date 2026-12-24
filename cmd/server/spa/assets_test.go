@@ -60,3 +60,49 @@ func TestEmbeddedHandlerServesClientRoutesOnReload(t *testing.T) {
 		}
 	}
 }
+
+// TestEmbeddedBundleContainsReviewWorkspace is the executing staleness pin
+// (P4-008 fix-round coordinator ruling): cmd/server/spa/dist is a TRACKED
+// source artifact — the go:embed input — so a stale committed bundle must
+// fail the build's test run, not just the release-time fresh-build
+// comparison in scripts/build/release-spa-check.sh. The markers are the
+// review workspace's user-visible strings (they survive minification as
+// string literals); their absence means the embedded bundle predates the
+// P4-008 review UI and `go build` would ship a release binary without it.
+func TestEmbeddedBundleContainsReviewWorkspace(t *testing.T) {
+	files, err := Files()
+	if err != nil {
+		t.Fatalf("Files: %v", err)
+	}
+	assets, err := fs.ReadDir(files, "assets")
+	if err != nil {
+		t.Fatalf("read embedded assets: %v", err)
+	}
+	var bundle strings.Builder
+	for _, asset := range assets {
+		if !strings.HasSuffix(asset.Name(), ".js") {
+			continue
+		}
+		content, err := fs.ReadFile(files, "assets/"+asset.Name())
+		if err != nil {
+			t.Fatalf("read embedded asset %s: %v", asset.Name(), err)
+		}
+		bundle.Write(content)
+	}
+	js := bundle.String()
+	for _, marker := range []string{
+		"Review setup",
+		"Run preview",
+		"Load more details",
+		"Start a fresh review",
+		"Full diff export",
+		"Exported value details",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Errorf(
+				"embedded SPA bundle is stale: marker %q (the P4-008 review workspace) is missing — regenerate cmd/server/spa/dist with `npm --prefix web run build:embedded` on the final code and commit it",
+				marker,
+			)
+		}
+	}
+}

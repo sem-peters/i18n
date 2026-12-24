@@ -1,24 +1,33 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { Cell, Language } from './api';
+import type { Cell, Language, ReviewExportDocument } from './api';
 import {
   CellValue,
   ChangeBadge,
   changeCueText,
   ConflictAlert,
   FilterBar,
+  formatReviewValue,
   LoginForm,
   MAX_VISIBLE_ROWS,
+  REVIEW_MAX_VISIBLE_ROWS,
+  REVIEW_ROW_WINDOW_PAGE,
+  ReviewDetailRow,
+  ReviewExportView,
+  ReviewKeyRow,
   ReviewSummaryCounts,
   ROW_PAGE_SIZE,
   StatusMessage,
   TranslationTable,
+  WindowedDetailRows,
+  WindowedKeyRows,
   paginationWindow,
   rowEditorState,
   type EditorSessionState,
   type TableRow,
 } from './components';
 import { IDLE, type EditState } from './editing';
+import type { DiffDetailWire, DiffReviewKeySummaryWire } from './review';
 
 const languages: Language[] = [
   {
@@ -584,5 +593,253 @@ describe('P4-008 review non-color cues (CLT-006)', () => {
     expect(markup).toContain('1');
     expect(markup).toContain('2');
     expect(markup).toContain('5');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P4-008 fix round (F-3/F-5): the review workspace's bounded, memoized row
+// rendering and the inspectable full-export view.
+// ---------------------------------------------------------------------------
+
+function reviewDetail(
+  key: string,
+  locales: string[],
+  namespaceSlug = 'app',
+): DiffDetailWire {
+  return {
+    namespaceSlug,
+    translationKey: key,
+    changeType: 'modification',
+    values: locales.map((locale) => ({
+      locale,
+      changeType: 'modification' as const,
+      sourceValue: `source-${locale}`,
+      targetValue: `target-${locale}`,
+      sourceValueRevision: '1',
+      targetValueRevision: '1',
+    })),
+  };
+}
+
+function reviewKeySummary(
+  key: string,
+  namespaceSlug = 'app',
+): DiffReviewKeySummaryWire {
+  return {
+    namespaceSlug,
+    translationKey: key,
+    changeType: 'creation',
+    createdValues: 2,
+    modifiedValues: 1,
+    deletedValues: 0,
+    missingValues: 1,
+    unchangedValues: 3,
+  };
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+describe('formatReviewValue (DOM-009 text cues)', () => {
+  it('keeps missing, present-empty, and present values distinct as text', () => {
+    expect(formatReviewValue(null)).toBe('Missing');
+    expect(formatReviewValue('')).toBe('Empty ("")');
+    expect(formatReviewValue('hello')).toBe('hello');
+  });
+});
+
+describe('paginationWindow with an explicit cap (F-5 review window)', () => {
+  it('reports the review cap with rows still hidden', () => {
+    const window = paginationWindow(
+      REVIEW_MAX_VISIBLE_ROWS + 50,
+      REVIEW_MAX_VISIBLE_ROWS,
+      REVIEW_MAX_VISIBLE_ROWS,
+    );
+    expect(window.shown).toBe(REVIEW_MAX_VISIBLE_ROWS);
+    expect(window.hidden).toBe(50);
+    expect(window.capped).toBe(true);
+    expect(window.showMoreDisabled).toBe(true);
+  });
+
+  it('never shows more than the cap, however large the visible count', () => {
+    const window = paginationWindow(
+      REVIEW_MAX_VISIBLE_ROWS + 50,
+      REVIEW_MAX_VISIBLE_ROWS + 500,
+      REVIEW_MAX_VISIBLE_ROWS,
+    );
+    expect(window.shown).toBeLessThanOrEqual(REVIEW_MAX_VISIBLE_ROWS);
+  });
+});
+
+describe('ReviewDetailRow / ReviewKeyRow (F-5 memoized rows)', () => {
+  it('renders the change badge, the namespace/key identity, and every locale cell as text', () => {
+    const html = renderToStaticMarkup(
+      <ReviewDetailRow detail={reviewDetail('greeting', ['en', 'de'])} />,
+    );
+    expect(html).toContain('~ modification');
+    expect(html).toContain('app / greeting');
+    expect(html).toContain('source-en');
+    expect(html).toContain('target-en');
+    expect(html).toContain('source-de');
+    expect(html).toContain('dir="auto"');
+  });
+
+  it('renders missing and present-empty cells with distinct text indicators', () => {
+    const detail = reviewDetail('greeting', ['en']);
+    const value = detail.values[0];
+    if (value !== undefined) {
+      value.sourceValue = null;
+      value.targetValue = '';
+    }
+    const html = renderToStaticMarkup(<ReviewDetailRow detail={detail} />);
+    expect(html).toContain('Missing');
+    expect(html).toContain('Empty (&quot;&quot;)');
+  });
+
+  it('renders one key summary with all five counts as labeled text', () => {
+    const html = renderToStaticMarkup(
+      <ReviewKeyRow keySummary={reviewKeySummary('greeting')} />,
+    );
+    expect(html).toContain('+ creation');
+    expect(html).toContain('app / greeting');
+    expect(html).toContain('created 2');
+    expect(html).toContain('modified 1');
+    expect(html).toContain('deleted 0');
+    expect(html).toContain('missing 1');
+    expect(html).toContain('unchanged 3');
+  });
+
+  it('pins the memoization structurally (keystrokes must not re-render rows)', () => {
+    // F-5: every row and window component is a React.memo component whose
+    // props are immutable identities (mergeDetailPage shares untouched
+    // entries), so an unrelated page re-render bails out of the row list.
+    for (const component of [
+      ReviewDetailRow,
+      ReviewKeyRow,
+      WindowedDetailRows,
+      WindowedKeyRows,
+    ]) {
+      expect((component as { $$typeof: symbol }).$$typeof).toBe(
+        Symbol.for('react.memo'),
+      );
+    }
+  });
+});
+
+describe('WindowedDetailRows (F-5 bounded rendered rows)', () => {
+  it('renders at most the initial window of a many-row list with a show-more control', () => {
+    // F-5 proof: 250 accumulated rows render only REVIEW_ROW_WINDOW_PAGE —
+    // the rendered count is bounded no matter how much data accumulated.
+    const details = Array.from({ length: 250 }, (_, index) =>
+      reviewDetail(`key-${String(index).padStart(3, '0')}`, ['en']),
+    );
+    const html = renderToStaticMarkup(
+      <WindowedDetailRows
+        details={details}
+        emptyMessage="No value-level changes in the loaded pages."
+        rowNoun="detail rows"
+      />,
+    );
+    expect(countOccurrences(html, 'class="review-detail-row"')).toBe(
+      REVIEW_ROW_WINDOW_PAGE,
+    );
+    expect(html).toContain(
+      `Showing ${REVIEW_ROW_WINDOW_PAGE} of 250 detail rows`,
+    );
+    expect(html).toContain('Show more detail rows');
+    expect(html).not.toContain('key-249');
+  });
+
+  it('renders every row and no show-more control when the list fits the window', () => {
+    const html = renderToStaticMarkup(
+      <WindowedDetailRows
+        details={[reviewDetail('a', ['en']), reviewDetail('b', ['de'])]}
+        emptyMessage="empty"
+        rowNoun="detail rows"
+      />,
+    );
+    expect(countOccurrences(html, 'class="review-detail-row"')).toBe(2);
+    expect(html).toContain('Showing 2 of 2 detail rows');
+    expect(html).not.toContain('Show more');
+  });
+
+  it('renders the empty message when no rows are loaded', () => {
+    const html = renderToStaticMarkup(
+      <WindowedDetailRows
+        details={[]}
+        emptyMessage="No value-level changes in the loaded pages."
+        rowNoun="detail rows"
+      />,
+    );
+    expect(html).toContain('No value-level changes in the loaded pages.');
+    expect(html).not.toContain('review-detail-row');
+  });
+});
+
+describe('WindowedKeyRows (F-5 bounded rendered rows)', () => {
+  it('renders at most the initial window of a many-row key list', () => {
+    const keys = Array.from({ length: 120 }, (_, index) =>
+      reviewKeySummary(`key-${String(index).padStart(3, '0')}`),
+    );
+    const html = renderToStaticMarkup(
+      <WindowedKeyRows
+        keys={keys}
+        emptyMessage="No key summaries loaded yet."
+        rowNoun="key rows"
+      />,
+    );
+    expect(countOccurrences(html, 'class="review-key-row"')).toBe(
+      REVIEW_ROW_WINDOW_PAGE,
+    );
+    expect(html).toContain(`Showing ${REVIEW_ROW_WINDOW_PAGE} of 120 key rows`);
+    expect(html).toContain('Show more key rows');
+  });
+});
+
+describe('ReviewExportView (F-3 inspectable full-export content)', () => {
+  const exportDocument: ReviewExportDocument = {
+    application: 'acme',
+    source: 'dev',
+    target: 'prod',
+    locales: ['en', 'de'],
+    namespaces: ['app'],
+    summary: { creations: 1, deletions: 0, modifications: 1, unchanged: 0 },
+    details: [reviewDetail('greeting', ['en', 'de'])],
+    keys: [reviewKeySummary('greeting')],
+    changeSetHash: 'sha256:abc',
+    sourceContentRevision: '1',
+    targetContentRevision: '2',
+    structureRevision: '3',
+  };
+
+  it('renders the ACTUAL export content — rows and values, not just counts', () => {
+    // F-3 mutation-check target: an export view rendering only the counts
+    // line (the pre-fix behavior) fails these assertions.
+    const html = renderToStaticMarkup(
+      <ReviewExportView document={exportDocument} />,
+    );
+    expect(html).toContain('Full diff export');
+    expect(html).toContain('Export of dev → prod');
+    expect(html).toContain('locales en, de');
+    // The exported detail row with its per-locale values.
+    expect(html).toContain('Exported value details');
+    expect(html).toContain('app / greeting');
+    expect(html).toContain('source-en');
+    expect(html).toContain('target-de');
+    // The exported key summary with its counts.
+    expect(html).toContain('Exported key summaries');
+    expect(html).toContain('created 2');
+  });
+
+  it('renders explicit empty messages for an empty export (content assertions have teeth)', () => {
+    const html = renderToStaticMarkup(
+      <ReviewExportView
+        document={{ ...exportDocument, details: [], keys: [] }}
+      />,
+    );
+    expect(html).toContain('The export contains no value-level changes.');
+    expect(html).toContain('The export contains no key summaries.');
+    expect(html).not.toContain('app / greeting');
   });
 });

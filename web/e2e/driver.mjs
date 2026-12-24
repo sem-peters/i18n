@@ -264,7 +264,11 @@ async function activeElementDescription() {
     if (!element) {
       return 'none';
     }
-    return `${element.tagName}.${element.className}[role=${element.getAttribute('role')}]`;
+    // The id and a text snippet are included so the focus assertions can
+    // distinguish same-tag targets (the setup heading from the result
+    // heading, one status paragraph from another) — F-4 fix round.
+    const text = (element.textContent ?? '').trim().slice(0, 60);
+    return `${element.tagName}#${element.id}.${element.className}[role=${element.getAttribute('role')}]"${text}"`;
   });
 }
 
@@ -308,6 +312,11 @@ function canonicalStringify(value) {
 // Capture every review preview/apply request's security-relevant headers and
 // exact body bytes (the API-008 key, the DFF-004 receipt, the canonical
 // content type) — the scenarios assert the SPA sends them correctly.
+// The array is cleared at each scenario boundary (the runner below): one
+// driver process runs exactly one scenario today, and the explicit reset
+// keeps a future multi-scenario process from leaking request bodies across
+// scenarios (perf review minor — the per-scenario memory holding itself is
+// recorded in ADR-0057).
 const reviewRequests = [];
 page.on('request', (request) => {
   const url = request.url();
@@ -325,6 +334,49 @@ page.on('request', (request) => {
     });
   }
 });
+
+// Capture the preview/apply RESPONSES so the scenarios can read the receipt
+// tokens the server issues — the copy/exact-replace cursor continuations
+// RE-ISSUE the receipt, and the scenarios assert the SPA adopts the
+// re-issued token on its next request (D-06).
+const reviewResponses = [];
+page.on('response', (response) => {
+  const url = response.url();
+  if (
+    response.request().method() === 'POST' &&
+    (url.includes(':preview') || url.includes(':apply'))
+  ) {
+    reviewResponses.push({
+      url,
+      kind: url.includes(':apply') ? 'apply' : 'preview',
+      status: response.status(),
+      response,
+    });
+  }
+});
+
+/** reviewResponseReceipts resolves the captured responses' JSON envelopes
+ *  (receipt + nextCursor). Bodies that were aborted or non-JSON resolve to
+ *  null fields rather than throwing. */
+async function reviewResponseReceipts() {
+  const resolved = [];
+  for (const entry of reviewResponses) {
+    let body = null;
+    try {
+      body = await entry.response.json();
+    } catch {
+      body = null;
+    }
+    resolved.push({
+      url: entry.url,
+      kind: entry.kind,
+      status: entry.status,
+      receipt: body?.receipt ?? null,
+      nextCursor: body?.nextCursor ?? null,
+    });
+  }
+  return resolved;
+}
 
 function applyRequests() {
   return reviewRequests.filter((entry) => entry.kind === 'apply');
@@ -2255,7 +2307,7 @@ const scenarios = {
     const focused = await activeElementDescription();
     check(
       'review_result_focused',
-      focused.startsWith('H2'),
+      focused.includes('review-result-heading'),
       `focus after the preview is on the result heading (activeElement=${focused})`,
     );
 
@@ -2313,14 +2365,34 @@ const scenarios = {
     await page
       .getByRole('button', { name: 'Load more details' })
       .waitFor({ state: 'detached' });
+    // F-2 (fix round): STRICT single-match — the reassembly must render ONE
+    // merged row for the key whose cells span pages. A multi-match locator
+    // with aggregated allTextContents would pass on an append-instead-of-merge
+    // regression (two partial rows), so the row count is asserted first and
+    // gates the cell assertion.
+    const spanRowCount = await spanRow.count();
+    check(
+      'partial_values_single_row',
+      spanRowCount === 1,
+      `span.key rows after reassembly: ${spanRowCount} (must be exactly 1 merged row)`,
+    );
     const spanCells = await spanRow.locator('ul > li').allTextContents();
     check(
       'partial_values_reassembled',
-      spanCells.length === config.spanLocales.length &&
+      spanRowCount === 1 &&
+        spanCells.length === config.spanLocales.length &&
         config.spanLocales.every((locale) =>
           spanCells.some((text) => text.includes(locale)),
         ),
       `span.key cells after reassembly: ${spanCells.join(' | ')}`,
+    );
+    // No duplicate rows anywhere: every loaded key renders exactly once
+    // (an append-instead-of-merge regression inflates this count).
+    const totalDetailRows = await page.locator('.review-details > li').count();
+    check(
+      'details_no_duplicate_rows',
+      totalDetailRows === config.totalDetailRows,
+      `detail rows after all pages: ${totalDetailRows} (want ${config.totalDetailRows})`,
     );
 
     // Key summaries paginate independently (5 keys at page size 2).
@@ -2344,7 +2416,11 @@ const scenarios = {
       `${config.totalKeys} key summary rows loaded across pages`,
     );
 
-    // The receipt-bound full export renders the complete document.
+    // The receipt-bound full export renders the complete document — F-3
+    // (fix round): as INSPECTABLE CONTENT (the actual detail rows with
+    // their per-locale values and the actual key summaries), not just a
+    // counts line. These content assertions are the mutation-check target:
+    // a counts-only export render fails them.
     await page.getByRole('button', { name: 'Load full export' }).click();
     await page.getByRole('heading', { name: 'Full diff export' }).waitFor();
     const exportText = await page.locator('.review-export').textContent();
@@ -2352,6 +2428,23 @@ const scenarios = {
       'full_export_loaded',
       exportText.includes(`${config.totalKeys} key summaries`),
       `export: ${exportText}`,
+    );
+    const exportDetailRows = await page
+      .locator('.review-export .review-details > li')
+      .count();
+    const exportKeyRows = await page
+      .locator('.review-export .review-keys > li')
+      .count();
+    check(
+      'full_export_content_rows',
+      exportDetailRows === config.totalDetailRows &&
+        exportKeyRows === config.totalKeys,
+      `export rows: ${exportDetailRows} detail / ${exportKeyRows} key (want ${config.totalDetailRows} / ${config.totalKeys})`,
+    );
+    check(
+      'full_export_content_values',
+      config.exportMustInclude.every((text) => exportText.includes(text)),
+      `export content must include ${JSON.stringify(config.exportMustInclude)}`,
     );
 
     const resultText = await page
@@ -2382,16 +2475,124 @@ const scenarios = {
       setupText.includes(config.source),
       `setup text names the predecessor ${config.source}`,
     );
+    // Page size 2 forces the copy preview's delta cells across a page
+    // boundary so the cursor continuation leg below exercises the
+    // copy-family continuation path (re-POST with cursor + fresh ULID +
+    // receipt, adopting the re-issued receipt).
+    await page.getByLabel('Details page size').selectOption(config.pageSize);
     await runPreviewAndWait();
     const summaryText = await page
       .locator('.review-summary-counts')
       .first()
       .textContent();
+    // Fix-round strict assertion: the seed produces BOTH a creation and a
+    // modification — an either/or (||) check would pass on a half-broken
+    // summary rendering only one change type.
     check(
       'preview_summary_shown',
-      summaryText.includes('+ creation') ||
+      summaryText.includes('+ creation') &&
         summaryText.includes('~ modification'),
       `summary: ${summaryText}`,
+    );
+
+    // Fix-round ux minor: while detail pages remain unloaded, Apply is
+    // disabled with an explanatory cue and the partial-rows cue is shown —
+    // the review must cover the complete change set before it is applied.
+    const applyButton = page.getByRole('button', {
+      name: 'Apply',
+      exact: true,
+    });
+    const gateCue = await page.locator('.review-apply-gate-cue').textContent();
+    const partialCue = await page.locator('.review-partial-cue').textContent();
+    check(
+      'apply_gated_until_pages_loaded',
+      (await applyButton.isDisabled()) &&
+        gateCue.includes(
+          'Apply is disabled until every detail page is loaded',
+        ) &&
+        partialCue.includes('Some loaded rows may be partial'),
+      `apply disabled=${await applyButton.isDisabled()} gate cue: ${gateCue}`,
+    );
+
+    // ---- Copy cursor-continuation leg (D-06, fix-round minor) ----
+    // Page 1 holds the first two delta cells; the continuation re-POSTs the
+    // preview with the cursor, a FRESH ULID key, and the session receipt,
+    // then the SPA adopts the re-issued receipt.
+    const issuancePreview = reviewRequests[reviewRequests.length - 1];
+    const issuanceReceipts = await reviewResponseReceipts();
+    const issuanceReceipt =
+      issuanceReceipts[issuanceReceipts.length - 1]?.receipt ?? null;
+    check(
+      'copy_preview_issuance_captured',
+      issuancePreview !== undefined &&
+        issuancePreview.kind === 'preview' &&
+        ULID_PATTERN.test(issuancePreview.key ?? '') &&
+        RECEIPT_PATTERN.test(issuanceReceipt ?? ''),
+      `issuance key=${issuancePreview?.key} receipt=${issuanceReceipt}`,
+    );
+
+    await page.getByRole('button', { name: 'Load more details' }).click();
+    await page
+      .getByRole('button', { name: 'Load more details' })
+      .waitFor({ state: 'detached' });
+
+    const previews = reviewRequests.filter((entry) => entry.kind === 'preview');
+    const continuation = previews[previews.length - 1];
+    check(
+      'copy_continuation_fresh_key',
+      previews.length === 2 &&
+        continuation !== undefined &&
+        ULID_PATTERN.test(continuation.key ?? '') &&
+        continuation.key !== issuancePreview.key,
+      `continuation key=${continuation?.key} (issuance ${issuancePreview?.key})`,
+    );
+    check(
+      'copy_continuation_receipt_presented',
+      continuation !== undefined &&
+        continuation.receipt === issuanceReceipt &&
+        continuation.url.includes('cursor='),
+      `continuation receipt=${continuation?.receipt} url=${continuation?.url}`,
+    );
+    check(
+      'copy_continuation_body_identical',
+      continuation !== undefined && continuation.body === issuancePreview.body,
+      'the continuation re-sends the byte-identical preview body (only the cursor query differs)',
+    );
+    const continuationReceipts = await reviewResponseReceipts();
+    const reissuedReceipt =
+      continuationReceipts[continuationReceipts.length - 1]?.receipt ?? null;
+    check(
+      'copy_continuation_reissues_receipt',
+      RECEIPT_PATTERN.test(reissuedReceipt ?? '') &&
+        reissuedReceipt !== issuanceReceipt,
+      `re-issued receipt=${reissuedReceipt} (issuance ${issuanceReceipt})`,
+    );
+
+    // The continuation page merges into the reassembled rows: the greeting
+    // key's cells (de on page 1, en on page 2) render as ONE complete row.
+    const greetingRow = page.locator('.review-details > li', {
+      hasText: config.mergedKey,
+    });
+    const greetingRowCount = await greetingRow.count();
+    const greetingCells = await greetingRow
+      .locator('ul > li')
+      .allTextContents();
+    check(
+      'copy_continuation_reassembles',
+      greetingRowCount === 1 &&
+        greetingCells.length === config.mergedLocales.length &&
+        config.mergedLocales.every((locale) =>
+          greetingCells.some((text) => text.includes(locale)),
+        ),
+      `greeting rows=${greetingRowCount} cells: ${greetingCells.join(' | ')}`,
+    );
+    // With every page loaded the gate lifts and the cues clear.
+    check(
+      'apply_enabled_after_all_pages',
+      (await applyButton.isEnabled()) &&
+        (await page.locator('.review-apply-gate-cue').count()) === 0 &&
+        (await page.locator('.review-partial-cue').count()) === 0,
+      'Apply enables and the partial-pages cues clear once every page is loaded',
     );
 
     // Hold the authorized REST snapshot before the apply.
@@ -2414,11 +2615,20 @@ const scenarios = {
         apply.contentType === CANONICAL_JSON_CONTENT_TYPE,
       `apply headers: key=${apply?.key} receipt=${apply?.receipt} contentType=${apply?.contentType}`,
     );
+    // D-06 adoption: the apply carries the RE-ISSUED receipt from the
+    // continuation response, not the issuance receipt.
+    check(
+      'apply_adopts_reissued_receipt',
+      apply !== undefined &&
+        apply.receipt === reissuedReceipt &&
+        apply.receipt !== issuanceReceipt,
+      `apply receipt=${apply?.receipt} (re-issued ${reissuedReceipt}, issuance ${issuanceReceipt})`,
+    );
     check('applied_notice_shown', true, 'the applied notice rendered');
     const focused = await activeElementDescription();
     check(
       'applied_notice_focused',
-      focused.includes('[role=status]'),
+      focused.includes('[role=status]') && focused.includes('Applied'),
       `activeElement=${focused}`,
     );
 
@@ -2458,6 +2668,10 @@ const scenarios = {
     await login();
     await gotoReview();
     await selectReviewKind('exact-replace');
+    // Page size 2 forces the exact-replace delta cells across a page
+    // boundary so the cursor continuation leg below exercises the
+    // exact-replace continuation path.
+    await page.getByLabel('Details page size').selectOption(config.pageSize);
     await page.getByRole('button', { name: 'Assemble desired state' }).click();
     const textarea = page.getByLabel('Desired state (canonical JSON)');
     await page.waitForFunction(() => {
@@ -2514,6 +2728,50 @@ const scenarios = {
       `summary: ${summaryText}`,
     );
 
+    // ---- Exact-replace cursor-continuation leg (D-06, fix-round minor) ----
+    const issuancePreview = reviewRequests[reviewRequests.length - 1];
+    const issuanceReceipts = await reviewResponseReceipts();
+    const issuanceReceipt =
+      issuanceReceipts[issuanceReceipts.length - 1]?.receipt ?? null;
+    await page.getByRole('button', { name: 'Load more details' }).click();
+    await page
+      .getByRole('button', { name: 'Load more details' })
+      .waitFor({ state: 'detached' });
+    const continuationPreviews = reviewRequests.filter(
+      (entry) =>
+        entry.kind === 'preview' && entry.url.includes('exact-replace'),
+    );
+    const continuation = continuationPreviews[continuationPreviews.length - 1];
+    check(
+      'exact_continuation_fresh_key',
+      continuationPreviews.length === 2 &&
+        continuation !== undefined &&
+        ULID_PATTERN.test(continuation.key ?? '') &&
+        continuation.key !== issuancePreview.key,
+      `continuation key=${continuation?.key} (issuance ${issuancePreview?.key})`,
+    );
+    check(
+      'exact_continuation_receipt_presented',
+      continuation !== undefined &&
+        continuation.receipt === issuanceReceipt &&
+        continuation.url.includes('cursor='),
+      `continuation receipt=${continuation?.receipt} url=${continuation?.url}`,
+    );
+    check(
+      'exact_continuation_body_identical',
+      continuation !== undefined && continuation.body === issuancePreview.body,
+      'the continuation re-sends the byte-identical desired-state bytes',
+    );
+    const continuationReceipts = await reviewResponseReceipts();
+    const reissuedReceipt =
+      continuationReceipts[continuationReceipts.length - 1]?.receipt ?? null;
+    check(
+      'exact_continuation_reissues_receipt',
+      RECEIPT_PATTERN.test(reissuedReceipt ?? '') &&
+        reissuedReceipt !== issuanceReceipt,
+      `re-issued receipt=${reissuedReceipt} (issuance ${issuanceReceipt})`,
+    );
+
     await page.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
     const applies = applyRequests().filter((entry) =>
@@ -2534,6 +2792,15 @@ const scenarios = {
         preview !== undefined &&
         apply.body === preview.body,
       'the apply sends the EXACT canonical bytes the preview was issued over, with the receipt and a fresh ULID key',
+    );
+    // D-06 adoption: the apply carries the RE-ISSUED receipt from the
+    // continuation response, not the issuance receipt.
+    check(
+      'apply_adopts_reissued_receipt',
+      apply !== undefined &&
+        apply.receipt === reissuedReceipt &&
+        apply.receipt !== issuanceReceipt,
+      `apply receipt=${apply?.receipt} (re-issued ${reissuedReceipt}, issuance ${issuanceReceipt})`,
     );
     check('applied_notice_shown', true, 'the applied notice rendered');
     await checkAxe('axe_review_result');
@@ -2588,6 +2855,15 @@ const scenarios = {
     await page
       .getByRole('heading', { name: 'Review result' })
       .waitFor({ state: 'detached' });
+    // F-4 (fix round): the fresh-review transition unmounts the result
+    // section and its alert — focus must move to the setup heading, never
+    // the document body.
+    const focusedAfterFresh = await activeElementDescription();
+    check(
+      'fresh_review_focus_rescued',
+      focusedAfterFresh.includes('review-setup-heading'),
+      `activeElement after the fresh-review click=${focusedAfterFresh}`,
+    );
     await runPreviewAndWait();
     check(
       'fresh_review_recovers',
@@ -2640,10 +2916,21 @@ const scenarios = {
     await page.getByRole('button', { name: 'Retry' }).click();
     const notice = page.locator('p[role="status"]', { hasText: 'replayed' });
     await notice.waitFor();
+    const noticeText = await notice.textContent();
     check(
       'replayed_notice_shown',
-      (await notice.textContent()).includes('no duplicate apply'),
-      `notice: ${await notice.textContent()}`,
+      noticeText.includes('no duplicate apply'),
+      `notice: ${noticeText}`,
+    );
+    // D-09 (fix round): the replay notice shows the ORIGINAL recorded
+    // result — the original status and the operation — not a fixed
+    // sentence (the case name apply_replay_original_result now proves what
+    // it states).
+    check(
+      'replayed_original_result_shown',
+      /original status \d+/.test(noticeText) &&
+        /operation [A-Za-z]+/.test(noticeText),
+      `notice: ${noticeText}`,
     );
 
     const applies = applyRequests();
@@ -2894,6 +3181,16 @@ const scenarios = {
       .locator('p[role="status"]', { hasText: 'Applying the reviewed change' })
       .waitFor();
     check('applying_status_shown', true, 'the applying status rendered');
+    // F-4 (fix round): the clicked Apply button unmounts on the
+    // reviewing→applying transition — focus must move to the in-flight
+    // status paragraph, not sit on the document body for the whole flight.
+    const focusedInFlight = await activeElementDescription();
+    check(
+      'applying_status_focused',
+      focusedInFlight.includes('[role=status]') &&
+        focusedInFlight.includes('Applying'),
+      `activeElement during the apply flight=${focusedInFlight}`,
+    );
     const applyButtons = page.getByRole('button', {
       name: 'Apply',
       exact: true,
@@ -2930,6 +3227,10 @@ if (!run) {
 
 let ok = false;
 try {
+  // Scenario boundary: clear the request/response captures so no request
+  // body leaks across scenarios (see the reviewRequests comment above).
+  reviewRequests.length = 0;
+  reviewResponses.length = 0;
   await run();
   ok = checks.every((entry) => entry.ok);
 } catch (error) {

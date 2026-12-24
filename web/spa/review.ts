@@ -133,6 +133,10 @@ export type ReviewState =
       session: ReviewSession;
       replayed: boolean;
       notice: string;
+      /** originalStatus/operation are the recorded result on a replay
+       *  (null/'' on a first execution) — shown in the replay notice. */
+      originalStatus: number | null;
+      operation: string;
     }
   | {
       status: 'retryable';
@@ -161,10 +165,7 @@ export type ReviewState =
 export type ReviewAction =
   | { type: 'preview-started' }
   | { type: 'preview-succeeded'; session: ReviewSession }
-  | {
-      type: 'preview-failed';
-      failure: { kind: 'replayed' | 'other'; message: string };
-    }
+  | { type: 'preview-failed'; message: string }
   | {
       type: 'details-loaded';
       page: DiffDetailWire[];
@@ -172,6 +173,7 @@ export type ReviewAction =
       /** receipt renews the session capability (copy/exact continuations). */
       receipt?: string;
       expiresAt?: string;
+      validitySeconds?: number;
     }
   | {
       type: 'keys-loaded';
@@ -179,11 +181,17 @@ export type ReviewAction =
       nextCursor: string | null;
     }
   | { type: 'apply-started'; freshKey: string }
-  | { type: 'apply-succeeded'; replayed: boolean }
+  | {
+      type: 'apply-succeeded';
+      replayed: boolean;
+      /** originalStatus/operation are the recorded result on a replay
+       *  (D-09: the replay notice shows the ORIGINAL result). */
+      originalStatus: number | null;
+      operation: string;
+    }
   | { type: 'apply-failed'; failure: ApplyFailure }
   | { type: 'retry-apply' }
-  | { type: 'fresh-review' }
-  | { type: 'dismiss' };
+  | { type: 'fresh-review' };
 
 /** ApplyFailureKind classifies one apply rejection for the reducer. */
 export type ApplyFailureKind =
@@ -203,9 +211,26 @@ export interface ApplyFailure {
 
 export const REVIEW_IDLE: ReviewState = { status: 'idle' };
 
-/** detailKey is the reassembly identity of one DiffDetail occurrence. */
-function detailKey(detail: DiffDetailWire): string {
-  return `${detail.namespaceSlug}${detail.translationKey}`;
+/**
+ * detailKey is the reassembly identity of one DiffDetail occurrence.
+ * F-1 (fix round, data-integrity): the composite key is the JSON encoding of
+ * the [namespaceSlug, translationKey] pair — NOT a bare concatenation, which
+ * collides (namespace "ab"/key "c" vs namespace "a"/key "bc", both valid per
+ * the DOM-005 slug and DOM-007 key grammars) and would silently merge two
+ * distinct keys into one review row, dropping same-locale cells.
+ * Collision-freedom proof: JSON string encoding is uniquely decodable (quotes,
+ * backslashes, and control characters are escaped), so the encoding of a
+ * two-element string array is injective — two distinct pairs always produce
+ * distinct byte strings, for every input the grammars allow.
+ *
+ * Exported for the row components' React keys (the same collision would
+ * corrupt list reconciliation) and for the pin tests.
+ */
+export function detailKey(detail: {
+  namespaceSlug: string;
+  translationKey: string;
+}): string {
+  return JSON.stringify([detail.namespaceSlug, detail.translationKey]);
 }
 
 /**
@@ -216,35 +241,55 @@ function detailKey(detail: DiffDetailWire): string {
  * partial arrays, deduplicated by locale (first occurrence wins). The
  * changeType of the first occurrence is kept (every occurrence of one key
  * carries the same key-level changeType by construction).
+ *
+ * Immutable update (fix-round perf minor): untouched entries keep their
+ * object and values-array identity — only the keys the new page touches are
+ * re-allocated — so a page load costs O(existing + page) pointer copies and
+ * O(page) object allocations instead of re-copying every accumulated entry.
  */
 export function mergeDetailPage(
   existing: DiffDetailWire[],
   page: DiffDetailWire[],
 ): DiffDetailWire[] {
-  const byKey = new Map<string, DiffDetailWire>();
-  const order: string[] = [];
-  for (const detail of [...existing, ...page]) {
+  const positionByKey = new Map<string, number>();
+  for (let index = 0; index < existing.length; index += 1) {
+    positionByKey.set(detailKey(existing[index] as DiffDetailWire), index);
+  }
+  const merged = existing.slice();
+  const appended: DiffDetailWire[] = [];
+  for (const detail of page) {
     const key = detailKey(detail);
-    const current = byKey.get(key);
-    if (current === undefined) {
-      byKey.set(key, {
+    const position = positionByKey.get(key);
+    if (position === undefined) {
+      positionByKey.set(key, merged.length + appended.length);
+      appended.push({
         namespaceSlug: detail.namespaceSlug,
         translationKey: detail.translationKey,
         changeType: detail.changeType,
         values: [...detail.values],
       });
-      order.push(key);
       continue;
     }
-    const seen = new Set(current.values.map((value) => value.locale));
-    for (const value of detail.values) {
-      if (!seen.has(value.locale)) {
-        seen.add(value.locale);
-        current.values.push(value);
-      }
+    const target =
+      position < merged.length
+        ? (merged[position] as DiffDetailWire)
+        : (appended[position - merged.length] as DiffDetailWire);
+    const seen = new Set(target.values.map((value) => value.locale));
+    const added = detail.values.filter((value) => !seen.has(value.locale));
+    if (added.length === 0) {
+      continue;
+    }
+    const next: DiffDetailWire = {
+      ...target,
+      values: [...target.values, ...added],
+    };
+    if (position < merged.length) {
+      merged[position] = next;
+    } else {
+      appended[position - merged.length] = next;
     }
   }
-  return order.map((key) => byKey.get(key) as DiffDetailWire);
+  return appended.length === 0 ? merged : [...merged, ...appended];
 }
 
 /**
@@ -273,17 +318,25 @@ export function reassembleDetails(pages: DiffDetailWire[][]): DiffDetailWire[] {
  */
 export function classifyApplyFailure(error: unknown): ApplyFailure {
   if (error instanceof ApiError) {
-    switch (error.code) {
-      case 'receipt_stale':
-      case 'revision_conflict':
-      case 'receipt_expired':
-      case 'receipt_hash_mismatch':
-      case 'idempotency_payload_mismatch':
-      case 'idempotency_key_expired':
-        return { kind: error.code, message: error.message };
-      default:
-        return { kind: 'other', message: error.message };
+    // Status AND code must both match (mirroring editing.ts
+    // classifySaveFailure): a code surfacing on an unexpected status is not
+    // the registered rejection and must not drive the state machine.
+    if (error.status === 409) {
+      switch (error.code) {
+        case 'receipt_stale':
+        case 'revision_conflict':
+        case 'receipt_expired':
+        case 'receipt_hash_mismatch':
+        case 'idempotency_payload_mismatch':
+          return { kind: error.code, message: error.message };
+        default:
+          return { kind: 'other', message: error.message };
+      }
     }
+    if (error.status === 410 && error.code === 'idempotency_key_expired') {
+      return { kind: 'idempotency_key_expired', message: error.message };
+    }
+    return { kind: 'other', message: error.message };
   }
   if (error instanceof Error) {
     // A fetch rejection, a request timeout, or any non-API failure: the
@@ -317,9 +370,19 @@ export function reviewReducer(
 ): ReviewState {
   switch (action.type) {
     case 'preview-started':
+      // Guarded per editing.ts's pattern (ADR-0041 MAJOR-1): a preview can
+      // never interrupt an in-flight preview or apply — those outcomes must
+      // be reported, never orphaned.
+      if (state.status === 'previewing' || state.status === 'applying') {
+        return state;
+      }
       return { status: 'previewing' };
 
     case 'preview-succeeded':
+      // Only a resolving preview may land its outcome.
+      if (state.status !== 'previewing') {
+        return state;
+      }
       return {
         status: 'reviewing',
         session: action.session,
@@ -327,17 +390,22 @@ export function reviewReducer(
       };
 
     case 'preview-failed':
-      if (action.failure.kind === 'replayed') {
-        // A replayed preview carries no receipt token (receiptRedacted,
-        // API-008): the review session cannot be recovered through the same
-        // Idempotency-Key. Surface it explicitly; the only resolution is a
-        // fresh preview with a fresh ULID.
-        return { status: 'error', message: action.failure.message };
+      if (state.status !== 'previewing') {
+        return state;
       }
-      return { status: 'error', message: action.failure.message };
+      // A replayed preview carries no receipt token (receiptRedacted,
+      // API-008): the review session cannot be recovered through the same
+      // Idempotency-Key — the caller composes that message; the only
+      // resolution is a fresh preview with a fresh ULID.
+      return { status: 'error', message: action.message };
 
     case 'details-loaded': {
-      if (state.status !== 'reviewing' && state.status !== 'applied') {
+      // Inspection pages load only while reviewing: after an apply the
+      // receipt is consumed (server-proven deterministic 409), and the
+      // stale/mismatch/expired states are fresh-review-only — the UI
+      // disables the inspection controls in those states with an
+      // explanatory cue, and the reducer refuses the transition too.
+      if (state.status !== 'reviewing') {
         return state;
       }
       const session: ReviewSession = {
@@ -346,14 +414,14 @@ export function reviewReducer(
         nextCursor: action.nextCursor,
         receipt: action.receipt ?? state.session.receipt,
         expiresAt: action.expiresAt ?? state.session.expiresAt,
+        validitySeconds:
+          action.validitySeconds ?? state.session.validitySeconds,
       };
-      return state.status === 'reviewing'
-        ? { status: 'reviewing', session, notice: state.notice }
-        : { ...state, session };
+      return { status: 'reviewing', session, notice: state.notice };
     }
 
     case 'keys-loaded': {
-      if (state.status !== 'reviewing' && state.status !== 'applied') {
+      if (state.status !== 'reviewing') {
         return state;
       }
       const session: ReviewSession = {
@@ -361,9 +429,7 @@ export function reviewReducer(
         keys: [...state.session.keys, ...action.page],
         keysNextCursor: action.nextCursor,
       };
-      return state.status === 'reviewing'
-        ? { status: 'reviewing', session, notice: state.notice }
-        : { ...state, session };
+      return { status: 'reviewing', session, notice: state.notice };
     }
 
     case 'apply-started':
@@ -392,8 +458,10 @@ export function reviewReducer(
         status: 'applied',
         session: state.session,
         replayed: action.replayed,
+        originalStatus: action.originalStatus,
+        operation: action.operation,
         notice: action.replayed
-          ? 'Applied — the server replayed the recorded result; no duplicate apply occurred.'
+          ? `Applied — the server replayed the recorded result (original status ${String(action.originalStatus ?? 'unknown')}, operation ${action.operation}); no duplicate apply occurred.`
           : 'Applied.',
       };
 
@@ -463,13 +531,6 @@ export function reviewReducer(
         return REVIEW_IDLE;
       }
       return state;
-
-    case 'dismiss':
-      if (state.status === 'applying') {
-        // An in-flight apply's outcome must be reported, never orphaned.
-        return state;
-      }
-      return REVIEW_IDLE;
 
     default:
       return state;
@@ -605,4 +666,121 @@ export function copyApplyBody(session: ReviewSession): Record<string, unknown> {
     structureRevision: session.structureRevision,
     changeSetHash: session.changeSetHash,
   };
+}
+
+// ---------------------------------------------------------------------------
+// F-6 (fix round, perf): bounded-parallel desired-state assembly
+// ---------------------------------------------------------------------------
+
+/**
+ * DESIRED_STATE_FETCH_CONCURRENCY is the bounded parallelism of the
+ * exact-replace desired-state assembly (F-6): namespace cell fetches run
+ * through a concurrency-limited worker pool instead of a serial await
+ * waterfall (201 serial RTTs at the PERF-001 reference shape) and instead of
+ * an unbounded Promise.all (which would fire one request per namespace at
+ * once). 6 in-flight GETs hides the round-trip latency behind parallelism
+ * while staying gentle on the server and on the browser's per-host
+ * connection pool; the limit is recorded here and in ADR-0057.
+ */
+export const DESIRED_STATE_FETCH_CONCURRENCY = 6;
+
+/**
+ * collectNamespaceCells fetches every namespace's cells through a
+ * concurrency-limited worker pool and returns the concatenated cells
+ * (F-6). The pool bounds the in-flight requests at `concurrency`; the
+ * concatenation appends ONE cell per push call — never a spread of a whole
+ * namespace array — so a namespace with ≳125k cells cannot throw the V8
+ * argument-count RangeError that `cells.push(...namespaceCells)` hits.
+ *
+ * The returned order is nondeterministic across namespaces (workers
+ * interleave); callers must not depend on it — buildDesiredState sorts
+ * namespaces and keys itself, so the assembled document is deterministic
+ * regardless.
+ */
+export async function collectNamespaceCells<T>(
+  namespaceSlugs: string[],
+  fetchCells: (namespaceSlug: string) => Promise<T[]>,
+  concurrency: number,
+): Promise<T[]> {
+  const limit = Math.max(1, Math.min(concurrency, namespaceSlugs.length));
+  const cells: T[] = [];
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      // Claim the next namespace. The claim is synchronous between awaits,
+      // so workers never take the same index (single-threaded JS).
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= namespaceSlugs.length) {
+        return;
+      }
+      const namespaceCells = await fetchCells(namespaceSlugs[index] as string);
+      for (const cell of namespaceCells) {
+        cells.push(cell);
+      }
+    }
+  };
+  const workers: Promise<void>[] = [];
+  for (let index = 0; index < limit; index += 1) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  return cells;
+}
+
+// ---------------------------------------------------------------------------
+// F-4 (fix round, ux): the deliberate focus target of every review transition
+// ---------------------------------------------------------------------------
+
+/** ReviewFocusTarget names the element a review transition moves focus to. */
+export type ReviewFocusTarget =
+  | 'alert'
+  | 'applied-status'
+  | 'applying-status'
+  | 'previewing-status'
+  | 'review-heading'
+  | 'setup-heading'
+  | 'none';
+
+/**
+ * reviewFocusTarget maps a review status transition onto the element that
+ * must receive focus (F-4, mirroring the TranslationsPage R3 FIX-1 focus
+ * rescue): every transition that replaces or disables the focused content
+ * moves focus to a sensible target — never the document body (WCAG 2.4.3).
+ *
+ * - Failures (stale/mismatch/expired/retryable/error) take focus in the
+ *   assertive alert.
+ * - A completed apply takes focus in the applied status message.
+ * - Entering applying/previewing focuses the in-flight status paragraph —
+ *   the clicked button disables or unmounts on those transitions, which
+ *   would otherwise drop focus to the body for the whole request flight.
+ * - A completed preview takes focus to the result heading.
+ * - A fresh review (→idle) unmounts the result section and its alerts —
+ *   focus moves to the review setup heading, never the body.
+ *
+ * Pure and exported so the mapping itself is unit-testable; the browser
+ * suites assert the realized focus end to end.
+ */
+export function reviewFocusTarget(
+  status: ReviewState['status'],
+  previous: ReviewState['status'],
+): ReviewFocusTarget {
+  switch (status) {
+    case 'stale':
+    case 'mismatch':
+    case 'expired':
+    case 'retryable':
+    case 'error':
+      return 'alert';
+    case 'applied':
+      return 'applied-status';
+    case 'applying':
+      return 'applying-status';
+    case 'previewing':
+      return 'previewing-status';
+    case 'reviewing':
+      return previous === 'previewing' ? 'review-heading' : 'none';
+    case 'idle':
+      return previous === 'idle' ? 'none' : 'setup-heading';
+  }
 }

@@ -574,6 +574,32 @@ async function decodeError(response: Response): Promise<ApiError> {
   );
 }
 
+/**
+ * exportAccept resolves the Accept header of one snapshot export and guards
+ * the format (fix-round minor: the locale-json guard + accept mapping was
+ * copy-pasted across exportEnvironment, exportNamespace, and
+ * exportEnvironmentConditional — extracted here per the P3-007 round-1
+ * pattern that eliminated exactly this duplication class). `kind` selects
+ * the error message's recovery hint.
+ */
+function exportAccept(
+  format: string,
+  kind: 'environment' | 'namespace',
+): string {
+  if (format === 'locale-json') {
+    throw new ApiError(
+      0,
+      'invalid_argument',
+      kind === 'environment'
+        ? 'the environment export format must be canonical-json or canonical-ndjson; use exportLocale for locale-json'
+        : 'the namespace export format must be canonical-json or canonical-ndjson; use exportNamespaceLocale for locale-json',
+    );
+  }
+  return format === 'canonical-ndjson'
+    ? CANONICAL_NDJSON_MEDIA_TYPE
+    : CANONICAL_JSON_MEDIA_TYPE;
+}
+
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   const baseUrl = options.baseUrl ?? '';
   const fetchFn: typeof fetch =
@@ -875,17 +901,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     // ---- P3-007 bulk workflows: snapshot export + atomic bulk upsert ----
 
     async exportEnvironment(application, environment, format) {
-      if (format === 'locale-json') {
-        throw new ApiError(
-          0,
-          'invalid_argument',
-          'the environment export format must be canonical-json or canonical-ndjson; use exportLocale for locale-json',
-        );
-      }
-      const accept =
-        format === 'canonical-ndjson'
-          ? CANONICAL_NDJSON_MEDIA_TYPE
-          : CANONICAL_JSON_MEDIA_TYPE;
+      const accept = exportAccept(format, 'environment');
       return exportRequest(
         `/v1/applications/${encodeURIComponent(application)}` +
           `/environments/${encodeURIComponent(environment)}/export`,
@@ -894,17 +910,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     },
 
     async exportNamespace(application, environment, namespace, format) {
-      if (format === 'locale-json') {
-        throw new ApiError(
-          0,
-          'invalid_argument',
-          'the namespace export format must be canonical-json or canonical-ndjson; use exportNamespaceLocale for locale-json',
-        );
-      }
-      const accept =
-        format === 'canonical-ndjson'
-          ? CANONICAL_NDJSON_MEDIA_TYPE
-          : CANONICAL_JSON_MEDIA_TYPE;
+      const accept = exportAccept(format, 'namespace');
       return exportRequest(
         `/v1/applications/${encodeURIComponent(application)}` +
           `/environments/${encodeURIComponent(environment)}` +
@@ -1143,17 +1149,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       format,
       ifNoneMatch,
     ) {
-      if (format === 'locale-json') {
-        throw new ApiError(
-          0,
-          'invalid_argument',
-          'the environment export format must be canonical-json or canonical-ndjson; use exportLocale for locale-json',
-        );
-      }
-      const accept =
-        format === 'canonical-ndjson'
-          ? CANONICAL_NDJSON_MEDIA_TYPE
-          : CANONICAL_JSON_MEDIA_TYPE;
+      const accept = exportAccept(format, 'environment');
       const response = await request(
         'GET',
         `/v1/applications/${encodeURIComponent(application)}` +

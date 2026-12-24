@@ -10,6 +10,7 @@ import {
   ApplicationsPage,
   ApplicationStructurePage,
   EnvironmentPage,
+  EnvironmentReviewPage,
   LoadError,
   pivotRows,
   selectVisibleColumns,
@@ -255,5 +256,29 @@ describe('page loading-state semantics (static markup)', () => {
     expect(html).toContain('href="/applications/acme/environments/dev"');
     expect(html).toContain('aria-label="Translation filters"');
     expect(html).toContain('Loading translations…');
+  });
+
+  it('EnvironmentReviewPage renders the focusable heading, breadcrumb, and loading status', () => {
+    // Fix-round minor: the review page joins the per-page static-markup
+    // pattern. The interactive states (setup, result, alerts, focus moves)
+    // are proven by the spa_diff_copy e2e suites; the bounded/memoized row
+    // components and the export view are pinned in components.test.tsx.
+    const html = renderToStaticMarkup(
+      <EnvironmentReviewPage
+        api={stubApi()}
+        application="acme"
+        environment="dev"
+        headingRef={headingRef}
+        navigate={navigate}
+        freshKey={freshKey}
+      />,
+    );
+    expect(html).toContain('Review dev');
+    expect(html).toContain('tabindex="-1"');
+    expect(html).toContain('href="/applications/acme/environments/dev"');
+    expect(html).toContain('role="status"');
+    expect(html).toContain('Loading review workspace…');
+    // No review setup renders before the workspace data loads.
+    expect(html).not.toContain('Review setup');
   });
 });

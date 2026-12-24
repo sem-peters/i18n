@@ -188,11 +188,23 @@ func spaDiffReviewInspection(t *testing.T, ctx *Context) {
 	config["pageSize"] = "2"
 	config["spanKey"] = "span.key"
 	config["spanLocales"] = []string{"de", "en", "fr"}
-	config["summaryCreations"] = 2  // dev.only + span.key
-	config["summaryDeletions"] = 1  // prod.only
+	config["summaryCreations"] = 2     // dev.only + span.key
+	config["summaryDeletions"] = 1     // prod.only
 	config["summaryModifications"] = 1 // mod.key
 	config["summaryUnchanged"] = 1     // both.key
 	config["totalKeys"] = 5
+	// The six delta cells sorted by (namespace, key, locale) — dev.only/en,
+	// mod.key/en, prod.only/en, span.key/de, span.key/en, span.key/fr —
+	// reassemble into FOUR distinct key rows (both.key is unchanged and
+	// contributes no value cell).
+	config["totalDetailRows"] = 4
+	// F-3: the full export must render these actual content values, not
+	// just a counts line (the mutation-check target for a counts-only
+	// export render).
+	config["exportMustInclude"] = []string{
+		"span.key", "span-en", "span-de", "span-fr",
+		"dev-only", "prod-only", "dev-value", "prod-value",
+	}
 	result, err := env.driver.run(spaCaseContext(t), t, "diff_review_inspection", env.server.URL, config, nil)
 	if err != nil {
 		t.Fatalf("diff_review_inspection driver: %v", err)
@@ -208,9 +220,13 @@ func spaDiffReviewInspection(t *testing.T, ctx *Context) {
 		"summary_counts_text",
 		"non_color_change_cues",
 		"details_first_page_shown",
+		"partial_values_single_row",
 		"partial_values_reassembled",
+		"details_no_duplicate_rows",
 		"key_summaries_loaded",
 		"full_export_loaded",
+		"full_export_content_rows",
+		"full_export_content_values",
 		"receipt_expiry_shown",
 		"axe_review_result",
 	)
@@ -227,10 +243,19 @@ func spaCopyApplySnapshotRefresh(t *testing.T, ctx *Context) {
 	env := setupSPAReviewCase(t, ctx)
 	env.putValue(t, ctx, "dev", "app", "greeting", "en", "Hello")
 	env.putValue(t, ctx, "dev", "app", "greeting", "de", "Hallo")
+	env.putValue(t, ctx, "dev", "app", "farewell", "en", "Bye")
 	env.putValue(t, ctx, "prod", "app", "greeting", "en", "Hi")
 
 	config := env.baseConfig()
 	config["source"] = "dev"
+	// Page size 2 forces the three copy delta cells (farewell/en creation,
+	// greeting/de creation, greeting/en modification — sorted by
+	// (namespace, key, locale)) across a page boundary so the driver
+	// exercises the copy cursor-continuation leg (D-06): re-POST with the
+	// cursor + a fresh ULID + the receipt, adopting the re-issued receipt.
+	config["pageSize"] = "2"
+	config["mergedKey"] = "greeting"
+	config["mergedLocales"] = []string{"de", "en"}
 	result, err := env.driver.run(spaCaseContext(t), t, "copy_apply_snapshot_refresh", env.server.URL, config, nil)
 	if err != nil {
 		t.Fatalf("copy_apply_snapshot_refresh driver: %v", err)
@@ -243,8 +268,17 @@ func spaCopyApplySnapshotRefresh(t *testing.T, ctx *Context) {
 		"review_workspace_shown",
 		"copy_predecessor_shown",
 		"preview_summary_shown",
+		"apply_gated_until_pages_loaded",
+		"copy_preview_issuance_captured",
+		"copy_continuation_fresh_key",
+		"copy_continuation_receipt_presented",
+		"copy_continuation_body_identical",
+		"copy_continuation_reissues_receipt",
+		"copy_continuation_reassembles",
+		"apply_enabled_after_all_pages",
 		"snapshot_loaded",
 		"apply_receipt_and_key_sent",
+		"apply_adopts_reissued_receipt",
 		"applied_notice_shown",
 		"applied_notice_focused",
 		"snapshot_refreshed_after_apply",
@@ -260,6 +294,10 @@ func spaCopyApplySnapshotRefresh(t *testing.T, ctx *Context) {
 	german, _, found := env.getValue(t, "prod", "app", "greeting", "de")
 	if !found || german != "Hallo" {
 		t.Errorf("prod greeting/de = %q (found %t), want Hallo", value, found)
+	}
+	farewell, _, found := env.getValue(t, "prod", "app", "farewell", "en")
+	if !found || farewell != "Bye" {
+		t.Errorf("prod farewell/en = %q (found %t), want Bye", farewell, found)
 	}
 }
 
@@ -280,6 +318,11 @@ func spaExactReplaceApply(t *testing.T, ctx *Context) {
 	config["deletedKey"] = "old.key"
 	config["createdKey"] = "new.key"
 	config["createdValue"] = "brand new"
+	// Page size 2 forces the three exact-replace delta cells (greeting/en
+	// modification, new.key/en creation, old.key/en deletion) across a page
+	// boundary so the driver exercises the exact-replace cursor-continuation
+	// leg (D-06) before the apply.
+	config["pageSize"] = "2"
 	result, err := env.driver.run(spaCaseContext(t), t, "exact_replace_apply", env.server.URL, config, nil)
 	if err != nil {
 		t.Fatalf("exact_replace_apply driver: %v", err)
@@ -293,7 +336,12 @@ func spaExactReplaceApply(t *testing.T, ctx *Context) {
 		"desired_state_assembled",
 		"desired_state_edited",
 		"preview_summary_shown",
+		"exact_continuation_fresh_key",
+		"exact_continuation_receipt_presented",
+		"exact_continuation_body_identical",
+		"exact_continuation_reissues_receipt",
 		"apply_receipt_and_key_sent",
+		"apply_adopts_reissued_receipt",
 		"applied_notice_shown",
 		"axe_review_result",
 	)
@@ -350,6 +398,7 @@ func spaStale409FreshReview(t *testing.T, ctx *Context) {
 		"stale_alert_focused",
 		"stale_code_text_not_color_only",
 		"fresh_review_offered",
+		"fresh_review_focus_rescued",
 		"fresh_review_recovers",
 		"applied_after_fresh_review",
 		"axe_stale_alert",

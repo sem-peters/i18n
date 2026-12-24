@@ -37,9 +37,15 @@ import {
   useState,
   type RefObject,
 } from 'react';
-import type { Cell, Language } from './api';
+import type { Cell, Language, ReviewExportDocument } from './api';
 import type { EditAction, EditState } from './editing';
-import type { ChangeType, DiffSummaryWire } from './review';
+import {
+  detailKey,
+  type ChangeType,
+  type DiffDetailWire,
+  type DiffReviewKeySummaryWire,
+  type DiffSummaryWire,
+} from './review';
 
 /**
  * CellValue renders one translation cell value. Missing (value null) and
@@ -406,7 +412,7 @@ export interface PaginationWindow {
   shown: number;
   /** hidden is the number of rows not yet revealed. */
   hidden: number;
-  /** capped reports the MAX_VISIBLE_ROWS cap being reached with rows hidden. */
+  /** capped reports the row cap being reached with rows hidden. */
   capped: boolean;
   /** showMoreDisabled reports the Show more button's disabled state. */
   showMoreDisabled: boolean;
@@ -416,15 +422,20 @@ export interface PaginationWindow {
  * paginationWindow derives the row-window state (exported for unit tests —
  * R3 perf minor: the cap path is tested directly). The cap and the exhaustion
  * share the disabled-button code path, which the browser suites exercise
- * end to end for exhaustion.
+ * end to end for exhaustion. `cap` defaults to the grid's MAX_VISIBLE_ROWS;
+ * the review workspace passes its own REVIEW_MAX_VISIBLE_ROWS (F-5).
  */
 export function paginationWindow(
   rowCount: number,
   visibleCount: number,
+  cap: number = MAX_VISIBLE_ROWS,
 ): PaginationWindow {
-  const shown = Math.min(Math.max(visibleCount, 0), rowCount);
+  // The cap bounds the RENDERED window at the function level (F-5), not
+  // just by call-site discipline: shown never exceeds cap, rowCount, or a
+  // negative visible count.
+  const shown = Math.min(Math.max(visibleCount, 0), rowCount, cap);
   const hidden = rowCount - shown;
-  const capped = visibleCount >= MAX_VISIBLE_ROWS && hidden > 0;
+  const capped = shown >= cap && hidden > 0;
   return {
     shown,
     hidden,
@@ -939,6 +950,316 @@ function CellEditor({
           Cancel
         </button>
       </p>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// P4-008 fix round (F-3/F-5): the review workspace's bounded, memoized row
+// rendering. The review data may accumulate without bound (every loaded page
+// is reassembled for the apply), but the RENDERED row count is bounded by a
+// visible window per the P2-010 pattern (ADR-0041 MAJOR-6): an initial window
+// of REVIEW_ROW_WINDOW_PAGE rows, grown one window per deliberate Show more
+// click, hard-capped at REVIEW_MAX_VISIBLE_ROWS. Every row is a memoized
+// component whose prop is one immutable detail/key object (mergeDetailPage
+// shares untouched entries), so keystrokes in unrelated fields — which
+// re-render the page container — never re-render the row list.
+// ---------------------------------------------------------------------------
+
+/**
+ * REVIEW_ROW_WINDOW_PAGE is the initial rendered window (and the Show more
+ * growth step) of the review workspace's accumulated row lists (F-5).
+ */
+export const REVIEW_ROW_WINDOW_PAGE = 50;
+
+/**
+ * REVIEW_MAX_VISIBLE_ROWS hard-caps the rendered review rows (F-5). The
+ * loaded DATA is never truncated — reassembly and the apply need every row —
+ * only the rendered window is bounded; beyond the cap the status text says so
+ * and directs the reader to narrow the review.
+ */
+export const REVIEW_MAX_VISIBLE_ROWS = 200;
+
+/**
+ * formatReviewValue renders one side of a value cell as text: missing and
+ * present-empty stay distinct (DOM-009) with explicit TEXT indicators.
+ * Exported for the row components and the static-markup tests.
+ */
+export function formatReviewValue(value: string | null): string {
+  if (value === null) {
+    return 'Missing';
+  }
+  if (value === '') {
+    return 'Empty ("")';
+  }
+  return value;
+}
+
+/**
+ * ReviewDetailRow renders one reassembled value-detail row (F-5): a memoized
+ * component whose only prop is one immutable DiffDetailWire, so unrelated
+ * page re-renders (textarea keystrokes, busy toggles) bail out of the row
+ * entirely. All change meaning is TEXT (ChangeBadge words), never color-only
+ * (WCAG 1.4.1); values render dir="auto" for Unicode/RTL content (CLT-006).
+ */
+export const ReviewDetailRow = memo(function ReviewDetailRow({
+  detail,
+}: {
+  detail: DiffDetailWire;
+}) {
+  return (
+    <li className="review-detail-row">
+      <ChangeBadge changeType={detail.changeType} />{' '}
+      <strong>
+        {detail.namespaceSlug} / {detail.translationKey}
+      </strong>
+      <ul>
+        {detail.values.map((value) => (
+          <li key={value.locale}>
+            <ChangeBadge changeType={value.changeType} /> {value.locale}: source{' '}
+            <span dir="auto">{formatReviewValue(value.sourceValue)}</span> →
+            target{' '}
+            <span dir="auto">{formatReviewValue(value.targetValue)}</span>
+          </li>
+        ))}
+      </ul>
+    </li>
+  );
+});
+
+/**
+ * ReviewKeyRow renders one key-summary row (F-5) — memoized on the immutable
+ * summary object for the same reason as ReviewDetailRow.
+ */
+export const ReviewKeyRow = memo(function ReviewKeyRow({
+  keySummary,
+}: {
+  keySummary: DiffReviewKeySummaryWire;
+}) {
+  return (
+    <li className="review-key-row">
+      <ChangeBadge changeType={keySummary.changeType} />{' '}
+      <strong>
+        {keySummary.namespaceSlug} / {keySummary.translationKey}
+      </strong>{' '}
+      — created {keySummary.createdValues}, modified {keySummary.modifiedValues}
+      , deleted {keySummary.deletedValues}, missing {keySummary.missingValues},
+      unchanged {keySummary.unchangedValues}
+    </li>
+  );
+});
+
+/**
+ * WindowedDetailRows renders an accumulated detail list inside a bounded
+ * visible window (F-5). The component is memoized on the details array
+ * identity (stable across unrelated re-renders because the reducer state is
+ * untouched) and owns its window state; a Show more click that exhausts the
+ * list or reaches the cap disables the button under the reader's focus, so —
+ * per the grid's R2 FIX-1 — focus moves deliberately to the status text,
+ * which announces the new window.
+ */
+export const WindowedDetailRows = memo(function WindowedDetailRows({
+  details,
+  emptyMessage,
+  rowNoun,
+}: {
+  details: DiffDetailWire[];
+  emptyMessage: string;
+  rowNoun: string;
+}) {
+  const [visibleCount, setVisibleCount] = useState(REVIEW_ROW_WINDOW_PAGE);
+  const statusRef = useRef<HTMLParagraphElement>(null);
+  const pendingStatusFocus = useRef(false);
+
+  useEffect(() => {
+    if (pendingStatusFocus.current) {
+      pendingStatusFocus.current = false;
+      statusRef.current?.focus();
+    }
+  });
+
+  const pager = paginationWindow(
+    details.length,
+    visibleCount,
+    REVIEW_MAX_VISIBLE_ROWS,
+  );
+  const shown = details.slice(0, pager.shown);
+
+  const showMore = () => {
+    const next = Math.min(
+      visibleCount + REVIEW_ROW_WINDOW_PAGE,
+      REVIEW_MAX_VISIBLE_ROWS,
+    );
+    // If this click exhausts the list or reaches the cap, the button
+    // disables under the reader's focus — hand focus to the status text.
+    pendingStatusFocus.current =
+      next >= details.length || next >= REVIEW_MAX_VISIBLE_ROWS;
+    setVisibleCount(next);
+  };
+
+  return (
+    <div className="review-window">
+      {details.length === 0 ? (
+        <p>{emptyMessage}</p>
+      ) : (
+        <ul className="review-details">
+          {shown.map((detail) => (
+            <ReviewDetailRow key={detailKey(detail)} detail={detail} />
+          ))}
+        </ul>
+      )}
+      {details.length > 0 ? (
+        <p
+          role="status"
+          className="review-window-status"
+          tabIndex={-1}
+          ref={statusRef}
+        >
+          Showing {pager.shown} of {details.length} {rowNoun}
+          {pager.hidden > 0 ? ` — ${pager.hidden} more not yet shown` : ''}.
+        </p>
+      ) : null}
+      {pager.hidden > 0 ? (
+        <p>
+          <button
+            type="button"
+            onClick={showMore}
+            disabled={pager.showMoreDisabled}
+          >
+            Show more {rowNoun}
+          </button>
+        </p>
+      ) : null}
+      {pager.capped ? (
+        <p className="review-window-capped">
+          The rendered window is capped at {REVIEW_MAX_VISIBLE_ROWS} rows. The
+          loaded data is complete — narrow the review (a fresh preview over a
+          smaller change set) to inspect the remaining rows.
+        </p>
+      ) : null}
+    </div>
+  );
+});
+
+/**
+ * WindowedKeyRows is the key-summary form of WindowedDetailRows (F-5) — the
+ * same bounded window, memoization, and focus-handling pattern over
+ * DiffReviewKeySummaryWire rows.
+ */
+export const WindowedKeyRows = memo(function WindowedKeyRows({
+  keys,
+  emptyMessage,
+  rowNoun,
+}: {
+  keys: DiffReviewKeySummaryWire[];
+  emptyMessage: string;
+  rowNoun: string;
+}) {
+  const [visibleCount, setVisibleCount] = useState(REVIEW_ROW_WINDOW_PAGE);
+  const statusRef = useRef<HTMLParagraphElement>(null);
+  const pendingStatusFocus = useRef(false);
+
+  useEffect(() => {
+    if (pendingStatusFocus.current) {
+      pendingStatusFocus.current = false;
+      statusRef.current?.focus();
+    }
+  });
+
+  const pager = paginationWindow(
+    keys.length,
+    visibleCount,
+    REVIEW_MAX_VISIBLE_ROWS,
+  );
+  const shown = keys.slice(0, pager.shown);
+
+  const showMore = () => {
+    const next = Math.min(
+      visibleCount + REVIEW_ROW_WINDOW_PAGE,
+      REVIEW_MAX_VISIBLE_ROWS,
+    );
+    pendingStatusFocus.current =
+      next >= keys.length || next >= REVIEW_MAX_VISIBLE_ROWS;
+    setVisibleCount(next);
+  };
+
+  return (
+    <div className="review-window">
+      {keys.length === 0 ? (
+        <p>{emptyMessage}</p>
+      ) : (
+        <ul className="review-keys">
+          {shown.map((keySummary) => (
+            <ReviewKeyRow key={detailKey(keySummary)} keySummary={keySummary} />
+          ))}
+        </ul>
+      )}
+      {keys.length > 0 ? (
+        <p
+          role="status"
+          className="review-window-status"
+          tabIndex={-1}
+          ref={statusRef}
+        >
+          Showing {pager.shown} of {keys.length} {rowNoun}
+          {pager.hidden > 0 ? ` — ${pager.hidden} more not yet shown` : ''}.
+        </p>
+      ) : null}
+      {pager.hidden > 0 ? (
+        <p>
+          <button
+            type="button"
+            onClick={showMore}
+            disabled={pager.showMoreDisabled}
+          >
+            Show more {rowNoun}
+          </button>
+        </p>
+      ) : null}
+      {pager.capped ? (
+        <p className="review-window-capped">
+          The rendered window is capped at {REVIEW_MAX_VISIBLE_ROWS} rows. The
+          loaded data is complete — narrow the review (a fresh preview over a
+          smaller change set) to inspect the remaining rows.
+        </p>
+      ) : null}
+    </div>
+  );
+});
+
+/**
+ * ReviewExportView renders the receipt-bound full diff export as INSPECTABLE
+ * CONTENT (F-3) — the actual detail rows with their per-locale values and the
+ * actual key summaries, inside the same bounded windows as the paginated
+ * lists — not just a counts line. Exported as a pure presentational component
+ * so the static-markup tests pin the rendered content directly.
+ */
+export function ReviewExportView({
+  document,
+}: {
+  document: ReviewExportDocument;
+}) {
+  return (
+    <div className="review-export">
+      <h4>Full diff export</h4>
+      <p>
+        Export of {document.source} → {document.target}:{' '}
+        {document.details.length} detail entries, {document.keys.length} key
+        summaries, locales {document.locales.join(', ')}.
+      </p>
+      <ReviewSummaryCounts summary={document.summary} />
+      <h5>Exported value details</h5>
+      <WindowedDetailRows
+        details={document.details}
+        emptyMessage="The export contains no value-level changes."
+        rowNoun="exported detail rows"
+      />
+      <h5>Exported key summaries</h5>
+      <WindowedKeyRows
+        keys={document.keys}
+        emptyMessage="The export contains no key summaries."
+        rowNoun="exported key rows"
+      />
     </div>
   );
 }
