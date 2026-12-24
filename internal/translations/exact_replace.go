@@ -37,18 +37,28 @@ import (
 // representative value sizes; larger bodies are rejected 413
 // payload_too_large). NDJSON records are framed and validated one at a time
 // through canonical.ReadNDJSON (record-at-a-time staging, per-record bound
-// canonical.DefaultMaxRecordBytes); the retained parsed structure is O(payload
-// size) and bounded by the same cap. The parsing approach is recorded in
-// ADR-0056.
+// canonical.DefaultMaxRecordBytes) in a SINGLE pass that also computes both
+// hash domains (M-3). Retained memory is the raw body (≤ cap, released after
+// the parse) plus the staged DesiredState representation — bounded by the
+// payload size × a small constant proven by the memory-instrumentation test
+// (M-1), NOT "by the same cap"; the DFF-006 200k-value measured budgets
+// remain P4-010 scope. The parsing approach is recorded in ADR-0056.
 //
 // The strict parser (ParseDesiredStatePayload) is the SINGLE authoritative
-// parse path: the HTTP layer runs it before any authorization gate (grant-
-// independent 400s, ruling R-D) and passes its results through the command;
-// the service re-validates the parsed structure's invariants and the DFF-007
-// completeness rules against the application's live structure. Parse rejections
-// carry the registered contract codes directly: unknown_field, duplicate_key,
-// invalid_json, invalid_canonical_json, invalid_ndjson, validation_failed, and
-// (at the service's completeness check) desired_state_incomplete.
+// parse path. Per the P4-007 fix-round ruling M-1, the HTTP layer authorizes
+// the path-scoped target BEFORE reading the body, then reads with the ceiling
+// enforced during the read and tees the exact wire bytes into the hasher, so
+// the parse never runs pre-authorization and the wire hash is computed once;
+// service-direct callers run the same parser themselves. The service
+// re-validates only what the transaction requires (M-2): the cheap structural
+// invariants plus the DFF-007 completeness rules against the application's
+// live structure — the per-key locale-set scan runs ONCE, in this parser
+// (validateDesiredStateStructure does not repeat it), with a fail-closed
+// backstop at plan construction (desiredSideRows). Parse rejections carry the
+// registered contract codes directly: unknown_field, duplicate_key,
+// invalid_json, invalid_canonical_json, invalid_ndjson, validation_failed,
+// translation_value_too_large (413), unsupported_media_type (415), and (at
+// the service's completeness check) desired_state_incomplete.
 //
 // # Hash domains (recorded in ADR-0056)
 //
@@ -81,16 +91,21 @@ const (
 // desired-payload request body (DFF-007: DOM-013's small-upsert limit does not
 // apply, but memory must stay bounded per DFF-006). The default accommodates
 // the DFF-006 200k-value certification scale at representative value sizes
-// with headroom; configuration may LOWER the cap
-// (Config.ExactReplaceMaxBodyBytes) but never raise it above the ceiling. A
-// larger body is rejected 413 payload_too_large (the registered code for a
-// request body exceeding its configured size limit). The measured DFF-006
-// budgets remain P4-010 scope.
+// with headroom; configuration may LOWER the HTTP transport cap
+// (translationapi.WithMaxExactReplaceBodyBytes) but never raise it above the
+// ceiling — this parser enforces the ceiling for EVERY caller. A larger body
+// is rejected 413 payload_too_large (the registered code for a request body
+// exceeding its configured size limit). The measured DFF-006 budgets remain
+// P4-010 scope.
 const MaxExactReplaceBodyBytes = 64 << 20 // 67,108,864 bytes
 
 // Service-level codes the exact-replace flows emit directly; each is a
 // REGISTERED contract code (docs/contract/error-codes-v1.json) and the HTTP
 // layer's mapServiceCode passes them through with their registered status.
+// P4-007 fix round (quality minor 5): this block is the SINGLE definition of
+// these registered code strings — the HTTP layer (translationapi/envelope.go)
+// aliases these constants rather than redefining them, so the two layers
+// cannot diverge silently.
 const (
 	// CodeDesiredStateIncomplete is the DFF-007 completeness rejection: the
 	// desired payload omitted a required application namespace or locale.
@@ -296,32 +311,47 @@ func parseDesiredStateValues(value any) (map[string]canonical.Value, error) {
 }
 
 // checkDesiredStateKeyValues enforces the DFF-007 per-key completeness rule
-// against the payload's own locale set: every included key explicitly contains
-// every locale — an omitted locale is desired_state_incomplete, an extra
-// locale is validation_failed.
-func checkDesiredStateKeyValues(namespace, key string, values map[string]canonical.Value, locales []string) error {
-	if len(values) != len(locales) {
-		for _, locale := range locales {
-			if _, ok := values[locale]; !ok {
-				return newError(400, CodeDesiredStateIncomplete,
-					fmt.Errorf("key %q in namespace %q omits locale %q", key, namespace, locale))
-			}
+// against the payload's own locale set (P4-007 fix-round ruling B-1): the
+// values map must contain EXACTLY the locale set, compared as a SET and
+// UNCONDITIONALLY — an equal-cardinality different-set map (e.g. locales
+// [en,de] with values {"en":…,"fr":…}) is rejected, never silently accepted
+// (the pre-fix length gate let it through and apply then deleted the omitted
+// locale's target values: data-loss class). localeSet is built ONCE per parse
+// (O(L)); each key pays O(V+L) hash lookups — no quadratic nested loop
+// (ruling M-2). Classification (logged in ADR-0056): an unknown locale present
+// in the key → 400 validation_failed (checked first — it names the client's
+// typo); an application locale missing from the key → 400
+// desired_state_incomplete. Both carry a structured wire detail naming the
+// client's own payload position. An exact set — null, empty-string, or string
+// cells alike — is accepted per DFF-007.
+func checkDesiredStateKeyValues(namespace, key string, values map[string]canonical.Value, localeSet map[string]struct{}) error {
+	field := "namespaces[" + namespace + "].keys[" + key + "].values"
+	for locale := range values {
+		if _, ok := localeSet[locale]; !ok {
+			err := fmt.Errorf("key %q in namespace %q carries unknown locale %q", key, namespace, locale)
+			return newDetailedError(400, CodeValidationFailed, field, "unknown_locale",
+				fmt.Sprintf("key %q in namespace %q carries unknown locale %q", key, namespace, locale), err)
 		}
-		for locale := range values {
-			found := false
-			for _, want := range locales {
-				if want == locale {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return newError(400, CodeValidationFailed,
-					fmt.Errorf("key %q in namespace %q carries unknown locale %q", key, namespace, locale))
-			}
+	}
+	for locale := range localeSet {
+		if _, ok := values[locale]; !ok {
+			err := fmt.Errorf("key %q in namespace %q omits locale %q", key, namespace, locale)
+			return newDetailedError(400, CodeDesiredStateIncomplete, field, "omits_locale",
+				fmt.Sprintf("key %q in namespace %q omits locale %q", key, namespace, locale), err)
 		}
 	}
 	return nil
+}
+
+// desiredStateLocaleSet builds the payload's locale hash set once per parse
+// (ruling M-2: the per-key completeness check is O(V+L) hash lookups against
+// this set, never a nested loop).
+func desiredStateLocaleSet(locales []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(locales))
+	for _, locale := range locales {
+		set[locale] = struct{}{}
+	}
+	return set
 }
 
 // parseDesiredStateJSON strictly parses the canonical JSON representation of
@@ -373,6 +403,7 @@ func parseDesiredStateJSON(raw []byte) (*DesiredState, error) {
 	if err != nil {
 		return nil, err
 	}
+	localeSet := desiredStateLocaleSet(locales)
 	items, ok := object["namespaces"].([]any)
 	if !ok {
 		return nil, newError(400, CodeValidationFailed, fmt.Errorf("namespaces is not an array"))
@@ -403,7 +434,16 @@ func parseDesiredStateJSON(raw []byte) (*DesiredState, error) {
 			return nil, newError(400, CodeValidationFailed, fmt.Errorf("namespaces[%d].slug: %w", i, err))
 		}
 		if i != 0 && previousNamespace >= slug {
-			return nil, newError(400, CodeDuplicateKey, fmt.Errorf("namespaces are not strictly sorted unique at %q", slug))
+			// Fix-round minor: an unsorted-but-unique array is an ordering
+			// violation, not a duplicate identity — the registered
+			// duplicate_key covers true duplicates only. The JSON
+			// representation's ordering violation is invalid_canonical_json
+			// (the document is not the required canonical form), aligning
+			// with NDJSON's invalid_ndjson record-order classification.
+			if previousNamespace == slug {
+				return nil, newError(400, CodeDuplicateKey, fmt.Errorf("duplicate namespace %q", slug))
+			}
+			return nil, newError(400, CodeInvalidCanonicalJSON, fmt.Errorf("namespaces are not strictly sorted at %q", slug))
 		}
 		previousNamespace = slug
 		keyItems, ok := namespaceObject["keys"].([]any)
@@ -430,14 +470,17 @@ func parseDesiredStateJSON(raw []byte) (*DesiredState, error) {
 				return nil, newError(400, CodeValidationFailed, fmt.Errorf("namespaces[%d].keys[%d].key: %w", i, j, err))
 			}
 			if j != 0 && previousKey >= keyText {
-				return nil, newError(400, CodeDuplicateKey, fmt.Errorf("keys are not strictly sorted unique in namespace %q at %q", slug, keyText))
+				if previousKey == keyText {
+					return nil, newError(400, CodeDuplicateKey, fmt.Errorf("duplicate key %q in namespace %q", keyText, slug))
+				}
+				return nil, newError(400, CodeInvalidCanonicalJSON, fmt.Errorf("keys are not strictly sorted in namespace %q at %q", slug, keyText))
 			}
 			previousKey = keyText
 			values, err := parseDesiredStateValues(keyObject["values"])
 			if err != nil {
 				return nil, err
 			}
-			if err := checkDesiredStateKeyValues(slug, keyText, values, locales); err != nil {
+			if err := checkDesiredStateKeyValues(slug, keyText, values, localeSet); err != nil {
 				return nil, err
 			}
 			namespace.Keys = append(namespace.Keys, DesiredStateKey{Namespace: slug, Key: keyText, Values: values})
@@ -456,15 +499,21 @@ func parseDesiredStateJSON(raw []byte) (*DesiredState, error) {
 // namespace. Records are framed and validated one at a time through
 // canonical.ReadNDJSON (record-at-a-time staging; per-record bound
 // canonical.DefaultMaxRecordBytes). Framing failures are invalid_ndjson; a
-// duplicate key record identity is duplicate_key. It returns the parsed state
-// and the count of key records (excluding the header).
-func parseDesiredStateNDJSON(ctx context.Context, raw []byte) (*DesiredState, int, error) {
+// duplicate key record identity is duplicate_key; an ordering violation is
+// invalid_ndjson (the registry covers record order). It returns the parsed
+// state, the count of key records (excluding the header), and the NDJSONHashes
+// computed by that SAME single pass — the fix-round M-3 single-pass intake:
+// RepresentationSHA256 is the SHA-256 over the exact wire bytes (the DFF-007
+// desiredPayloadHash) and PayloadSHA256 is the API-008 envelope payload
+// domain, so no second parse and no re-hash pass exists.
+func parseDesiredStateNDJSON(ctx context.Context, raw []byte) (*DesiredState, int, canonical.NDJSONHashes, error) {
 	var desired *DesiredState
 	var headerSeen bool
+	var localeSet map[string]struct{}
 	namespaceIndex := make(map[string]int)
 	lastNamespace, lastKey := "", ""
 	keyRecords := 0
-	_, err := canonical.ReadNDJSON(ctx, bytes.NewReader(raw), 0, func(_ context.Context, record uint64, _ []byte, object canonical.Object) error {
+	hashes, err := canonical.ReadNDJSON(ctx, bytes.NewReader(raw), 0, func(_ context.Context, record uint64, _ []byte, object canonical.Object) error {
 		if record == 1 {
 			for name := range object {
 				switch name {
@@ -501,6 +550,7 @@ func parseDesiredStateNDJSON(ctx context.Context, raw []byte) (*DesiredState, in
 			if err != nil {
 				return err
 			}
+			localeSet = desiredStateLocaleSet(locales)
 			slugItems, ok := object["namespaces"].([]any)
 			if !ok {
 				return newError(400, CodeValidationFailed, fmt.Errorf("header: namespaces is not an array"))
@@ -522,7 +572,10 @@ func parseDesiredStateNDJSON(ctx context.Context, raw []byte) (*DesiredState, in
 					return newError(400, CodeValidationFailed, fmt.Errorf("header: namespaces[%d]: %w", i, err))
 				}
 				if i != 0 && previous >= slug {
-					return newError(400, CodeDuplicateKey, fmt.Errorf("header: namespaces are not strictly sorted unique at %q", slug))
+					if previous == slug {
+						return newError(400, CodeDuplicateKey, fmt.Errorf("header: duplicate namespace %q", slug))
+					}
+					return newError(400, CodeInvalidNDJSON, fmt.Errorf("header: namespaces are not strictly sorted at %q", slug))
 				}
 				previous = slug
 				namespaceIndex[slug] = len(desired.Namespaces)
@@ -578,7 +631,7 @@ func parseDesiredStateNDJSON(ctx context.Context, raw []byte) (*DesiredState, in
 		if err != nil {
 			return err
 		}
-		if err := checkDesiredStateKeyValues(namespace, keyText, values, desired.Locales); err != nil {
+		if err := checkDesiredStateKeyValues(namespace, keyText, values, localeSet); err != nil {
 			return err
 		}
 		desired.Namespaces[index].Keys = append(desired.Namespaces[index].Keys,
@@ -589,29 +642,35 @@ func parseDesiredStateNDJSON(ctx context.Context, raw []byte) (*DesiredState, in
 	if err != nil {
 		var svcErr *Error
 		if errors.As(err, &svcErr) {
-			return nil, 0, svcErr
+			return nil, 0, canonical.NDJSONHashes{}, svcErr
 		}
-		return nil, 0, classifyCanonicalParseError(err)
+		return nil, 0, canonical.NDJSONHashes{}, classifyCanonicalParseError(err)
 	}
 	if !headerSeen {
-		return nil, 0, newError(400, CodeInvalidNDJSON, fmt.Errorf("missing header record"))
+		return nil, 0, canonical.NDJSONHashes{}, newError(400, CodeInvalidNDJSON, fmt.Errorf("missing header record"))
 	}
-	return desired, keyRecords, nil
+	return desired, keyRecords, hashes, nil
 }
 
 // ParseDesiredStatePayload is the SINGLE authoritative strict parse of one
-// exact-replace desired-payload request body (DFF-007, ruling R-D): it
-// validates the CJSONv1 byte rules and the closed desired-state schemas,
-// enforces the framing and ordering rules of the NDJSON representation, and
-// returns the parsed desired state together with the API-008 envelope body
-// representation and the DFF-007 desiredPayloadHash — both computed over the
-// EXACT wire bytes (hash fidelity, lesson 9). mediaType is the normalized base
-// media type (idempotency.MediaTypeCanonicalJSON or
-// idempotency.MediaTypeCanonicalNDJSON). Every rejection is a classified
-// *Error carrying its registered contract code. The HTTP layer runs this
-// before any authorization gate; service-direct callers run it before building
-// their command.
-func ParseDesiredStatePayload(ctx context.Context, mediaType string, raw []byte) (DesiredStatePayload, error) {
+// exact-replace desired-payload request body (DFF-007): it validates the
+// CJSONv1 byte rules and the closed desired-state schemas, enforces the
+// framing and ordering rules of the NDJSON representation, and returns the
+// parsed desired state together with the API-008 envelope body representation
+// and the DFF-007 desiredPayloadHash — both computed over the EXACT wire bytes
+// (hash fidelity, lesson 9), each computed ONCE (fix-round rulings M-1/M-3).
+// mediaType is the normalized base media type (idempotency.MediaTypeCanonicalJSON
+// or idempotency.MediaTypeCanonicalNDJSON). wireHash is the SHA-256 over the
+// exact wire bytes computed DURING the body read by the HTTP layer
+// (io.TeeReader into the hasher, ruling M-1); when empty the parser computes
+// it itself (service-direct callers). For NDJSON the single ReadNDJSON pass
+// computes both hash domains regardless, and a non-empty wireHash is
+// cross-checked against its RepresentationSHA256 (fail-closed on mismatch).
+// Every rejection is a classified *Error carrying its registered contract
+// code. Per the fix-round M-1 ordering the HTTP layer authorizes before
+// reading the body and calls this after; service-direct callers run it before
+// building their command.
+func ParseDesiredStatePayload(ctx context.Context, mediaType string, raw []byte, wireHash string) (DesiredStatePayload, error) {
 	// The normative body-byte ceiling is enforced here so every caller —
 	// the HTTP layer (which additionally applies its configured, possibly
 	// lower transport cap before reading) and service-direct callers —
@@ -626,7 +685,16 @@ func ParseDesiredStatePayload(ctx context.Context, mediaType string, raw []byte)
 		if err != nil {
 			return DesiredStatePayload{}, err
 		}
-		payloadHash := canonical.SHA256(raw)
+		// The registered desired-payload algorithm is the SHA-256 over the
+		// exact wire bytes (P3-006 golden-pinned); for canonical input the
+		// wire bytes ARE the canonical re-encoding, so hashing them once is
+		// the registered algorithm computed once (ruling M-1). The HTTP
+		// layer's TeeReader hash is used as-is; service-direct callers pay
+		// the single buffer pass here.
+		payloadHash := wireHash
+		if payloadHash == "" {
+			payloadHash = canonical.SHA256(raw)
+		}
 		return DesiredStatePayload{
 			Desired: desired,
 			Body: idempotency.Body{
@@ -637,19 +705,23 @@ func ParseDesiredStatePayload(ctx context.Context, mediaType string, raw []byte)
 			DesiredPayloadHash: payloadHash,
 		}, nil
 	case idempotency.MediaTypeCanonicalNDJSON:
-		desired, keyRecords, err := parseDesiredStateNDJSON(ctx, raw)
+		// SINGLE PASS (ruling M-3): parseDesiredStateNDJSON frames, validates,
+		// and stages every record in one ReadNDJSON pass that also computes
+		// both hash domains — the discarded first-pass hashes and the second
+		// ValidateNDJSON pass and the third SHA256(raw) pass are deleted.
+		desired, keyRecords, hashes, err := parseDesiredStateNDJSON(ctx, raw)
 		if err != nil {
 			return DesiredStatePayload{}, err
 		}
-		// The envelope body follows the established ADR-0011 NDJSON
-		// convention (the P3-005 bulk upsert body): the ReadNDJSON payload
-		// domain (uint32-be length || record per record) plus the record
-		// count EXCLUDING the header. The DFF-007 desiredPayloadHash is
-		// distinct: the SHA-256 over the exact wire bytes including every
-		// LF, so it binds the actual representation (ADR-0056).
-		hashes, err := canonical.ValidateNDJSON(raw)
-		if err != nil {
-			return DesiredStatePayload{}, classifyCanonicalParseError(err)
+		// RepresentationSHA256 is the SHA-256 over the exact wire bytes
+		// including every LF — the DFF-007 desiredPayloadHash (golden-pinned:
+		// sha256 of desired-v1.ndjson). PayloadSHA256 is the established
+		// ADR-0011 NDJSON envelope domain (uint32-be length || record per
+		// record) plus the record count EXCLUDING the header.
+		payloadHash := hashes.RepresentationSHA256
+		if wireHash != "" && wireHash != payloadHash {
+			return DesiredStatePayload{}, newError(500, CodeInternalError,
+				fmt.Errorf("desired-payload wire hash mismatch: read-time %q vs parse-time %q", wireHash, payloadHash))
 		}
 		recordCount := keyRecords
 		return DesiredStatePayload{
@@ -660,7 +732,7 @@ func ParseDesiredStatePayload(ctx context.Context, mediaType string, raw []byte)
 				RecordCount:   &recordCount,
 				PayloadSHA256: hashes.PayloadSHA256,
 			},
-			DesiredPayloadHash: canonical.SHA256(raw),
+			DesiredPayloadHash: payloadHash,
 		}, nil
 	default:
 		return DesiredStatePayload{}, newError(415, "unsupported_media_type",
@@ -668,11 +740,20 @@ func ParseDesiredStatePayload(ctx context.Context, mediaType string, raw []byte)
 	}
 }
 
-// validateDesiredStateStructure re-validates the parsed structure's
+// validateDesiredStateStructure re-validates the parsed structure's cheap
 // invariants (defense in depth for service-direct callers that hand-build a
-// DesiredState instead of parsing): sorted unique namespaces and keys, valid
-// shapes, and the per-key locale-set completeness against the payload's own
-// locale list.
+// DesiredState instead of parsing): target slug shapes, revision shapes, the
+// locale list's shape and uniqueness, and sorted-unique namespaces and keys.
+// Per the fix-round ruling M-2 it does NOT repeat the per-key locale-set scan:
+// that scan runs ONCE in the strict parser (checkDesiredStateKeyValues), the
+// fail-closed backstop lives at plan construction (desiredSideRows rejects any
+// unexpected or missing per-key locale), and the in-tx apply re-verification
+// (validateDesiredStateCompleteness) covers the live-structure side. Recording
+// what is re-validated where: parser = closed schema + framing + per-key locale
+// set (once); this function = cheap structural invariants; plan construction =
+// per-key exact-set backstop; apply phase C = completeness vs live structure.
+// Ordering violations classify invalid_canonical_json (true duplicates stay
+// duplicate_key), aligned with the parser (fix-round minor).
 func validateDesiredStateStructure(desired *DesiredState) error {
 	if desired == nil {
 		return newError(400, CodeValidationFailed, fmt.Errorf("desired state is required"))
@@ -708,7 +789,10 @@ func validateDesiredStateStructure(desired *DesiredState) error {
 			return newError(400, CodeValidationFailed, fmt.Errorf("namespaces[%d]: %w", i, err))
 		}
 		if i != 0 && previousNamespace >= namespace.Slug {
-			return newError(400, CodeDuplicateKey, fmt.Errorf("namespaces are not strictly sorted unique at %q", namespace.Slug))
+			if previousNamespace == namespace.Slug {
+				return newError(400, CodeDuplicateKey, fmt.Errorf("duplicate namespace %q", namespace.Slug))
+			}
+			return newError(400, CodeInvalidCanonicalJSON, fmt.Errorf("namespaces are not strictly sorted at %q", namespace.Slug))
 		}
 		previousNamespace = namespace.Slug
 		previousKey := ""
@@ -720,12 +804,12 @@ func validateDesiredStateStructure(desired *DesiredState) error {
 				return newError(400, CodeValidationFailed, fmt.Errorf("key: %w", err))
 			}
 			if j != 0 && previousKey >= key.Key {
-				return newError(400, CodeDuplicateKey, fmt.Errorf("keys are not strictly sorted unique in namespace %q at %q", namespace.Slug, key.Key))
+				if previousKey == key.Key {
+					return newError(400, CodeDuplicateKey, fmt.Errorf("duplicate key %q in namespace %q", key.Key, namespace.Slug))
+				}
+				return newError(400, CodeInvalidCanonicalJSON, fmt.Errorf("keys are not strictly sorted in namespace %q at %q", namespace.Slug, key.Key))
 			}
 			previousKey = key.Key
-			if err := checkDesiredStateKeyValues(namespace.Slug, key.Key, key.Values, desired.Locales); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

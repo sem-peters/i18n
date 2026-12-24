@@ -12,6 +12,7 @@ import (
 	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/canonical"
 	"github.com/sempeters/i18n/internal/domain"
+	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/identity"
 	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/receipts"
@@ -74,10 +75,14 @@ func exactReplaceAuthorizationAttacks(t *testing.T, ctx *Context) {
 	fixture.requireUnchanged(t, ctx, application.ID, before)
 
 	// (c) Cross-application grants: a user holding the full exact-replace row
-	// on a DIFFERENT application is denied on acme.
+	// on a DIFFERENT application is denied on acme. The snapshot is taken
+	// AFTER the other application's structure exists (M-8c: the extended
+	// snapshot counts the structure tables, so the setup rows must predate
+	// it) and immediately before the rejected call.
 	other := fixture.crud.createApplication(t, "other")
 	fixture.crud.buildStructure(t, other.ID)
 	fixture.grantExactReplaceScope(t, other.ID, user.ID)
+	beforeCross := fixture.snapshotContent(t, ctx, application.ID)
 	_, err = fixture.service.PreviewExactReplace(bg, actor, translations.ExactReplacePreviewCommand{
 		ApplicationSlug:       "acme",
 		TargetEnvironmentSlug: "prod",
@@ -87,7 +92,7 @@ func exactReplaceAuthorizationAttacks(t *testing.T, ctx *Context) {
 		IdempotencyKey:        ctx.NextULID().String(),
 	})
 	requireServiceError(t, err, 403, translations.CodePermissionDenied, "cross-application preview")
-	fixture.requireUnchanged(t, ctx, application.ID, before)
+	fixture.requireUnchanged(t, ctx, application.ID, beforeCross)
 
 	// (d) Revocation between preview and apply → the in-tx revalidation
 	// aborts WITHOUT recording: a fresh 403, zero writes, NO idempotency
@@ -170,6 +175,46 @@ func exactReplaceAuthorizationAttacks(t *testing.T, ctx *Context) {
 		t.Errorf("re-granted same-key retry = status %d replayed %v, want a fresh 200 execution", regranted.Status, regranted.Replayed)
 	}
 	fixture2.requireTargetEqualsDesired(t, application2.ID, "prod", goldenDesiredKeys())
+
+	// (e) Apply-level PRE-EXECUTION authorization denial (fix-round ruling
+	// M-8e): a caller with NO grants is denied at the apply's pre-execution
+	// authorization — before the idempotency primitive and before any
+	// write — a fresh 403 with zero idempotency records, zero content rows,
+	// and the receipt NOT consumed.
+	fixture3 := newP4_007Fixture(t, ctx, p4_007Hooks{})
+	application3, _, actor3 := fixture3.setupExactReplaceApp(t, "acme3")
+	fixture3.seedExactReplaceBefore(t, application3.ID)
+	contentRev3, structRev3 := fixture3.currentBasis(t, application3.ID, "prod")
+	parsed3 := parsePayload(t, buildDesiredPayload(t, "acme3", "prod", contentRev3, structRev3, goldenDesiredKeys()))
+	preview3 := fixture3.exactReplacePreview(t, ctx, actor3, "acme3", "prod", parsed3)
+	if preview3.Status != 200 {
+		t.Fatalf("preview3 status = %d, want 200", preview3.Status)
+	}
+	denied3 := fixture3.crud.createUser(t, "denied@example.test")
+	deniedActor3 := actorFor(denied3)
+	before3 := fixture3.snapshotContent(t, ctx, application3.ID)
+	recordsBefore3 := countRows(t, ctx, "idempotency_records")
+	_, err = fixture3.service.ApplyExactReplace(bg, deniedActor3, translations.ExactReplaceApplyCommand{
+		ApplicationSlug:       "acme3",
+		TargetEnvironmentSlug: "prod",
+		Desired:               parsed3.Desired,
+		Body:                  parsed3.Body,
+		DesiredPayloadHash:    parsed3.DesiredPayloadHash,
+		IdempotencyKey:        ctx.NextULID().String(),
+		ReceiptToken:          preview3.Receipt.Token,
+	})
+	requireServiceError(t, err, 403, translations.CodePermissionDenied, "no-grants apply (pre-execution)")
+	fixture3.requireUnchanged(t, ctx, application3.ID, before3)
+	if got := countRows(t, ctx, "idempotency_records"); got != recordsBefore3 {
+		t.Errorf("idempotency records = %d, want %d (the pre-execution denial writes nothing)", got, recordsBefore3)
+	}
+	record3, lerr3 := fixture3.receipts.Lookup(bg, preview3.Receipt.Token)
+	if lerr3 != nil {
+		t.Fatalf("Lookup(receipt3): %v", lerr3)
+	}
+	if record3 == nil || record3.ConsumedAt != nil {
+		t.Error("pre-execution denied apply consumed the receipt")
+	}
 }
 
 // exactReplaceReceiptAttacks proves the DFF-004/DFF-007 receipt boundary with
@@ -315,54 +360,175 @@ func exactReplaceIdempotencyAttacks(t *testing.T, ctx *Context) {
 		t.Fatalf("preview status = %d, want 200", preview.Status)
 	}
 
-	// Concurrent same-key retries: exactly one execution commits (one outbox
-	// event, one revision advance); every caller observes the original status
-	// and the byte-identical summary; no caller observes a torn state.
+	// Concurrent same-key retries over INDEPENDENT service instances
+	// (fix-round ruling M-8d, lesson 7 — mirroring
+	// diffReceiptsConcurrentRetriesSingleFlight): each caller gets its own
+	// idempotency primitive and translations.Service, so the process-local
+	// single-flight map cannot elect the leader — the durable idempotency
+	// record must arbitrate the race. The leader is deterministically blocked
+	// inside its execution (after the running record is durable) so every
+	// waiter observes the in-flight state and WAITS on the durable record
+	// with a bounded manual-clock poll — never a re-execution; when the
+	// leader commits, clock advances wake the pollers, who replay the
+	// ORIGINAL status and the byte-identical summary. All waits are bounded
+	// and every worker is canceled and joined on timeout paths (R-K(3)).
 	key := ctx.NextULID().String()
 	const callers = 4
-	start := make(chan struct{})
-	results := make([]translations.ExactReplaceApplyResult, callers)
-	errs := make([]error, callers)
-	done := make(chan struct{}, callers)
-	for i := 0; i < callers; i++ {
-		go func(i int) {
-			<-start
-			results[i], errs[i] = fixture.service.ApplyExactReplace(bg, actor, translations.ExactReplaceApplyCommand{
-				ApplicationSlug:       "acme",
-				TargetEnvironmentSlug: "prod",
-				Desired:               parsed.Desired,
-				Body:                  parsed.Body,
-				DesiredPayloadHash:    parsed.DesiredPayloadHash,
-				IdempotencyKey:        key,
-				ReceiptToken:          preview.Receipt.Token,
-			})
-			done <- struct{}{}
-		}(i)
+	const waitBound = 30 * time.Second
+	applyCmd := func() translations.ExactReplaceApplyCommand {
+		return translations.ExactReplaceApplyCommand{
+			ApplicationSlug:       "acme",
+			TargetEnvironmentSlug: "prod",
+			Desired:               parsed.Desired,
+			Body:                  parsed.Body,
+			DesiredPayloadHash:    parsed.DesiredPayloadHash,
+			IdempotencyKey:        key,
+			ReceiptToken:          preview.Receipt.Token,
+		}
 	}
-	close(start)
-	for i := 0; i < callers; i++ {
-		<-done
+	newIndependentIdem := func() *idempotency.Service {
+		t.Helper()
+		idemI, ierr := idempotency.NewService(ctx.DB, ctx.Backend, idempotency.DefaultPolicy(),
+			idempotency.WithServiceClock(ctx.Clock.Now),
+			idempotency.WithServiceSleep(ctx.Clock.Sleep))
+		if ierr != nil {
+			t.Fatalf("NewService(idempotency): %v", ierr)
+		}
+		return idemI
 	}
-	var firstSummary []byte
+	type outcome struct {
+		result translations.ExactReplaceApplyResult
+		err    error
+	}
+
+	// The leader: an independent service whose after-writes hook blocks
+	// inside the execution — the durable running record already exists when
+	// leaderInside closes, so every waiter deterministically observes the
+	// in-flight state.
+	release := make(chan struct{})
+	leaderInside := make(chan struct{})
+	leaderService := newP4_007Service(t, ctx, fixture.p4_006Fixture, newIndependentIdem(), p4_007Hooks{
+		afterWrites: func(ctx context.Context) error {
+			close(leaderInside)
+			<-release
+			return nil
+		},
+	})
+	leaderDone := make(chan outcome, 1)
+	go func() {
+		result, err := leaderService.ApplyExactReplace(bg, actor, applyCmd())
+		leaderDone <- outcome{result: result, err: err}
+	}()
+	select {
+	case <-leaderInside:
+	case <-time.After(waitBound):
+		t.Fatal("leader did not enter the apply execution within the bound")
+	}
+
+	// The waiters: independent services constructed on the TEST goroutine
+	// before spawning (lesson m21: t.Fatalf must never run on a worker
+	// goroutine), each on a cancelable context so timeout paths cancel and
+	// join them (R-K(3)).
+	waitCtx, cancelWaiters := context.WithCancel(bg)
+	defer cancelWaiters()
+	waiterDone := make([]chan outcome, callers)
+	for i := 0; i < callers; i++ {
+		svcI := newP4_007Service(t, ctx, fixture.p4_006Fixture, newIndependentIdem(), p4_007Hooks{})
+		waiterDone[i] = make(chan outcome, 1)
+		go func(i int, svc *translations.Service) {
+			result, err := svc.ApplyExactReplace(waitCtx, actor, applyCmd())
+			waiterDone[i] <- outcome{result: result, err: err}
+		}(i, svcI)
+	}
+	// Every waiter must arm its durable-poll timer on the manual clock
+	// (proving it is WAITING on the durable record — not erroring, not
+	// re-executing).
+	armCtx, cancelArm := context.WithTimeout(bg, waitBound)
+	defer cancelArm()
+	if err := ctx.Clock.WaitForSleepers(armCtx, callers); err != nil {
+		cancelWaiters()
+		t.Fatalf("waiters did not arm their durable-poll timers within the bound: %v", err)
+	}
+	for i := 0; i < callers; i++ {
+		select {
+		case o := <-waiterDone[i]:
+			cancelWaiters()
+			t.Fatalf("waiter %d returned during the leader's flight: %+v (want a bounded durable wait)", i, o)
+		default:
+		}
+	}
+
+	// Release the leader: it completes the first execution with 200.
+	close(release)
+	var leaderOutcome outcome
+	select {
+	case leaderOutcome = <-leaderDone:
+	case <-time.After(waitBound):
+		cancelWaiters()
+		t.Fatal("leader did not complete within the bound")
+	}
+	if leaderOutcome.err != nil {
+		cancelWaiters()
+		t.Fatalf("leader apply: %v", leaderOutcome.err)
+	}
+	if leaderOutcome.result.Status != 200 || leaderOutcome.result.Replayed {
+		cancelWaiters()
+		t.Fatalf("leader = status %d replayed %v, want first-execution 200", leaderOutcome.result.Status, leaderOutcome.result.Replayed)
+	}
+	originalSummary := append([]byte(nil), leaderOutcome.result.Summary...)
+
+	// Clock advances wake the durable pollers; each re-poll observes the
+	// completed record and replays the ORIGINAL status and byte-identical
+	// summary. The advance loop is bounded; on timeout every waiter is
+	// canceled and joined (R-K(3)).
+	collected := make([]outcome, callers)
+	done := make([]bool, callers)
+	remaining := callers
+	deadline := time.Now().Add(waitBound)
+	for remaining > 0 && time.Now().Before(deadline) {
+		ctx.Clock.Advance(500 * time.Millisecond)
+		for i := 0; i < callers; i++ {
+			if done[i] {
+				continue
+			}
+			select {
+			case o := <-waiterDone[i]:
+				collected[i] = o
+				done[i] = true
+				remaining--
+			default:
+			}
+		}
+	}
+	cancelWaiters()
+	if remaining > 0 {
+		t.Fatalf("%d waiters did not return within the bound", remaining)
+	}
+
+	// Exactly one execution across all five independent callers; every
+	// waiter replays the original status and byte-identical summary.
 	executions := 0
+	if !leaderOutcome.result.Replayed {
+		executions++
+	}
 	for i := 0; i < callers; i++ {
-		if errs[i] != nil {
-			t.Fatalf("caller %d: %v", i, errs[i])
+		if collected[i].err != nil {
+			t.Errorf("waiter %d: %v", i, collected[i].err)
+			continue
 		}
-		if results[i].Status != 200 {
-			t.Errorf("caller %d status = %d code %q, want 200", i, results[i].Status, results[i].Code)
+		if collected[i].result.Status != 200 {
+			t.Errorf("waiter %d status = %d code %q, want 200", i, collected[i].result.Status, collected[i].result.Code)
 		}
-		if firstSummary == nil {
-			firstSummary = results[i].Summary
-		} else if string(results[i].Summary) != string(firstSummary) {
-			t.Errorf("caller %d summary differs from the original", i)
-		}
-		if !results[i].Replayed {
+		if !collected[i].result.Replayed {
 			executions++
+			t.Errorf("waiter %d executed instead of replaying the leader's record", i)
+		}
+		if string(collected[i].result.Summary) != string(originalSummary) {
+			t.Errorf("waiter %d summary differs from the original", i)
 		}
 	}
 	if executions != 1 {
-		t.Errorf("executions = %d, want exactly 1 (single-flight)", executions)
+		t.Errorf("executions = %d, want exactly 1 (the durable record gated every independent caller)", executions)
 	}
 	// Exactly one outbox event and one revision advance across all callers.
 	events := fixture.readStream(t, "acme", 0, 10)
@@ -381,13 +547,28 @@ type p4_007HTTPFixture struct {
 	handler http.Handler
 	app     domain.Application
 	secret  string
+	keyID   string
 }
 
 // newP4_007HTTPFixture builds the full HTTP stack over the leg database with
 // the P4-007 service (receipts, outbox, in-transaction authorization factory)
 // and an API key holding content.read + content.write +
-// environment.exact-replace.
-func newP4_007HTTPFixture(t *testing.T, ctx *Context) *p4_007HTTPFixture {
+// environment.exact-replace. The application slug is parameterized so one
+// case can combine this fixture with a service-level fixture over the same
+// leg database (distinct slugs avoid the slug uniqueness collision).
+func newP4_007HTTPFixture(t *testing.T, ctx *Context, appSlug ...string) *p4_007HTTPFixture {
+	slug := "acme"
+	if len(appSlug) > 0 && appSlug[0] != "" {
+		slug = appSlug[0]
+	}
+	return newP4_007HTTPFixtureWithHooks(t, ctx, slug, p4_007Hooks{})
+}
+
+// newP4_007HTTPFixtureWithHooks is newP4_007HTTPFixture plus the P4-007
+// instrumentation hooks wired into the HTTP stack's service (fix-round ruling
+// M-8b: the mid-apply failure injection must be reachable over the wire so
+// the registered 503 database_unavailable mapping is proven end to end).
+func newP4_007HTTPFixtureWithHooks(t *testing.T, ctx *Context, slug string, hooks p4_007Hooks) *p4_007HTTPFixture {
 	t.Helper()
 	base := newP2_009Fixture(t, ctx)
 	storeOptions := []domain.StoreOption{
@@ -436,6 +617,10 @@ func newP4_007HTTPFixture(t *testing.T, ctx *Context) *p4_007HTTPFixture {
 		EngineOn:     engineOn,
 		Outbox:       outboxAppender,
 		Clock:        ctx.Clock.Now,
+
+		ExactReplaceApplyBeforeTxHook:     hooks.beforeTx,
+		ExactReplaceAfterSnapshotReadHook: hooks.afterSnapshotRead,
+		ExactReplaceApplyAfterWritesHook:  hooks.afterWrites,
 	})
 	if err != nil {
 		t.Fatalf("NewService(translations): %v", err)
@@ -465,8 +650,9 @@ func newP4_007HTTPFixture(t *testing.T, ctx *Context) *p4_007HTTPFixture {
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
-	application := base.setupApp(t, "acme")
-	secret := base.addAPIKey(t, application,
+	application := base.setupApp(t, slug)
+	keyID, secret := base.createAPIKey(t, application.ID, "suite")
+	base.grantAPIKeyAll(t, application.ID, keyID,
 		domain.ScopeContentRead, domain.ScopeContentWrite, domain.ScopeEnvironmentExactReplace)
 	return &p4_007HTTPFixture{
 		base:    base,
@@ -474,12 +660,15 @@ func newP4_007HTTPFixture(t *testing.T, ctx *Context) *p4_007HTTPFixture {
 		handler: authenticator.Middleware(handler.Routes()),
 		app:     application,
 		secret:  secret,
+		keyID:   keyID,
 	}
 }
 
 // exactReplaceRoutesHTTPWireContract proves the mounted exact-replace routes
 // end-to-end over the authenticated HTTP stack: the strict-parse rejection
-// before any gate writes no idempotency record, the preview returns the
+// (which runs AFTER the authn/authz gate per the fix-round M-1 ordering —
+// see internal/api/translationapi/exact_replace_controls_test.go for the
+// ordering pin) writes no idempotency record, the preview returns the
 // registered exact-replace-preview document with the opaque receipt, a
 // same-key preview replay returns the idempotent-replay envelope without the
 // raw token, the apply commits with the receipt header, and a missing receipt
@@ -516,9 +705,12 @@ func exactReplaceRoutesHTTPWireContract(t *testing.T, ctx *Context) {
 			{ns: "app", key: "new", vals: map[string]*string{"en": str("New"), "de": str("Neu")}},
 		})
 
-	// (a) Strict-parse rejection BEFORE any gate and before the idempotency
-	// lookup: a schema-invalid body (unknown field) is 400 unknown_field and
-	// writes NO idempotency record.
+	// (a) Strict-parse rejection after the authn/authz gate (the M-1
+	// ordering — this request carries valid credentials, so the gate passes
+	// and the parse rejects) and before the idempotency lookup: a
+	// schema-invalid body (unknown field) is 400 unknown_field and writes NO
+	// idempotency record. The gate-before-parse ordering itself is pinned by
+	// TestExactReplaceRouteOrderingM1 in the translationapi package.
 	recordsBefore := countRows(t, ctx, "idempotency_records")
 	badBody := strings.TrimSuffix(string(body), "}") + `,"unexpected":true}`
 	recorder := doRequest(t, fixture.handler, http.MethodPost, previewPath, badBody,

@@ -23,9 +23,11 @@ import (
 // (ADR-0055 §8), extended for exact replace per ADR-0056:
 //
 //   - Phase A (outside any write tx): ONE short read-only transaction reads
-//     only the review-basis metadata (two indexed reads — exact replace has no
-//     source revision) and classifies a stale declared basis EARLY — before
-//     the O(K×L) content reads are paid (R-Q cheap-metadata-first).
+//     only the review-basis metadata (four indexed reads — the structure
+//     revision, the target content revision, and the application's ordered
+//     locale and namespace sets; exact replace has no source revision) and
+//     classifies a stale declared basis AND the DFF-007 completeness EARLY —
+//     before the O(K×L) content reads are paid (R-Q cheap-metadata-first).
 //   - Phase B (outside any lock): ONE read-only snapshot transaction — the
 //     target content read set and the set-based per-namespace revisions —
 //     commits BEFORE the computation; the desired→current diff, the
@@ -409,7 +411,7 @@ func (s *Service) ApplyExactReplace(ctx context.Context, actor Actor, cmd ExactR
 			contentStale := cmd.Desired.ExpectedContentRevision != freshMeta.targetContentRevision
 			structureStale := cmd.Desired.ExpectedStructureRevision != freshMeta.structureRevision
 			if contentStale || structureStale {
-				return recordedCopyFailureOutcome(409, exactReplaceApplyStalenessCode(contentStale, structureStale), resourceID), nil
+				return recordedCopyFailureOutcome(409, exactReplaceApplyStalenessCode(contentStale), resourceID), nil
 			}
 			computed, err := s.computeExactReplacePlanOn(handlerCtx, tx, application, cmd.TargetEnvironmentSlug, cmd.Desired, cmd.DesiredPayloadHash, false)
 			if err != nil {
@@ -438,7 +440,7 @@ func (s *Service) ApplyExactReplace(ctx context.Context, actor Actor, cmd ExactR
 		contentStale := cmd.Desired.ExpectedContentRevision != activePlan.Diff.TargetVector.ContentRevision
 		structureStale := cmd.Desired.ExpectedStructureRevision != activePlan.Diff.TargetVector.StructureRevision
 		if contentStale || structureStale {
-			return recordedCopyFailureOutcome(409, exactReplaceApplyStalenessCode(contentStale, structureStale), resourceID), nil
+			return recordedCopyFailureOutcome(409, exactReplaceApplyStalenessCode(contentStale), resourceID), nil
 		}
 		// 6. Consume/validate the receipt through tx. The presented current
 		// state is the PLAN binding — step 4 proved it equal to the live
@@ -631,9 +633,10 @@ func exactReplaceApplyRecordedFailure(err error, resourceID string) (idempotency
 // revision_conflict on the wire (via the exact_replace_snapshot_changed
 // service code, the P4-003/P4-006 snapshot-changed pattern), and a STRUCTURE
 // revision mismatch is 409 receipt_stale. Content takes precedence when both
-// moved (the contract model checks the content revision first). Both are
+// moved (the contract model checks the content revision first); callers guard
+// with (contentStale || structureStale) and pass contentStale. Both are
 // recorded outcomes with zero writes.
-func exactReplaceApplyStalenessCode(contentStale, structureStale bool) string {
+func exactReplaceApplyStalenessCode(contentStale bool) string {
 	if contentStale {
 		return CodeExactReplaceSnapshotChanged
 	}

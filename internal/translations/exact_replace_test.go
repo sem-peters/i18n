@@ -35,7 +35,7 @@ func exactReplaceGoldenFixture(t *testing.T, name string) []byte {
 // receipt and change-set fixtures bind sha256:d32e8a29…).
 func TestExactReplaceGoldenDesiredPayloadHash(t *testing.T) {
 	raw := exactReplaceGoldenFixture(t, "desired-v1.json")
-	parsed, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw)
+	parsed, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw, "")
 	if err != nil {
 		t.Fatalf("ParseDesiredStatePayload(JSON): %v", err)
 	}
@@ -93,7 +93,7 @@ func TestExactReplaceGoldenDesiredPayloadHash(t *testing.T) {
 // representation-binding rule).
 func TestExactReplaceGoldenNDJSONPayload(t *testing.T) {
 	raw := exactReplaceGoldenFixture(t, "desired-v1.ndjson")
-	parsed, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalNDJSON, raw)
+	parsed, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalNDJSON, raw, "")
 	if err != nil {
 		t.Fatalf("ParseDesiredStatePayload(NDJSON): %v", err)
 	}
@@ -108,7 +108,7 @@ func TestExactReplaceGoldenNDJSONPayload(t *testing.T) {
 		t.Errorf("envelope recordCount = %v, want 4 (key records excluding the header)", parsed.Body.RecordCount)
 	}
 	// The same logical state as the JSON representation.
-	jsonParsed, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, exactReplaceGoldenFixture(t, "desired-v1.json"))
+	jsonParsed, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, exactReplaceGoldenFixture(t, "desired-v1.json"), "")
 	if err != nil {
 		t.Fatalf("ParseDesiredStatePayload(JSON): %v", err)
 	}
@@ -171,12 +171,15 @@ func goldenBeforeRows(t *testing.T) (locales []string, namespaces []string, keys
 // receipt (sha256:17f2393f…).
 func TestExactReplaceGoldenChangeSet(t *testing.T) {
 	ctx := context.Background()
-	parsed, err := ParseDesiredStatePayload(ctx, idempotency.MediaTypeCanonicalJSON, exactReplaceGoldenFixture(t, "desired-v1.json"))
+	parsed, err := ParseDesiredStatePayload(ctx, idempotency.MediaTypeCanonicalJSON, exactReplaceGoldenFixture(t, "desired-v1.json"), "")
 	if err != nil {
 		t.Fatalf("ParseDesiredStatePayload: %v", err)
 	}
 	locales, _, currentKeys, currentValues := goldenBeforeRows(t)
-	desiredKeys, desiredValues := desiredSideRows(parsed.Desired, "prod")
+	desiredKeys, desiredValues, err := desiredSideRows(parsed.Desired, "prod")
+	if err != nil {
+		t.Fatalf("desiredSideRows: %v", err)
+	}
 	result, err := domain.ComputeExactReplaceDiff(locales,
 		domain.DiffSide{EnvironmentSlug: "prod", Keys: desiredKeys, Values: desiredValues},
 		domain.DiffSide{EnvironmentSlug: "prod", Keys: currentKeys, Values: currentValues})
@@ -246,7 +249,7 @@ func TestExactReplaceGoldenInvalidFixtures(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.fixture, func(t *testing.T) {
-			_, err := ParseDesiredStatePayload(ctx, tc.mediaType, exactReplaceGoldenFixture(t, tc.fixture))
+			_, err := ParseDesiredStatePayload(ctx, tc.mediaType, exactReplaceGoldenFixture(t, tc.fixture), "")
 			if err == nil {
 				t.Fatalf("fixture %s parsed without error, want %s", tc.fixture, tc.wantCode)
 			}
@@ -278,7 +281,7 @@ func TestExactReplaceCompletenessValidation(t *testing.T) {
 
 	parse := func(t *testing.T, fixture string) *DesiredState {
 		t.Helper()
-		parsed, err := ParseDesiredStatePayload(ctx, idempotency.MediaTypeCanonicalJSON, exactReplaceGoldenFixture(t, fixture))
+		parsed, err := ParseDesiredStatePayload(ctx, idempotency.MediaTypeCanonicalJSON, exactReplaceGoldenFixture(t, fixture), "")
 		if err != nil {
 			t.Fatalf("ParseDesiredStatePayload(%s): %v", fixture, err)
 		}
@@ -335,7 +338,7 @@ func TestExactReplaceCompletenessValidation(t *testing.T) {
 // silently accepted).
 func TestExactReplaceParserRejectsNonCanonical(t *testing.T) {
 	raw := []byte(`{ "schemaVersion": 1, "kind": "desired-state" }`)
-	_, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw)
+	_, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw, "")
 	if err == nil {
 		t.Fatal("non-canonical JSON parsed without error")
 	}
@@ -352,7 +355,7 @@ func TestExactReplaceParserRejectsNonCanonical(t *testing.T) {
 // enforced with the registered 413 payload_too_large.
 func TestExactReplaceParserBodyCeiling(t *testing.T) {
 	raw := make([]byte, MaxExactReplaceBodyBytes+1)
-	_, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw)
+	_, err := ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw, "")
 	if err == nil {
 		t.Fatal("over-ceiling body parsed without error")
 	}

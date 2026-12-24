@@ -3,6 +3,7 @@ package conformance
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -68,6 +69,11 @@ func ExactReplaceSuite() Suite {
 			{Name: "receipt_attacks_zero_row_deltas", Requirements: []string{"DFF-004", "DFF-007"}, Run: exactReplaceReceiptAttacks},
 			{Name: "idempotency_attacks_zero_row_deltas", Requirements: []string{"API-008"}, Run: exactReplaceIdempotencyAttacks},
 			{Name: "exact_replace_routes_http_wire_contract", Requirements: []string{"API-005", "API-008", "DFF-007"}, Run: exactReplaceRoutesHTTPWireContract},
+			// P4-007 fix round (coordinator rulings B-1, M-5, M-6, M-7a).
+			{Name: "locale_set_exact_match_data_loss_pin", Requirements: []string{"DFF-007", "DFF-005", "DFF-006"}, Run: exactReplaceLocaleSetDataLossPin},
+			{Name: "rest_snapshot_refresh_after_apply", Requirements: []string{"DFF-005", "DOM-011", "API-002"}, Run: exactReplaceRestSnapshotRefreshAfterApply},
+			{Name: "preview_continuation_cursor_matrix", Requirements: []string{"DFF-004", "API-008", "DFF-007"}, Run: exactReplacePreviewContinuationCursorMatrix},
+			{Name: "receipt_route_family_isolation_reverse", Requirements: []string{"DFF-004", "AUTH-003"}, Run: exactReplaceReceiptRouteFamilyIsolationReverse},
 		},
 	}
 }
@@ -81,6 +87,45 @@ func ExactReplaceSuite() Suite {
 type p4_007Fixture struct {
 	*p4_006Fixture
 	service *translations.Service
+}
+
+// p4_007ContentSnapshot extends the P4-006 content snapshot with the counts a
+// row-count snapshot cannot see (fix-round ruling M-8c): the structure tables
+// (application_namespaces, application_languages) and the CONSUMED receipt
+// rows (receipt_records.consumed_at IS NOT NULL — an in-place UPDATE that
+// leaves the row count unchanged). The shadowing snapshotContent /
+// requireUnchanged methods on *p4_007Fixture below replace the promoted
+// P4-006 ones for every exact-replace case, so all zero-row-delta assertions
+// in this suite catch in-place updates as well as inserts/deletes.
+type p4_007ContentSnapshot struct {
+	p4_006ContentSnapshot
+	namespaces       int
+	languages        int
+	consumedReceipts int
+}
+
+// snapshotContent captures the extended zero-delta snapshot (M-8c).
+func (f *p4_007Fixture) snapshotContent(t *testing.T, ctx *Context, applicationID string) p4_007ContentSnapshot {
+	t.Helper()
+	base := f.p4_006Fixture.snapshotContent(t, ctx, applicationID)
+	return p4_007ContentSnapshot{
+		p4_006ContentSnapshot: base,
+		namespaces:            countRows(t, ctx, "application_namespaces"),
+		languages:             countRows(t, ctx, "application_languages"),
+		consumedReceipts:      countConsumedReceipts(t, ctx),
+	}
+}
+
+// requireUnchanged asserts a rejected apply left every content row, revision,
+// namespace revision, structure row, outbox event, receipt row, and receipt
+// consumption mark untouched (M-8c: including the in-place UPDATEs a plain
+// row count misses).
+func (f *p4_007Fixture) requireUnchanged(t *testing.T, ctx *Context, applicationID string, before p4_007ContentSnapshot) {
+	t.Helper()
+	after := f.snapshotContent(t, ctx, applicationID)
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("content state changed by a rejected apply: before %+v after %+v", before, after)
+	}
 }
 
 // p4_007Hooks carries the deterministic P4-007 test instrumentation
@@ -103,6 +148,18 @@ type p4_007Hooks struct {
 func newP4_007Fixture(t *testing.T, ctx *Context, hooks p4_007Hooks) *p4_007Fixture {
 	t.Helper()
 	base := newP4_006Fixture(t, ctx, p4_006Hooks{})
+	service := newP4_007Service(t, ctx, base, base.crud.idem, hooks)
+	return &p4_007Fixture{p4_006Fixture: base, service: service}
+}
+
+// newP4_007Service builds one translations.Service over the leg database with
+// the P4-007 wiring (receipts, outbox, in-transaction authorization factory,
+// instrumentation hooks), using the GIVEN idempotency primitive. Fix-round
+// ruling M-8d: concurrent callers get INDEPENDENT primitives (and therefore
+// independent services) so the process-local single-flight map cannot elect
+// the leader — the durable idempotency record must arbitrate the race.
+func newP4_007Service(t *testing.T, ctx *Context, base *p4_006Fixture, idem *idempotency.Service, hooks p4_007Hooks) *translations.Service {
+	t.Helper()
 	// Rebuild the service with the P4-007 hooks wired (the same Config shape
 	// newP4_006Fixture uses, plus the exact-replace instrumentation).
 	hmacKey := []byte("0123456789abcdef0123456789abcdef")
@@ -136,7 +193,7 @@ func newP4_007Fixture(t *testing.T, ctx *Context, hooks p4_007Hooks) *p4_007Fixt
 		Namespaces:   base.crud.namespaces,
 		Environments: base.crud.environments,
 		Engine:       base.crud.engine,
-		Idempotency:  base.crud.idem,
+		Idempotency:  idem,
 		Receipts:     base.receipts,
 		Audit:        base.crud.audit,
 		EngineOn:     engineOn,
@@ -150,7 +207,7 @@ func newP4_007Fixture(t *testing.T, ctx *Context, hooks p4_007Hooks) *p4_007Fixt
 	if err != nil {
 		t.Fatalf("NewService(translations, P4-007 hooks): %v", err)
 	}
-	return &p4_007Fixture{p4_006Fixture: base, service: service}
+	return service
 }
 
 // setupExactReplaceApp creates the standard structure (locales en+de,
@@ -262,7 +319,7 @@ func (f *p4_007Fixture) currentBasis(t *testing.T, applicationID, envSlug string
 // parser (the same call the HTTP layer makes).
 func parsePayload(t *testing.T, raw []byte) translations.DesiredStatePayload {
 	t.Helper()
-	parsed, err := translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw)
+	parsed, err := translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, raw, "")
 	if err != nil {
 		t.Fatalf("ParseDesiredStatePayload: %v", err)
 	}
@@ -577,7 +634,7 @@ func exactReplaceOmittedValidationRollsBack(t *testing.T, ctx *Context) {
 
 	// (a) Omitted namespace: the payload lists only "app", omitting "admin".
 	omittedNS := buildDesiredPayloadOmittingNamespace(t, "acme", "prod", contentRev, structRev, goldenDesiredKeys(), "admin")
-	parsed, err := translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, omittedNS)
+	parsed, err := translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, omittedNS, "")
 	if err != nil {
 		t.Fatalf("parse omitted-namespace payload: %v", err)
 	}
@@ -599,7 +656,7 @@ func exactReplaceOmittedValidationRollsBack(t *testing.T, ctx *Context) {
 	// desired-state schema declares every key values map must contain exactly
 	// the payload's locale set).
 	omittedLocale := buildDesiredPayloadOmittingLocale(t, "acme", "prod", contentRev, structRev, goldenDesiredKeys(), "app", "a.literal", "de")
-	_, err = translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, omittedLocale)
+	_, err = translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, omittedLocale, "")
 	requireServiceError(t, err, 400, translations.CodeDesiredStateIncomplete, "omitted-locale parse")
 	fixture.requireUnchanged(t, ctx, application.ID, before)
 
@@ -661,72 +718,100 @@ func exactReplaceOmittedValidationRollsBack(t *testing.T, ctx *Context) {
 		t.Errorf("completeness-precedence apply = %d %q, want 400 %s (completeness before structure staleness)", precedence.Status, precedence.Code, translations.CodeDesiredStateIncomplete)
 	}
 	fixture.requireUnchanged(t, ctx, application.ID, beforePrecedence)
+
+	// (e) THE REAL omitted_locale flow case (the registered golden matrix
+	// case, fixed per ruling M-8a): the payload-level locale omission — the
+	// payload's locales list omits an APPLICATION locale (de) while every
+	// key's values map exactly matches the payload's own locale set (so the
+	// B-1 parser set check passes and the rejection reaches the service
+	// completeness re-verification, executionStarts=1 as the matrix
+	// expects). The per-key values-map omission shape of sub-case (b) is
+	// parser-fresh by design (the strict parser rejects it before any state
+	// read); the matrix's recorded-400 semantics are proven here with the
+	// payload-level shape. Apply under a real receipt (minted from the VALID
+	// payload — completeness is re-verified before the receipt validation,
+	// so the recorded 400 fires first) → recorded 400
+	// desired_state_incomplete, zero writes, and a same-key retry REPLAYS
+	// the recorded 400. A FRESH fixture/application isolates this sub-case
+	// from sub-case (d)'s added "extra" namespace.
+	fixture5 := newP4_007Fixture(t, ctx, p4_007Hooks{})
+	application5, _, actor5 := fixture5.setupExactReplaceApp(t, "acme5")
+	fixture5.seedExactReplaceBefore(t, application5.ID)
+	contentRevE, structRevE := fixture5.currentBasis(t, application5.ID, "prod")
+	omittedAppLocaleKeys := []erFixKeySpec{
+		{ns: "app", key: "a.literal", vals: map[string]*string{"en": str("Hello")}},
+		{ns: "app", key: "all-missing", vals: map[string]*string{"en": nil}},
+		{ns: "app", key: "modify.me", vals: map[string]*string{"en": str("Same")}},
+		{ns: "app", key: "new-key", vals: map[string]*string{"en": str("")}},
+	}
+	validRawE := buildDesiredPayload(t, "acme5", "prod", contentRevE, structRevE, goldenDesiredKeys())
+	parsedValidE := parsePayload(t, validRawE)
+	tokenPreviewE := fixture5.exactReplacePreview(t, ctx, actor5, "acme5", "prod", parsedValidE)
+	if tokenPreviewE.Status != 200 {
+		t.Fatalf("token preview E status = %d code %q, want 200", tokenPreviewE.Status, tokenPreviewE.Code)
+	}
+	omittedAppLocaleRaw := buildERDesiredJSON(t, "acme5", "prod", contentRevE, structRevE,
+		[]string{"en"}, []string{"admin", "app"}, omittedAppLocaleKeys)
+	omittedAppLocaleParsed, perr := translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, omittedAppLocaleRaw, "")
+	if perr != nil {
+		t.Fatalf("parse payload-level omitted-locale payload (want the parser to accept it): %v", perr)
+	}
+	beforeE := fixture5.snapshotContent(t, ctx, application5.ID)
+	applyKeyE := ctx.NextULID().String()
+	appliedE, err := fixture5.exactReplaceApplyWithKey(t, actor5, "acme5", "prod", tokenPreviewE.Receipt.Token, applyKeyE, omittedAppLocaleParsed)
+	if err != nil {
+		t.Fatalf("payload-level omitted-locale apply returned a fresh error, want a recorded outcome: %v", err)
+	}
+	if appliedE.Status != 400 || appliedE.Code != translations.CodeDesiredStateIncomplete {
+		t.Errorf("payload-level omitted-locale apply = %d %q, want 400 %s", appliedE.Status, appliedE.Code, translations.CodeDesiredStateIncomplete)
+	}
+	if appliedE.Replayed {
+		t.Error("first payload-level omitted-locale apply replayed, want a fresh recorded execution")
+	}
+	fixture5.requireUnchanged(t, ctx, application5.ID, beforeE)
+	replayedE, err := fixture5.exactReplaceApplyWithKey(t, actor5, "acme5", "prod", tokenPreviewE.Receipt.Token, applyKeyE, omittedAppLocaleParsed)
+	if err != nil {
+		t.Fatalf("payload-level omitted-locale replay returned a fresh error, want the recorded replay: %v", err)
+	}
+	if !replayedE.Replayed || replayedE.Status != 400 || replayedE.Code != translations.CodeDesiredStateIncomplete {
+		t.Errorf("payload-level omitted-locale replay = replayed %v %d %q, want replayed 400 %s", replayedE.Replayed, replayedE.Status, replayedE.Code, translations.CodeDesiredStateIncomplete)
+	}
+	fixture5.requireUnchanged(t, ctx, application5.ID, beforeE)
 }
 
 // buildDesiredPayloadOmittingNamespace renders a desired payload that omits
 // one application namespace (the DFF-007 validation case).
-func buildDesiredPayloadOmittingNamespace(t *testing.T, appSlug, envSlug, contentRevision, structureRevision string, keys []desiredKeySpec, omit string) []byte {
+// buildDesiredPayloadFiltered renders the canonical desired-state JSON payload
+// with an omit filter applied during rendering (P4-007 fix round, quality
+// minor 7: the shared rendering is factored ONCE — the omitting-namespace and
+// omitting-locale helpers are thin wrappers over it). The filter receives
+// (namespace, key, locale); returning true skips that element. Keys are sorted
+// ascending within each namespace (the canonical order the strict parser
+// enforces).
+func buildDesiredPayloadFiltered(t *testing.T, appSlug, envSlug, contentRevision, structureRevision string, keys []desiredKeySpec, omit func(ns, key, locale string) bool) []byte {
 	t.Helper()
 	locales := []string{"en", "de"}
 	namespaceSet := map[string][]desiredKeySpec{}
 	for _, key := range keys {
 		namespaceSet[key.ns] = append(namespaceSet[key.ns], key)
 	}
-	namespaces := []string{"admin", "app"}
+	namespaces := []string{"admin", "app"} // ASCII-sorted application namespaces
 	namespaceObjects := make([]any, 0, len(namespaces))
 	for _, ns := range namespaces {
-		if ns == omit {
+		if omit(ns, "", "") {
 			continue
 		}
-		nsKeys := namespaceSet[ns]
-		keyObjects := make([]any, 0, len(nsKeys))
-		for _, key := range nsKeys {
-			values := canonical.Object{}
-			for _, locale := range locales {
-				cell := key.vals[locale]
-				if cell == nil {
-					values[locale] = nil
-				} else {
-					values[locale] = *cell
-				}
+		nsKeys := append([]desiredKeySpec(nil), namespaceSet[ns]...)
+		for i := 1; i < len(nsKeys); i++ {
+			for j := i; j > 0 && nsKeys[j].key < nsKeys[j-1].key; j-- {
+				nsKeys[j], nsKeys[j-1] = nsKeys[j-1], nsKeys[j]
 			}
-			keyObjects = append(keyObjects, canonical.Object{"key": key.key, "values": values})
 		}
-		namespaceObjects = append(namespaceObjects, canonical.Object{"slug": ns, "keys": keyObjects})
-	}
-	raw, err := canonical.Marshal(canonical.Object{
-		"schemaVersion":             1,
-		"kind":                      "desired-state",
-		"target":                    canonical.Object{"application": appSlug, "environment": envSlug},
-		"expectedContentRevision":   contentRevision,
-		"expectedStructureRevision": structureRevision,
-		"locales":                   locales,
-		"namespaces":                namespaceObjects,
-	})
-	if err != nil {
-		t.Fatalf("marshal desired payload: %v", err)
-	}
-	return raw
-}
-
-// buildDesiredPayloadOmittingLocale renders a desired payload whose named key
-// omits one locale from its values map (the DFF-007 validation case).
-func buildDesiredPayloadOmittingLocale(t *testing.T, appSlug, envSlug, contentRevision, structureRevision string, keys []desiredKeySpec, ns, keyName, omitLocale string) []byte {
-	t.Helper()
-	locales := []string{"en", "de"}
-	namespaceSet := map[string][]desiredKeySpec{}
-	for _, key := range keys {
-		namespaceSet[key.ns] = append(namespaceSet[key.ns], key)
-	}
-	namespaces := []string{"admin", "app"}
-	namespaceObjects := make([]any, 0, len(namespaces))
-	for _, ns := range namespaces {
-		nsKeys := namespaceSet[ns]
 		keyObjects := make([]any, 0, len(nsKeys))
 		for _, key := range nsKeys {
 			values := canonical.Object{}
 			for _, locale := range locales {
-				if ns == key.ns && key.key == keyName && locale == omitLocale {
+				if omit(ns, key.key, locale) {
 					continue
 				}
 				cell := key.vals[locale]
@@ -753,4 +838,22 @@ func buildDesiredPayloadOmittingLocale(t *testing.T, appSlug, envSlug, contentRe
 		t.Fatalf("marshal desired payload: %v", err)
 	}
 	return raw
+}
+
+// buildDesiredPayloadOmittingNamespace renders a desired payload that omits
+// one application namespace (the DFF-007 validation case).
+func buildDesiredPayloadOmittingNamespace(t *testing.T, appSlug, envSlug, contentRevision, structureRevision string, keys []desiredKeySpec, omit string) []byte {
+	t.Helper()
+	return buildDesiredPayloadFiltered(t, appSlug, envSlug, contentRevision, structureRevision, keys,
+		func(ns, key, locale string) bool { return key == "" && ns == omit })
+}
+
+// buildDesiredPayloadOmittingLocale renders a desired payload whose named key
+// omits one locale from its values map (the DFF-007 validation case).
+func buildDesiredPayloadOmittingLocale(t *testing.T, appSlug, envSlug, contentRevision, structureRevision string, keys []desiredKeySpec, ns, keyName, omitLocale string) []byte {
+	t.Helper()
+	return buildDesiredPayloadFiltered(t, appSlug, envSlug, contentRevision, structureRevision, keys,
+		func(nsx, key, locale string) bool {
+			return key != "" && nsx == ns && key == keyName && locale == omitLocale
+		})
 }

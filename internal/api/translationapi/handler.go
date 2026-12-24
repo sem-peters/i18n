@@ -91,6 +91,18 @@ type Handler struct {
 	// the normative ceiling (translations.MaxExactReplaceBodyBytes).
 	// Configuration may lower the cap but never raise it above the ceiling.
 	maxExactReplaceBodyBytes int64
+	// exactReplaceBodySemaphore is the P4-007 fix-round (ruling M-1) DEDICATED
+	// small concurrency bound for exact-replace body-buffering work — the wire
+	// read plus the single-pass parse, the window where the raw body and the
+	// staged representation coexist. It is deliberately NOT the export
+	// semaphore: the export semaphore may still bound the operation count,
+	// while this bound caps how many large bodies are buffered and parsed
+	// concurrently (bounded memory = payload size × a small proven constant ×
+	// this slot count). A saturated semaphore answers 503 overloaded with
+	// Retry-After. Nil disables the control; NewHandler installs the default
+	// (defaultExactReplaceBodyConcurrency slots) so every composition root
+	// gets the DFF-006 enforcement without extra wiring.
+	exactReplaceBodySemaphore *overload.Semaphore
 	// retryAfterSeconds is the Retry-After hint emitted on 429/503 overload
 	// responses; zero selects the package default.
 	retryAfterSeconds int
@@ -219,6 +231,29 @@ func (h *Handler) exactReplaceBodyLimit() int64 {
 	return limit
 }
 
+// defaultExactReplaceBodyConcurrency is the P4-007 fix-round (ruling M-1)
+// default dedicated concurrency bound for exact-replace body-buffering work:
+// 4 slots — small enough that 4 concurrent (64 MiB wire body + staged
+// representation) windows stay a small fraction of the PERF-004 reference
+// node's memory, large enough not to serialize legitimate traffic.
+const defaultExactReplaceBodyConcurrency = 4
+
+// WithExactReplaceBodyConcurrencyLimit sets the dedicated concurrency bound
+// for exact-replace body-buffering work (P4-007 fix-round ruling M-1,
+// ADR-0056): the semaphore bounding the wire-read + single-pass-parse window
+// of the two exact-replace routes. A saturated bound answers 503 overloaded
+// with Retry-After. A nil semaphore disables the control (not recommended:
+// this bound is the DFF-006 bounded-memory enforcement point for body
+// buffering). Without this option NewHandler installs the default
+// (defaultExactReplaceBodyConcurrency slots), so every composition root gets
+// the enforcement without extra wiring; production wiring may substitute a
+// configured semaphore exactly like WithExportConcurrencyLimit.
+func WithExactReplaceBodyConcurrencyLimit(sem *overload.Semaphore) Option {
+	return func(h *Handler) {
+		h.exactReplaceBodySemaphore = sem
+	}
+}
+
 // WithRetryAfterSeconds sets the P3-008 Retry-After hint emitted on 429
 // rate_limited and 503 overloaded responses (SEC-004). Zero selects the
 // package default.
@@ -239,6 +274,11 @@ func NewHandler(service *translations.Service, enforcer *reqscope.Enforcer, opti
 		return nil, errors.New("translationapi: handler requires a reqscope enforcer")
 	}
 	h := &Handler{service: service, enforcer: enforcer, errors: newErrorWriter()}
+	// P4-007 fix-round ruling M-1: the dedicated exact-replace body-buffering
+	// bound defaults to 4 slots so every composition root gets the DFF-006
+	// bounded-memory enforcement without extra wiring; options may override
+	// or disable it.
+	h.exactReplaceBodySemaphore = overload.NewSemaphore(defaultExactReplaceBodyConcurrency)
 	for _, option := range options {
 		option(h)
 	}
@@ -468,7 +508,7 @@ func (h *Handler) requireNoRequestBody(w http.ResponseWriter, r *http.Request) b
 // timeout) honors the same configured Retry-After value.
 func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 	ce := mapError(err, h.effectiveRetryAfterSeconds())
-	h.errors.write(w, ce.Status, ce.Code, ce.Message, ce.Retryable, ce.RetryAfterSeconds)
+	h.errors.writeDetailed(w, ce.Status, ce.Code, ce.Message, ce.Retryable, ce.RetryAfterSeconds, ce.Details)
 }
 
 // setReplayHeaders sets the API-008 replay-contract headers required on every

@@ -87,19 +87,25 @@ const (
 // codes. The service's internal code namespace is mapped onto these registry
 // codes by mapServiceCode (see the mapping table there).
 const (
-	CodeValidationFailed    = "validation_failed"
+	// P4-007 fix round (quality minor 5): the registered contract codes that
+	// the exact-replace flows share with the service layer are defined ONCE
+	// in the translations package and aliased here — two sources of truth for
+	// registered codes could diverge silently (lesson 1: codes must match
+	// docs/contract/error-codes-v1.json). The alias keeps every pre-existing
+	// call site unchanged while the string literal lives in exactly one place.
+	CodeValidationFailed    = translations.CodeValidationFailed
 	CodeResourceNotFound    = "resource_not_found"
 	CodePermissionDenied    = "permission_denied"
 	CodeRevisionConflict    = "revision_conflict"
 	CodeValueTooLarge       = "value_too_large"
 	CodeInternalError       = "internal_error"
 	CodeDatabaseUnavailable = "database_unavailable"
-	CodeInvalidJSON         = "invalid_json"
+	CodeInvalidJSON         = translations.CodeInvalidJSON
 	// P3-005 round-1 minor: NDJSON framing errors (missing final LF, CRLF,
 	// blank line, non-canonical record) use the registry's invalid_ndjson
 	// code, distinct from invalid_json (malformed JSON syntax) and
 	// validation_failed (semantic schema violations).
-	CodeInvalidNDJSON               = "invalid_ndjson"
+	CodeInvalidNDJSON               = translations.CodeInvalidNDJSON
 	CodeInvalidIdempotencyKey       = "invalid_idempotency_key"
 	CodeIdempotencyPayloadMismatch  = "idempotency_payload_mismatch"
 	CodeIdempotencyKeyExpired       = "idempotency_key_expired"
@@ -138,11 +144,12 @@ const (
 	// P4-007: the exact-replace desired-state contract codes the service
 	// propagates directly (the strict parser's classified rejections). All
 	// are registered in docs/contract/error-codes-v1.json; this package adds
-	// no new codes.
-	CodeDesiredStateIncomplete = "desired_state_incomplete"
-	CodeUnknownField           = "unknown_field"
-	CodeDuplicateKey           = "duplicate_key"
-	CodeInvalidCanonicalJSON   = "invalid_canonical_json"
+	// no new codes. P4-007 fix round (quality minor 5): aliased to the single
+	// definition in the translations package.
+	CodeDesiredStateIncomplete = translations.CodeDesiredStateIncomplete
+	CodeUnknownField           = translations.CodeUnknownField
+	CodeDuplicateKey           = translations.CodeDuplicateKey
+	CodeInvalidCanonicalJSON   = translations.CodeInvalidCanonicalJSON
 )
 
 // Fixed error-envelope messages. They are package constants so every call
@@ -204,13 +211,16 @@ type errorEnvelope struct {
 	Error         errorBody `json:"error"`
 }
 
-// errorBody is the error object inside the envelope. Details is always
-// emitted as an empty array, matching the identity layer's pre-existing
-// envelope shape (ADR-0035 section 7). P2-009 round-1 (ux minor 1): the
-// element type is the error-v1 schema's closed {field, reason, message}
-// object — not a bare string — so a future populated detail validates against
-// docs/contract/schemas/error-v1.schema.json instead of violating its
-// items schema. The wire shape is unchanged while the array is empty.
+// errorBody is the error object inside the envelope. Details is emitted as an
+// empty array on every path except the P4-007 DFF-007 completeness family
+// (fix-round ruling: the offending key/locale is the client's own payload, so
+// a populated {field, reason, message} detail leaks nothing about server
+// state), matching the identity layer's pre-existing envelope shape
+// (ADR-0035 section 7). P2-009 round-1 (ux minor 1): the element type is the
+// error-v1 schema's closed {field, reason, message} object — not a bare
+// string — so a populated detail validates against
+// docs/contract/schemas/error-v1.schema.json instead of violating its items
+// schema. The wire shape is unchanged while the array is empty.
 type errorBody struct {
 	Status            int           `json:"status"`
 	Code              string        `json:"code"`
@@ -248,6 +258,18 @@ func newErrorWriter() *errorWriter {
 // P2-009 round-1 (perf nits): the envelope is marshaled once and written in a
 // single Write call rather than encoding straight onto the ResponseWriter.
 func (w *errorWriter) write(rw http.ResponseWriter, status int, code, message string, retryable bool, retryAfterSeconds int) {
+	w.writeDetailed(rw, status, code, message, retryable, retryAfterSeconds, nil)
+}
+
+// writeDetailed emits the structured error envelope with optional structured
+// details (P4-007 fix round: the error-v1 {field, reason, message} details,
+// populated ONLY for the DFF-007 completeness family — the offending
+// key/locale/namespace is the caller's own payload, so naming it leaks
+// nothing about server state; authorization and existence rejections keep
+// the generic anti-enumeration pattern and pass nil). A nil/empty details
+// slice renders the pre-existing always-empty details array, so the wire
+// shape is unchanged for every other error path.
+func (w *errorWriter) writeDetailed(rw http.ResponseWriter, status int, code, message string, retryable bool, retryAfterSeconds int, details []translations.ErrorDetail) {
 	requestID, err := w.newRequestID()
 	if err != nil {
 		requestID = "00000000000000000000000000"
@@ -259,6 +281,10 @@ func (w *errorWriter) write(rw http.ResponseWriter, status int, code, message st
 	rw.Header().Set("Content-Type", errorMediaType)
 	rw.Header().Set("X-Content-Type-Options", "nosniff")
 	rw.WriteHeader(status)
+	wireDetails := make([]errorDetail, 0, len(details))
+	for _, d := range details {
+		wireDetails = append(wireDetails, errorDetail{Field: d.Field, Reason: d.Reason, Message: d.Message})
+	}
 	body, err := json.Marshal(errorEnvelope{
 		SchemaVersion: 1,
 		Kind:          "error",
@@ -269,7 +295,7 @@ func (w *errorWriter) write(rw http.ResponseWriter, status int, code, message st
 			RequestID:         requestID,
 			Retryable:         retryable,
 			RetryAfterSeconds: retryAfterSeconds,
-			Details:           []errorDetail{},
+			Details:           wireDetails,
 		},
 	})
 	if err != nil {
@@ -282,13 +308,17 @@ func (w *errorWriter) write(rw http.ResponseWriter, status int, code, message st
 }
 
 // contractError is one mapped contract error response: the registry status
-// and code, the fixed client message, and the retry metadata.
+// and code, the fixed client message, the retry metadata, and any structured
+// wire details (P4-007 fix round: populated ONLY for the DFF-007 completeness
+// family, whose subject is the caller's own payload — authz/existence paths
+// stay generic per the anti-enumeration pattern).
 type contractError struct {
 	Status            int
 	Code              string
 	Message           string
 	Retryable         bool
 	RetryAfterSeconds int
+	Details           []translations.ErrorDetail
 }
 
 // staticMessage returns the fixed client-facing message for one contract
@@ -498,7 +528,12 @@ func mapError(err error, retryAfterSeconds int) contractError {
 	}
 	var svcErr *translations.Error
 	if errors.As(err, &svcErr) {
-		return mapServiceCode(svcErr.Code)
+		ce := mapServiceCode(svcErr.Code)
+		// P4-007 fix round: carry the service's structured wire details
+		// through (populated only by the DFF-007 completeness family — the
+		// caller's own payload; every other path leaves them nil).
+		ce.Details = svcErr.Details
+		return ce
 	}
 	return contractError{Status: http.StatusInternalServerError, Code: CodeInternalError, Message: messageInternalError}
 }

@@ -93,6 +93,11 @@ type routesFixture struct {
 	// environment:copy scope through it inside the before-tx hook window).
 	apiKeys *domain.APIKeyStore
 	actor   translations.Actor
+	// engine is the fixture's cached authorization engine (P4-007 fix round:
+	// exposed so a test that grants a scope AFTER setup can invalidate the
+	// decision cache — ADR-0035 §6 invalidation wiring — before exercising
+	// the new grant).
+	engine *authz.Engine
 }
 
 func newRoutesFixture(t testing.TB) *routesFixture {
@@ -126,6 +131,18 @@ func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook 
 // in-tx revalidation fails the apply closed at the wire level). Both hooks
 // nil disable the respective instrumentation.
 func newRoutesFixtureWithHooks(t testing.TB, cfg contract.Config, previewHook func(context.Context), beforeTxHook func(context.Context), handlerOptions ...Option) *routesFixture {
+	t.Helper()
+	return newRoutesFixtureWithAllHooks(t, cfg, previewHook, beforeTxHook, nil, handlerOptions...)
+}
+
+// newRoutesFixtureWithAllHooks is newRoutesFixtureWithHooks plus the P4-007
+// ExactReplaceApplyBeforeTxHook (fix-round ruling M-7b: the HTTP-wire in-tx
+// denial test revokes the caller's environment:exact-replace grant inside the
+// window between the pre-primitive authorization and the apply transaction,
+// proving the in-tx revalidation fails the exact-replace apply closed at the
+// wire level with no replay headers). All hooks nil disable the respective
+// instrumentation.
+func newRoutesFixtureWithAllHooks(t testing.TB, cfg contract.Config, previewHook func(context.Context), beforeTxHook func(context.Context), exactReplaceBeforeTxHook func(context.Context), handlerOptions ...Option) *routesFixture {
 	t.Helper()
 	bg := context.Background()
 	handle, err := sqlite.OpenIsolated(bg, cfg)
@@ -248,6 +265,9 @@ func newRoutesFixtureWithHooks(t testing.TB, cfg contract.Config, previewHook fu
 		// P4-006 final cleanup: the copy-apply before-tx hook (nil for every
 		// other caller) — see newRoutesFixtureWithHooks.
 		CopyApplyBeforeTxHook: beforeTxHook,
+		// P4-007 fix round: the exact-replace apply before-tx hook (nil for
+		// every other caller) — see newRoutesFixtureWithAllHooks.
+		ExactReplaceApplyBeforeTxHook: exactReplaceBeforeTxHook,
 	})
 	if err != nil {
 		t.Fatalf("translations.NewService: %v", err)
@@ -324,6 +344,7 @@ func newRoutesFixtureWithHooks(t testing.TB, cfg contract.Config, previewHook fu
 		keyID:       key.ID,
 		apiKeys:     apiKeys,
 		actor:       translations.Actor{Subject: authz.Subject{Kind: authz.SubjectAPIKey, ID: key.ID}},
+		engine:      engine,
 	}
 }
 

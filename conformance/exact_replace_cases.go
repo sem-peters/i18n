@@ -5,14 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/translations"
 )
+
+// errInjectedMidApply is the inner cause of the M-8b failure injection.
+var errInjectedMidApply = errors.New("injected mid-apply failure")
 
 // This file holds the remaining P4-007 exact_replace golden-matrix cases:
 // stale revision and hash mismatch rollbacks, the API-008 replay/mismatch/
@@ -112,12 +117,15 @@ func exactReplaceStaleAndHashRollBack(t *testing.T, ctx *Context) {
 	}
 	fixture2.requireUnchanged(t, ctx, application2.ID, before)
 
-	// (d) Change-set hash mismatch via a moved target (the registered golden
-	// matrix case 5): preview, then a concurrent content edit advances the
-	// target content revision, then apply → the declared basis is stale and
-	// the apply rejects with the registered classification for a TARGET
-	// CONTENT revision mismatch — recorded 409 revision_conflict on the wire
-	// (the exact_replace_snapshot_changed service code) — with zero writes.
+	// (d) Moved target between preview and apply (the registered golden
+	// matrix stale_target_content_revision case): preview, then a concurrent
+	// content edit advances the target content revision, then apply → the
+	// declared basis is stale and the apply rejects with the registered
+	// classification for a TARGET CONTENT revision mismatch — recorded 409
+	// revision_conflict on the wire (the exact_replace_snapshot_changed
+	// service code) — with zero writes. (This is NOT the change_set_hash_mismatch
+	// matrix case — that case is made real in sub-case (e) below; the
+	// pre-fix comment here overclaimed it.)
 	fixture3 := newP4_007Fixture(t, ctx, p4_007Hooks{})
 	application3, _, actor3 := fixture3.setupExactReplaceApp(t, "acme3")
 	fixture3.seedExactReplaceBefore(t, application3.ID)
@@ -145,6 +153,51 @@ func exactReplaceStaleAndHashRollBack(t *testing.T, ctx *Context) {
 	cells, _ := fixture3.readEnvCells(t, application3.ID, "prod")
 	if cells["app/a.literal/en"] != "Concurrent" {
 		t.Errorf("concurrent editor text = %q, want %q (intact)", cells["app/a.literal/en"], "Concurrent")
+	}
+
+	// (e) THE REAL change_set_hash_mismatch flow case (the registered golden
+	// matrix case, fixed per ruling M-8a): preview a valid payload, then
+	// TAMPER the stored receipt row's bound change-set hash (simulating a
+	// forged/tampered receipt store row — the desired payload and every
+	// revision are untouched, so neither the payload-hash check nor the
+	// staleness checks can fire), then apply the SAME payload under the SAME
+	// receipt → the recomputed change-set hash no longer matches the bound
+	// one → recorded 409 receipt_hash_mismatch with zero writes and the
+	// receipt NOT consumed.
+	fixture4 := newP4_007Fixture(t, ctx, p4_007Hooks{})
+	application4, _, actor4 := fixture4.setupExactReplaceApp(t, "acme4")
+	fixture4.seedExactReplaceBefore(t, application4.ID)
+	contentRev4, structRev4 := fixture4.currentBasis(t, application4.ID, "prod")
+	bodyD := buildDesiredPayload(t, "acme4", "prod", contentRev4, structRev4, goldenDesiredKeys())
+	parsedD := parsePayload(t, bodyD)
+	previewD := fixture4.exactReplacePreview(t, ctx, actor4, "acme4", "prod", parsedD)
+	if previewD.Status != 200 {
+		t.Fatalf("preview D status = %d, want 200", previewD.Status)
+	}
+	// Tamper the stored binding: the change-set hash column of the receipt
+	// row minted for this application (the token itself is stored hashed, so
+	// the row is matched on its binding fields).
+	if _, err := ctx.DB.ExecContext(context.Background(), ctx.Backend.Rebind(
+		"UPDATE receipt_records SET change_set_hash = ? WHERE application_slug = ? AND operation = ?"),
+		"sha256:"+strings.Repeat("0", 64), "acme4", "applyExactReplace"); err != nil {
+		t.Fatalf("tamper receipt change-set hash: %v", err)
+	}
+	before = fixture4.snapshotContent(t, ctx, application4.ID)
+	applyD, err := fixture4.exactReplaceApplyWithKey(t, actor4, "acme4", "prod", previewD.Receipt.Token, ctx.NextULID().String(), parsedD)
+	if err != nil {
+		t.Fatalf("tampered-change-set apply returned a fresh error, want a recorded outcome: %v", err)
+	}
+	if applyD.Status != 409 || applyD.Code != "receipt_hash_mismatch" {
+		t.Errorf("tampered-change-set apply = %d %q, want 409 receipt_hash_mismatch", applyD.Status, applyD.Code)
+	}
+	fixture4.requireUnchanged(t, ctx, application4.ID, before)
+	// The tampered receipt was NOT consumed by the rejected apply.
+	recordD, lerrD := fixture4.receipts.Lookup(context.Background(), previewD.Receipt.Token)
+	if lerrD != nil {
+		t.Fatalf("Lookup(receipt D): %v", lerrD)
+	}
+	if recordD == nil || recordD.ConsumedAt != nil {
+		t.Error("tampered-change-set apply consumed the receipt")
 	}
 }
 
@@ -401,7 +454,12 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 				return nil
 			}
 			injected = true
-			return fmt.Errorf("injected mid-apply failure")
+			// Fix-round ruling M-8b: the injected failure wraps the
+			// domain.ErrStorageUnavailable sentinel (the markStorageFailure
+			// pattern, internal/translations/receipts.go) so the failure
+			// classifies 503 and maps to the REGISTERED 503
+			// database_unavailable on the wire — never a misclassified 500.
+			return fmt.Errorf("%w: exact-replace apply writes: %w", domain.ErrStorageUnavailable, errInjectedMidApply)
 		},
 	}
 	fixture := newP4_007Fixture(t, ctx, hooks)
@@ -422,6 +480,12 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 	_, err := fixture.exactReplaceApplyWithKey(t, actor, "acme", "prod", preview.Receipt.Token, ctx.NextULID().String(), parsed)
 	if err == nil {
 		t.Fatal("injected-failure apply succeeded, want an error")
+	}
+	// M-8b: the error chain carries the storage sentinel (the wire mapping to
+	// the registered 503 database_unavailable is proven by the HTTP leg
+	// below).
+	if !errors.Is(err, domain.ErrStorageUnavailable) {
+		t.Errorf("injected-failure error chain lacks domain.ErrStorageUnavailable: %v", err)
 	}
 	after := fixture.snapshotContent(t, ctx, application.ID)
 	if after.keys != before.keys || after.values != before.values {
@@ -448,6 +512,114 @@ func exactReplaceFailureInjectionRollsBack(t *testing.T, ctx *Context) {
 		t.Fatalf("fresh-key retry status = %d code %q, want 200", retry.Status, retry.Code)
 	}
 	fixture.requireTargetEqualsDesired(t, application.ID, "prod", goldenDesiredKeys())
+
+	// HTTP leg (M-8b): the same sentinel-wrapped mid-apply failure over the
+	// wire answers the REGISTERED 503 database_unavailable envelope (the HTTP
+	// layer's sentinel-first mapping) with Retry-After — never a 500
+	// internal_error — and writes nothing.
+	httpInjected := false
+	httpFixture := newP4_007HTTPFixtureWithHooks(t, ctx, "acmehttp", p4_007Hooks{
+		afterWrites: func(ctx context.Context) error {
+			if httpInjected {
+				return nil
+			}
+			httpInjected = true
+			return fmt.Errorf("%w: exact-replace apply writes: %w", domain.ErrStorageUnavailable, errInjectedMidApply)
+		},
+	})
+	happ := httpFixture.app
+	hstore := domain.NewTranslationStore(ctx.DB, ctx.Backend,
+		domain.WithClock(ctx.Clock.Now),
+		domain.WithIDGenerator(httpFixture.base.newID),
+	)
+	if _, err := hstore.PutValue(context.Background(), happ.ID, "prod", "app", "a.literal", "en", "Old"); err != nil {
+		t.Fatalf("seed HTTP leg: %v", err)
+	}
+	hRevisions, err := httpFixture.base.applications.Revisions(context.Background(), happ.ID)
+	if err != nil {
+		t.Fatalf("HTTP leg revisions: %v", err)
+	}
+	hContentRev, err := domain.EnvironmentContentRevisionOn(context.Background(), ctx.DB, ctx.Backend, happ.ID, "prod")
+	if err != nil {
+		t.Fatalf("HTTP leg content revision: %v", err)
+	}
+	hBody := buildDesiredPayload(t, "acmehttp", "prod", strconv.FormatInt(hContentRev, 10), strconv.FormatInt(hRevisions.StructureRevision, 10), goldenDesiredKeys())
+	hPreviewPath := "/v1/applications/acmehttp/environments/prod/exact-replace:preview"
+	hApplyPath := "/v1/applications/acmehttp/environments/prod/exact-replace:apply"
+	hContentType := map[string]string{"Content-Type": "application/vnd.i18n.canonical+json;schema=1"}
+	hPreview := doRequest(t, httpFixture.handler, http.MethodPost, hPreviewPath, string(hBody),
+		mergeHeaders(bearerAuth(httpFixture.secret), withIdempotencyKey(ctx.NextULID().String()), hContentType))
+	if hPreview.Code != http.StatusOK {
+		t.Fatalf("HTTP leg preview status = %d, want 200 (body %s)", hPreview.Code, hPreview.Body.String())
+	}
+	hToken, _ := decodeCanonical(t, hPreview)["receipt"].(string)
+	if hToken == "" {
+		t.Fatalf("HTTP leg preview missing receipt: %v", decodeCanonical(t, hPreview))
+	}
+	hEventsBefore := countRows(t, ctx, "outbox_events")
+	hApply := doRequest(t, httpFixture.handler, http.MethodPost, hApplyPath, string(hBody),
+		mergeHeaders(bearerAuth(httpFixture.secret), withIdempotencyKey(ctx.NextULID().String()), hContentType,
+			map[string]string{"X-I18N-Receipt": hToken}))
+	// The mid-execution injection fires INSIDE the idempotency execution, so
+	// the primitive marks the outcome uncertain and the wire answers the
+	// registered 503 idempotency_recovery_required — the established API-008
+	// uncertain-outcome semantics pinned by write_idempotency_suite and
+	// mutation_audit_suite (a rolled-back execution never re-executes
+	// automatically). The sentinel wrap is what lifts the classification from
+	// a misclassified 500 internal_error to a registered retryable 503; the
+	// registered 503 database_unavailable mapping itself is proven end to end
+	// by the pre-execution leg below (the P4-006 markStorageFailure pattern,
+	// where no idempotency execution is in flight).
+	envelope := requireAPIError(t, hApply, http.StatusServiceUnavailable, "idempotency_recovery_required")
+	// The registered contract for idempotency_recovery_required (error-codes-v1.json):
+	// 503, retryable=false, no Retry-After — "an uncertain running operation
+	// requires reconciliation; never auto-reexecute".
+	if envelope.Error.Retryable {
+		t.Errorf("HTTP leg recovery_required retryable = true, want false (never auto-reexecute)")
+	}
+	if hApply.Header().Get("Retry-After") != "" {
+		t.Errorf("HTTP leg recovery_required carries Retry-After %q, want absent (retryAfterRequired=false)", hApply.Header().Get("Retry-After"))
+	}
+	if !httpInjected {
+		t.Fatal("HTTP leg: the after-writes hook never fired — the injection window was not exercised")
+	}
+	if got := countRows(t, ctx, "outbox_events"); got != hEventsBefore {
+		t.Errorf("HTTP leg outbox events = %d, want unchanged %d (the rolled-back apply left no orphan event)", got, hEventsBefore)
+	}
+	cells, _ := readEnvCellsDirect(t, hstore, happ.ID, "prod")
+	if cells["app/a.literal/en"] != "Old" {
+		t.Errorf("HTTP leg target value = %q, want the untouched Old (rollback)", cells["app/a.literal/en"])
+	}
+
+	// Pre-execution storage-failure leg (M-8b, the P4-006
+	// copyPlanStorageFailureMaps503 pattern): DDL drift on the per-namespace
+	// revision table makes the phase-B plan read fail; the read path marks
+	// the driver error with the domain.ErrStorageUnavailable sentinel
+	// (markStorageFailure), the failure surfaces BEFORE the idempotency
+	// execution, and the wire answers the REGISTERED 503 database_unavailable
+	// with Retry-After — never a 500 internal_error.
+	if _, err := ctx.DB.ExecContext(context.Background(), "DROP TABLE translation_namespace_revisions"); err != nil {
+		t.Fatalf("drop revision table: %v", err)
+	}
+	hContentRev2, err := domain.EnvironmentContentRevisionOn(context.Background(), ctx.DB, ctx.Backend, happ.ID, "prod")
+	if err != nil {
+		t.Fatalf("HTTP leg content revision 2: %v", err)
+	}
+	hBody2 := buildDesiredPayload(t, "acmehttp", "prod", strconv.FormatInt(hContentRev2, 10), strconv.FormatInt(hRevisions.StructureRevision, 10), goldenDesiredKeys())
+	hPreview2 := doRequest(t, httpFixture.handler, http.MethodPost, hPreviewPath, string(hBody2),
+		mergeHeaders(bearerAuth(httpFixture.secret), withIdempotencyKey(ctx.NextULID().String()), hContentType))
+	// The preview's own plan read hits the dropped table first — it answers
+	// the same registered 503 database_unavailable (the sentinel-first
+	// mapping), proving the classification on the read path. The registered
+	// contract for database_unavailable: 503, retryable=true,
+	// retryAfterRequired=true.
+	dbEnvelope := requireAPIError(t, hPreview2, http.StatusServiceUnavailable, "database_unavailable")
+	if !dbEnvelope.Error.Retryable {
+		t.Errorf("pre-execution leg database_unavailable retryable = false, want true")
+	}
+	if hPreview2.Header().Get("Retry-After") == "" {
+		t.Errorf("pre-execution leg database_unavailable missing the Retry-After header (retryAfterRequired=true)")
+	}
 }
 
 // exactReplaceConcurrentEditInvalidatesApply proves the R-A phase-C
@@ -584,6 +756,6 @@ func exactReplaceBoundedMemoryLargePayload(t *testing.T, ctx *Context) {
 	// Over-ceiling body → 413 payload_too_large from the parser's normative
 	// ceiling enforcement, before any state read.
 	overCeiling := make([]byte, translations.MaxExactReplaceBodyBytes+1)
-	_, err := translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, overCeiling)
+	_, err := translations.ParseDesiredStatePayload(context.Background(), idempotency.MediaTypeCanonicalJSON, overCeiling, "")
 	requireServiceError(t, err, 413, "payload_too_large", "over-ceiling body")
 }

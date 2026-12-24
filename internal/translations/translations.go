@@ -125,12 +125,26 @@ const (
 	CodeInternalError       = "internal_error"
 )
 
+// ErrorDetail is one structured wire detail of a service rejection (the
+// error-v1 schema's closed {field, reason, message} object). It is populated
+// ONLY for rejections whose subject is the caller's OWN request payload —
+// the P4-007 DFF-007 completeness family (fix-round ruling: the offending
+// key/locale/namespace is the client's own payload, so naming it leaks
+// nothing about server state). Authorization and existence rejections keep
+// the generic anti-enumeration pattern and carry no details.
+type ErrorDetail struct {
+	Field   string
+	Reason  string
+	Message string
+}
+
 // Error is one service-level failure: an HTTP status mapping, a stable
-// machine-readable code, and the wrapped cause.
+// machine-readable code, the wrapped cause, and any structured wire details.
 type Error struct {
-	Status int
-	Code   string
-	Err    error
+	Status  int
+	Code    string
+	Err     error
+	Details []ErrorDetail
 }
 
 func (e *Error) Error() string {
@@ -142,6 +156,25 @@ func (e *Error) Unwrap() error { return e.Err }
 
 func newError(status int, code string, err error) *Error {
 	return &Error{Status: status, Code: code, Err: err}
+}
+
+// newDetailedError builds a classified rejection carrying one structured wire
+// detail that names the caller's own payload position (P4-007 fix round,
+// ADR-0056): the field locates the offending element inside the client's own
+// desired-state payload, the reason is the error-v1 schema's machine token
+// (^[a-z][a-z0-9_]{1,63}$), and the message is the human-readable sentence
+// (1-512 bytes). Used ONLY by the DFF-007 completeness family.
+func newDetailedError(status int, code, field, reason, message string, err error) *Error {
+	return &Error{
+		Status: status,
+		Code:   code,
+		Err:    err,
+		Details: []ErrorDetail{{
+			Field:   field,
+			Reason:  reason,
+			Message: message,
+		}},
+	}
 }
 
 // errPermissionDenied builds the 403 default-deny answer. The reason is the

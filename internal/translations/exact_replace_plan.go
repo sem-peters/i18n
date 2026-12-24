@@ -402,7 +402,9 @@ func validateDesiredStateCompleteness(desired *DesiredState, application domain.
 	}
 	for _, locale := range locales {
 		if _, ok := payloadLocaleSet[locale]; !ok {
-			return newError(400, CodeDesiredStateIncomplete, fmt.Errorf("desired state omits application locale %q", locale))
+			err := fmt.Errorf("desired state omits application locale %q", locale)
+			return newDetailedError(400, CodeDesiredStateIncomplete, "locales", "omits_application_locale",
+				fmt.Sprintf("desired state omits application locale %q", locale), err)
 		}
 	}
 	if len(desired.Locales) != len(locales) {
@@ -427,7 +429,9 @@ func validateDesiredStateCompleteness(desired *DesiredState, application domain.
 	}
 	for _, namespace := range namespaces {
 		if _, ok := payloadNamespaceSet[namespace]; !ok {
-			return newError(400, CodeDesiredStateIncomplete, fmt.Errorf("desired state omits application namespace %q", namespace))
+			err := fmt.Errorf("desired state omits application namespace %q", namespace)
+			return newDetailedError(400, CodeDesiredStateIncomplete, "namespaces", "omits_application_namespace",
+				fmt.Sprintf("desired state omits application namespace %q", namespace), err)
 		}
 	}
 	return nil
@@ -436,9 +440,19 @@ func validateDesiredStateCompleteness(desired *DesiredState, application domain.
 // desiredSideRows builds the desired side's DiffSide rows from the parsed
 // payload: one key-presence row per payload key (including all-null keys —
 // the key remains present with missing values) and one value row per present
-// (non-null) cell. The environment label is the target slug (the cursor label
-// convention; never rendered as a source).
-func desiredSideRows(desired *DesiredState, targetSlug string) (keys []domain.TranslationKey, values []domain.TranslationValue) {
+// (non-null) cell, in the payload's locale order (deterministic). The
+// environment label is the target slug (the cursor label convention; never
+// rendered as a source).
+//
+// FAIL-CLOSED BACKSTOP (P4-007 fix-round ruling B-1): the per-key values map
+// must carry EXACTLY the payload locale set. The strict parser enforces this
+// once (checkDesiredStateKeyValues); this backstop guarantees plan
+// construction never silently drops an unexpected locale or treats an omitted
+// one as null even for a hand-built DesiredState that bypassed the parser —
+// the pre-fix data-loss class. Any violation is a classified 400, never a
+// silent row drop.
+func desiredSideRows(desired *DesiredState, targetSlug string) (keys []domain.TranslationKey, values []domain.TranslationValue, err error) {
+	localeSet := desiredStateLocaleSet(desired.Locales)
 	for _, namespace := range desired.Namespaces {
 		for _, key := range namespace.Keys {
 			keys = append(keys, domain.TranslationKey{
@@ -446,9 +460,19 @@ func desiredSideRows(desired *DesiredState, targetSlug string) (keys []domain.Tr
 				NamespaceSlug:   namespace.Slug,
 				Key:             key.Key,
 			})
+			for locale := range key.Values {
+				if _, ok := localeSet[locale]; !ok {
+					return nil, nil, newError(400, CodeValidationFailed,
+						fmt.Errorf("key %q in namespace %q carries unknown locale %q — plan construction fails closed (B-1)", key.Key, namespace.Slug, locale))
+				}
+			}
 			for _, locale := range desired.Locales {
 				cell, ok := key.Values[locale]
-				if !ok || !cell.Present {
+				if !ok {
+					return nil, nil, newError(400, CodeDesiredStateIncomplete,
+						fmt.Errorf("key %q in namespace %q omits locale %q — plan construction fails closed (B-1)", key.Key, namespace.Slug, locale))
+				}
+				if !cell.Present {
 					continue
 				}
 				values = append(values, domain.TranslationValue{
@@ -461,7 +485,7 @@ func desiredSideRows(desired *DesiredState, targetSlug string) (keys []domain.Tr
 			}
 		}
 	}
-	return keys, values
+	return keys, values, nil
 }
 
 // computeExactReplaceChangeSetHash returns the deterministic change-set
@@ -549,7 +573,10 @@ func (s *Service) assembleExactReplacePlan(ctx context.Context, application doma
 	if err := validateDesiredStateCompleteness(desired, application, targetSlug, read.locales, read.namespaces); err != nil {
 		return ExactReplacePlan{}, err
 	}
-	desiredKeys, desiredValues := desiredSideRows(desired, targetSlug)
+	desiredKeys, desiredValues, err := desiredSideRows(desired, targetSlug)
+	if err != nil {
+		return ExactReplacePlan{}, err
+	}
 	result, err := domain.ComputeExactReplaceDiff(read.locales,
 		domain.DiffSide{EnvironmentSlug: targetSlug, Keys: desiredKeys, Values: desiredValues},
 		domain.DiffSide{EnvironmentSlug: targetSlug, Keys: read.targetKeys, Values: read.targetValues})
