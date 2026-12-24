@@ -88,7 +88,11 @@ type routesFixture struct {
 	application domain.Application
 	secret      string
 	keyID       string
-	actor       translations.Actor
+	// apiKeys is the fixture's API-key store (P4-006 final cleanup: the
+	// HTTP-wire in-tx denial test revokes and re-grants the caller's
+	// environment:copy scope through it inside the before-tx hook window).
+	apiKeys *domain.APIKeyStore
+	actor   translations.Actor
 }
 
 func newRoutesFixture(t testing.TB) *routesFixture {
@@ -111,6 +115,17 @@ func newRoutesFixtureWithConfig(t testing.TB, cfg contract.Config) *routesFixtur
 // export-timeout gate test injects WithExportTimeout +
 // WithExportTimeoutContext and fires the hook inside the compute window).
 func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook func(context.Context), handlerOptions ...Option) *routesFixture {
+	t.Helper()
+	return newRoutesFixtureWithHooks(t, cfg, hook, nil, handlerOptions...)
+}
+
+// newRoutesFixtureWithHooks is newRoutesFixtureWithHookAndOptions plus the
+// CopyApplyBeforeTxHook (P4-006 final cleanup: the HTTP-wire in-tx denial
+// test revokes the caller's environment:copy grant inside the window between
+// the pre-primitive authorization and the apply transaction, proving the
+// in-tx revalidation fails the apply closed at the wire level). Both hooks
+// nil disable the respective instrumentation.
+func newRoutesFixtureWithHooks(t testing.TB, cfg contract.Config, previewHook func(context.Context), beforeTxHook func(context.Context), handlerOptions ...Option) *routesFixture {
 	t.Helper()
 	bg := context.Background()
 	handle, err := sqlite.OpenIsolated(bg, cfg)
@@ -229,7 +244,10 @@ func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook 
 		EngineOn:     engineOn,
 		// Round-D close-out: the after-snapshot-read barrier hook (R-K(2)),
 		// wired by the export-timeout gate test; nil for every other caller.
-		PreviewAfterSnapshotReadHook: hook,
+		PreviewAfterSnapshotReadHook: previewHook,
+		// P4-006 final cleanup: the copy-apply before-tx hook (nil for every
+		// other caller) — see newRoutesFixtureWithHooks.
+		CopyApplyBeforeTxHook: beforeTxHook,
 	})
 	if err != nil {
 		t.Fatalf("translations.NewService: %v", err)
@@ -304,6 +322,7 @@ func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook 
 		application: application,
 		secret:      secret,
 		keyID:       key.ID,
+		apiKeys:     apiKeys,
 		actor:       translations.Actor{Subject: authz.Subject{Kind: authz.SubjectAPIKey, ID: key.ID}},
 	}
 }

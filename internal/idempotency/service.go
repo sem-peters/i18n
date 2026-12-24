@@ -528,8 +528,12 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 			// error that surfaced it is only the messenger (domain storage
 			// wrapping flattens causes to text, so the chain alone cannot
 			// carry it). The HTTP layer maps a deadline to the registered
-			// retryable 503 overloaded; a raw client cancellation keeps its
-			// pinned mapping.
+			// retryable 503 overloaded. A raw client cancellation returns
+			// fresh from this primitive, which defines no HTTP mapping of its
+			// own — the API layer maps it per its own contract (the
+			// diff_receipts suite pins raw cancellation → 500 internal_error
+			// on the diff preview route; the cancelled client is gone either
+			// way).
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 				if derr := s.store.DeleteRunning(cleanupCtx, request.Scope, request.KeyText); derr != nil {
 					_ = s.store.MarkRecoveryRequired(cleanupCtx, request.Scope, request.KeyText)

@@ -165,7 +165,7 @@ type CopyPreviewCommand struct {
 	// registered CopyPreviewRequest revision fields, decimal strings —
 	// registered-REQUIRED on the wire; optional at the service layer for
 	// direct callers). A declaration that no longer matches the planned state
-	// is a recorded 409 diff_snapshot_changed (wire revision_conflict) —
+	// is a recorded 409 copy_snapshot_changed (wire revision_conflict) —
 	// DFF-004: stale state requires a fresh preview.
 	ExpectedSourceContentRevision string
 	ExpectedTargetContentRevision string

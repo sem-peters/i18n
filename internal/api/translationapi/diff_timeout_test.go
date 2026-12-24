@@ -47,7 +47,7 @@ func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
 }
 
 func (c *manualDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
-func (c *manualDeadlineContext) Done() <-chan struct{}        { return c.done }
+func (c *manualDeadlineContext) Done() <-chan struct{}       { return c.done }
 
 func (c *manualDeadlineContext) Err() error {
 	c.mu.Lock()

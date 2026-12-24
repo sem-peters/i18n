@@ -13,6 +13,7 @@ import (
 
 	"github.com/sempeters/i18n/internal/canonical"
 	"github.com/sempeters/i18n/internal/config"
+	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/overload"
 	"github.com/sempeters/i18n/internal/storage/contract"
 	"github.com/sempeters/i18n/internal/translations"
@@ -356,5 +357,98 @@ func TestApplyRouteRateBucketRetainedO1(t *testing.T) {
 	}
 	if n := countRows(t, fixture, "idempotency_records"); n != idemBefore {
 		t.Errorf("idempotency records after rate-limited apply = %d, want unchanged %d (the gate fired before the primitive)", n, idemBefore)
+	}
+}
+
+// TestApplyRouteInTxDeniedCarriesNoReplayHeaders proves the registered
+// x-api008-replay-contract rule at the wire level (P4-006 final cleanup): a
+// FRESH in-transaction authorization denial (ruling G-2 — the caller's
+// environment:copy grant is revoked inside the window between the
+// pre-primitive authorization and the apply transaction via the before-tx
+// hook, and the in-tx cache-less revalidation reads the fresh revoked state
+// through the tx) answers 403 permission_denied as an error-media structured
+// error WITHOUT any replay headers. permission_denied is a
+// freshStructuredErrorOnlyCodes case in the registered contract, whose rule
+// requires such cases to remain "error-media structured errors without
+// replay headers" (pre-record responses may omit all idempotency headers).
+// The denial records nothing, and the re-granted same-key retry is a fresh
+// 200 execution — not a replayed 403.
+func TestApplyRouteInTxDeniedCarriesNoReplayHeaders(t *testing.T) {
+	var fixture *routesFixture
+	revoked := false
+	beforeTx := func(context.Context) {
+		if revoked {
+			return
+		}
+		revoked = true
+		// Revoke the caller's environment:copy grant inside the window
+		// between the pre-primitive authorization and the apply transaction
+		// (the hook fires after both, immediately before DoTx).
+		if err := fixture.apiKeys.RevokeGrant(context.Background(), fixture.application.ID, fixture.keyID, domain.ScopeEnvironmentCopy); err != nil {
+			t.Errorf("hook revoke: %v", err)
+		}
+	}
+	fixture = newRoutesFixtureWithHooks(t,
+		contract.Config{Backend: contract.BackendSQLite, Directory: t.TempDir()},
+		nil, beforeTx)
+	seedPreviewDiffEnvironments(t, fixture)
+	previewPath := copyPreviewPath(fixture)
+	applyPath := copyApplyPath(fixture)
+
+	// Preview with the grant valid — yields the receipt + body for the apply.
+	preview1 := parseCopyPreview(t, fixture.routesRequest(t, http.MethodPost, previewPath,
+		validCopyPreviewBody(t, fixture), fixture.nextKey()))
+	applyBody := copyApplyWireBody(t, preview1)
+	key1 := fixture.nextKey()
+
+	// The in-tx denied apply: the edge gate and the pre-primitive
+	// authorization pass (the grant is still valid when they run), the
+	// before-tx hook revokes environment:copy, and the in-tx cache-less
+	// revalidation denies — a FRESH 403, aborted without recording (G-2).
+	idemBefore := countRows(t, fixture, "idempotency_records")
+	eventsBefore := countRows(t, fixture, "outbox_events")
+	denied := fixture.copyApplyRequest(t, applyPath, applyBody, preview1.Receipt, key1)
+	if !revoked {
+		t.Fatal("the before-tx hook never fired — the in-tx revalidation window was not exercised")
+	}
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("in-tx denied apply status = %d, want 403 (body %s)", denied.Code, denied.Body.String())
+	}
+	var envelope errorEnvelope
+	if err := json.Unmarshal(denied.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if envelope.Error.Code != CodePermissionDenied {
+		t.Errorf("code = %q, want %q", envelope.Error.Code, CodePermissionDenied)
+	}
+	// The registered contract (api/openapi/v1/openapi.json
+	// x-api008-replay-contract): permission_denied is a
+	// freshStructuredErrorOnlyCodes case → no replay headers on a fresh
+	// unrecorded rejection.
+	for _, header := range []string{"Idempotency-Replayed", "Idempotency-Payload-Hash", "Idempotency-Expires-At"} {
+		if got := denied.Header().Get(header); got != "" {
+			t.Errorf("header %s = %q, want ABSENT (a fresh unrecorded rejection carries no replay headers)", header, got)
+		}
+	}
+	if n := countRows(t, fixture, "idempotency_records"); n != idemBefore {
+		t.Errorf("idempotency records = %d, want unchanged %d (the in-tx denial aborted without recording)", n, idemBefore)
+	}
+	if n := countRows(t, fixture, "outbox_events"); n != eventsBefore {
+		t.Errorf("outbox events = %d, want unchanged %d (zero writes)", n, eventsBefore)
+	}
+
+	// Re-grant + same-key retry: a FRESH 200 execution — the aborted attempt
+	// left no durable record, so the retry re-elects and executes instead of
+	// replaying a recorded 403 (the outbox event count is the execution
+	// counter). The denied attempt did not consume the receipt.
+	if _, err := fixture.apiKeys.Grant(context.Background(), fixture.application.ID, fixture.keyID, domain.ScopeEnvironmentCopy); err != nil {
+		t.Fatalf("re-grant: %v", err)
+	}
+	retried := fixture.copyApplyRequest(t, applyPath, applyBody, preview1.Receipt, key1)
+	if retried.Code != http.StatusOK {
+		t.Fatalf("re-granted same-key retry status = %d, want 200 (body %s) — the fresh 403 must not have been recorded", retried.Code, retried.Body.String())
+	}
+	if n := countRows(t, fixture, "outbox_events"); n != eventsBefore+1 {
+		t.Errorf("outbox events after retry = %d, want %d (exactly one fresh execution)", n, eventsBefore+1)
 	}
 }

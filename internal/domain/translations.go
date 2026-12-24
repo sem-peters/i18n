@@ -2390,13 +2390,17 @@ func (m MirrorChangeSet) Changed() bool {
 //
 // Contract (fail-closed): the caller MUST hold the application revision-row
 // lock (lockApplicationRevisionRowTx as its first statement) and MUST have
-// computed the change set from reads through the SAME transaction — the lock
-// serializes concurrent domain mutators on the application, so the staged
-// writes describe exactly the state the caller validated. ApplyMirrorTx
-// performs the environment and per-namespace content-revision advances
-// ITSELF, as its last statements on the actual-change path (matching the
-// BulkUpsert discipline) — the caller must NOT advance them again; a no-op
-// change set advances nothing.
+// re-validated every revision the change set is bound to through THIS
+// transaction before applying (the R-A phase-C contract, ADR-0055 §16): the
+// change set itself is computed from an earlier read-only snapshot outside
+// any lock (phase B), and the in-tx lock plus the bound-revision
+// revalidation is what proves the staged writes still describe the live
+// state — any write that committed in between advanced a monotonic revision
+// counter and is detected by the revalidation. ApplyMirrorTx performs the
+// environment and per-namespace content-revision advances ITSELF, as its
+// last statements on the actual-change path (matching the BulkUpsert
+// discipline) — the caller must NOT advance them again; a no-op change set
+// advances nothing.
 func (s *TranslationStore) ApplyMirrorTx(ctx context.Context, tx DBTX, applicationID, targetEnvironment string, mirror MirrorChangeSet, now time.Time) (MirrorApplyResult, error) {
 	if err := ValidateSlug(targetEnvironment); err != nil {
 		return MirrorApplyResult{}, fmt.Errorf("apply mirror environment: %w", err)

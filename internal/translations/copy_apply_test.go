@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -199,14 +200,21 @@ func (f *copyTestFixture) countRows(t *testing.T, handle *contract.Handle, table
 }
 
 // snapshotContentRows captures the content-row counts and revisions that a
-// rejected apply must leave untouched (zero row deltas).
+// rejected apply must leave untouched (zero row deltas). The namespace-
+// revision map (fix round tests-2 minor, ADR-0055 — mirrored from the
+// conformance fixture's p4_006ContentSnapshot) closes the gap where a
+// rejected apply could advance per-namespace revision rows
+// (advanceNamespaceContentRevisionsTx) while leaving every counted table
+// untouched — the map keys are "environment/namespace" and the values are
+// the content revisions, so any advance is caught.
 type contentSnapshot struct {
-	keys         int
-	values       int
-	devRevision  int64
-	prodRevision int64
-	events       int
-	receipts     int
+	keys               int
+	values             int
+	devRevision        int64
+	prodRevision       int64
+	events             int
+	receipts           int
+	namespaceRevisions map[string]int64
 }
 
 func (f *copyTestFixture) snapshotContent(t *testing.T, handle *contract.Handle, applicationID string) contentSnapshot {
@@ -226,15 +234,37 @@ func (f *copyTestFixture) snapshotContent(t *testing.T, handle *contract.Handle,
 	if err != nil {
 		t.Fatalf("prod revision: %v", err)
 	}
+	// The per-namespace content revisions of BOTH environments (one set-based
+	// read; a scope whose content never changed has no row and is absent from
+	// the map — rows are created lazily on the first actual change).
+	snap.namespaceRevisions = map[string]int64{}
+	rows, err := handle.DB.QueryContext(bg, handle.Backend.Rebind(
+		"SELECT environment_slug, namespace_slug, content_revision FROM translation_namespace_revisions WHERE application_id = ?"),
+		applicationID)
+	if err != nil {
+		t.Fatalf("read namespace revisions: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var env, ns string
+		var revision int64
+		if err := rows.Scan(&env, &ns, &revision); err != nil {
+			t.Fatalf("scan namespace revision: %v", err)
+		}
+		snap.namespaceRevisions[env+"/"+ns] = revision
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read namespace revisions: %v", err)
+	}
 	return snap
 }
 
 // requireUnchanged asserts a rejected apply left every content row, revision,
-// event, and receipt-consumption mark untouched.
+// namespace revision, event, and receipt-consumption mark untouched.
 func (f *copyTestFixture) requireUnchanged(t *testing.T, handle *contract.Handle, applicationID string, before contentSnapshot) {
 	t.Helper()
 	after := f.snapshotContent(t, handle, applicationID)
-	if after != before {
+	if !reflect.DeepEqual(after, before) {
 		t.Fatalf("content state changed by a rejected apply: before %+v after %+v", before, after)
 	}
 }
