@@ -1,6 +1,6 @@
 # ADR 0056: P4-007 canonical exact replace (preview issuance, R-A atomic apply, exact_replace suite)
 
-- **Status:** Decided (P4-007 implementing agent, 2026-12-24; second session after mid-task context compaction — decisions D-01..D-15 kept, proving-test defects and two contract-classification gaps fixed forward as D-16..D-21; fix round after coordinator review — rulings B-1, M-1..M-8 + minors implemented as D-23..D-41; coordinator follow-up — the M-8b known-rollback window analysis and fix implemented as D-42, summarized inline below).
+- **Status:** Decided (P4-007 implementing agent, 2026-12-24; second session after mid-task context compaction — decisions D-01..D-15 kept, proving-test defects and two contract-classification gaps fixed forward as D-16..D-21; fix round after coordinator review — rulings B-1, M-1..M-8 + minors implemented as D-23..D-41; coordinator follow-up — the M-8b known-rollback window analysis and fix implemented as D-42; second follow-up — preview-flow classification accepted as a recorded deviation (D-43, Consequences record-only entry), summarized inline below).
 - **Date:** 2026-12-24
 - **Task:** P4-007 (REQ API-005, API-008, AUTH-003, DFF-004, DFF-005, DFF-006, DFF-007, RT-003)
 - **Requirements:** API-005, API-008, AUTH-003, DFF-004, DFF-005, DFF-006, DFF-007, RT-003
@@ -362,6 +362,17 @@ idempotency rejections). Implemented exactly:
   fail-closed), the stale∧incomplete preview-vs-apply precedence divergence, the dedicated
   body-semaphore default of 4 not wired in cmd/server (production uses the `NewHandler`
   default), and the P4-010 deferral of the 200k-value DFF-006/007 certification.
+- **Record-only — preview-flow storage-failure classification ACCEPTED as a deviation
+  (coordinator ruling after D-42, decision D-43)**: the D-42 known-rollback fix
+  (`wrapKnownRollbackStorageFailures`) is applied to the two APPLY flows only (exact-replace
+  apply and copy apply — the data-critical flows, which agree by construction). The PREVIEW
+  flows' DoTx handlers keep the primitive's catch-all classification (a storage-sentinel
+  handler error still marks `recovery_required`). **Rationale (coordinator)**: the apply flows
+  are the data-critical paths and are fixed; preview-flow behavior was reviewed and accepted in
+  ADR-0053 (preview issuance mutates no content — it mints a capability — so a poisoned preview
+  key costs a fresh preview, not a data risk). **Owner**: unifying ALL DoTx flows' known-rollback
+  classification is a **P8-007 hardening candidate** (the same owner as ruling O-2's preview
+  Idempotency-Key hardening). No code change to preview flows.
 - Evidence: `make conformance SUITE=exact_replace` and `make security SUITE=exact_replace` — 16
   cases × SQLite/PostgreSQL under `-race`, all passing (golden apply/rollback/retry matrix made
   real incl. the recorded-400 completeness semantics and the content/structure staleness
