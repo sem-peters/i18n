@@ -79,6 +79,15 @@ function stubApi(): ApiClient {
     exportLocale: fail,
     exportNamespaceLocale: fail,
     bulkUpsert: fail,
+    previewDiff: fail,
+    previewPreviousCopy: fail,
+    previewExactReplace: fail,
+    reviewValuePage: fail,
+    reviewKeyPage: fail,
+    reviewExport: fail,
+    applyPreviousCopy: fail,
+    applyExactReplace: fail,
+    exportEnvironmentConditional: fail,
   };
 }
 

@@ -1143,8 +1143,8 @@ func canonicalOpenAPIContract(t *testing.T, ctx *Context) {
 	}
 
 	operations := translations.Operations()
-	if len(operations) != 12 {
-		t.Fatalf("translations.Operations() returned %d entries, want 12 (seven P2-009 endpoints plus the P3-005 bulkUpsert, the two P3-001 exports, and the two P3-004 per-locale exports)", len(operations))
+	if len(operations) != 16 {
+		t.Fatalf("translations.Operations() returned %d entries, want 16 (seven P2-009 endpoints plus the P3-005 bulkUpsert, the two P3-001 exports, the two P3-004 per-locale exports, and the four P4-002 diff presentation reads diffSummary/diffValues/diffKeys/diffExport published in the confirmed public contract by P4-008, ADR-0057 contract item (a) — a deliberate contract extension, not a weakening)", len(operations))
 	}
 	for _, operation := range operations {
 		pathItem, ok := paths[operation.Route].(map[string]any)
@@ -1172,11 +1172,16 @@ func canonicalOpenAPIContract(t *testing.T, ctx *Context) {
 	}
 
 	// P2-009 round-1 tests minor 8: pin the document-wide operation count
-	// (65 after the P2-009/ADR-0036 reconciliation, ratified, plus the two
-	// P3-004 per-locale export operations, plus the three P4-003 fix-round-C
-	// receipt-bound review operations previewDiffValues/previewDiffKeys/
-	// previewDiffExport added by coordinator ruling R-F, ADR-0053) and that
-	// every operation's success response declares a resolvable schema.
+	// (68 at the P4-003 close-out: 65 after the P2-009/ADR-0036
+	// reconciliation, ratified, plus the two P3-004 per-locale export
+	// operations, plus the three P4-003 fix-round-C receipt-bound review
+	// operations previewDiffValues/previewDiffKeys/previewDiffExport added
+	// by coordinator ruling R-F, ADR-0053; now 72 after P4-008 deliberately
+	// published the four P4-002 diff presentation operations
+	// diffSummary/diffValues/diffKeys/diffExport in the confirmed public
+	// contract — ADR-0057 contract item (a), a contract extension asserted
+	// as the new exact count, not a weakening) and that every operation's
+	// success response declares a resolvable schema.
 	totalOperations := 0
 	for route, pathItem := range paths {
 		item, ok := pathItem.(map[string]any)
@@ -1230,8 +1235,8 @@ func canonicalOpenAPIContract(t *testing.T, ctx *Context) {
 			}
 		}
 	}
-	if totalOperations != 68 {
-		t.Errorf("OpenAPI document declares %d operations, want 68 (P2-009 round-1 tests minor 8; the count is ratified per ADR-0036; +2 for the P3-004 per-locale exports; +3 for the P4-003 fix-round-C receipt-bound review operations per ruling R-F, ADR-0053)", totalOperations)
+	if totalOperations != 72 {
+		t.Errorf("OpenAPI document declares %d operations, want 72 (P2-009 round-1 tests minor 8; the count is ratified per ADR-0036; +2 for the P3-004 per-locale exports; +3 for the P4-003 fix-round-C receipt-bound review operations per ruling R-F, ADR-0053; +4 for the P4-002 diff presentation operations published by P4-008, ADR-0057 contract item (a))", totalOperations)
 	}
 }
 

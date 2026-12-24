@@ -28,10 +28,17 @@
 //     caller's to classify separately.
 
 import { isValidULID } from './ulid';
+import type {
+  DiffDetailWire,
+  DiffReviewKeySummaryWire,
+  DiffSummaryWire,
+} from './review';
 
 export const CSRF_HEADER = 'X-I18N-CSRF';
 export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
 export const IDEMPOTENCY_REPLAYED_HEADER = 'Idempotency-Replayed';
+/** RECEIPT_HEADER carries the DFF-004 preview receipt (ADR-0016/ADR-0053). */
+export const RECEIPT_HEADER = 'X-I18N-Receipt';
 
 /** Canonical export/upsert media types (API-006, P3-007). */
 export const CANONICAL_JSON_MEDIA_TYPE =
@@ -190,6 +197,154 @@ export interface BulkUpsertOptions {
   idempotencyKey: string;
 }
 
+// ---------------------------------------------------------------------------
+// P4-008 diff/copy/replace review client types (DFF-004, API-008, CLT-003).
+// The SPA consumes the P4-003 RECEIPT-BOUND preview family for review
+// sessions (receipts bind the snapshot); the P4-002 receipt-less presentation
+// routes are the plain-read API and are not consumed here (ADR-0057 records
+// the choice and the wire-vocabulary divergence, contract items (a)/(c)).
+// ---------------------------------------------------------------------------
+
+/** DiffPreviewRequestBody is the registered DiffPreviewRequest shape. */
+export interface DiffPreviewRequestBody {
+  sourceEnvironmentSlug: string;
+  targetEnvironmentSlug: string;
+  sourceContentRevision: string;
+  targetContentRevision: string;
+  structureRevision: string;
+  namespaceSlug?: string;
+}
+
+/** CopyPreviewRequestBody is the registered CopyPreviewRequest shape. */
+export interface CopyPreviewRequestBody {
+  sourceContentRevision: string;
+  targetContentRevision: string;
+  structureRevision: string;
+}
+
+/** PreviewQuery carries the registered preview-route query parameters. */
+export interface PreviewQuery {
+  limit?: number;
+  order?: 'asc' | 'desc';
+  cursor?: string;
+}
+
+/** ReviewPageQuery carries the receipt-bound review-route query set (R-F). */
+export interface ReviewPageQuery {
+  source: string;
+  target: string;
+  namespaceSlug?: string;
+  limit?: number;
+  cursor?: string;
+  order?: 'asc' | 'desc';
+}
+
+/**
+ * PreviewOutcome is the parsed outcome of one preview issuance (diff,
+ * copy-previous, or exact-replace). A first-execution success carries the
+ * receipt and the first details page; a replayed success carries NO receipt
+ * (receiptRedacted, API-008) — the review session cannot be recovered
+ * through the same Idempotency-Key and the UI must offer a fresh preview.
+ */
+export interface PreviewOutcome {
+  replayed: boolean;
+  receipt: string | null;
+  expiresAt: string;
+  validitySeconds: number;
+  summary: DiffSummaryWire | null;
+  details: DiffDetailWire[];
+  nextCursor: string | null;
+  changeSetHash: string;
+  sourceContentRevision: string | null;
+  targetContentRevision: string;
+  structureRevision: string;
+  desiredPayloadHash: string | null;
+  originalStatus: number | null;
+}
+
+/** ReviewValuePage is one receipt-bound page of value-level details (R-F). */
+export interface ReviewValuePage {
+  items: DiffDetailWire[];
+  nextCursor: string | null;
+  sourceContentRevision: string;
+  targetContentRevision: string;
+  structureRevision: string;
+  changeSetHash: string;
+}
+
+/** ReviewKeyPage is one receipt-bound page of key summaries (R-F). */
+export interface ReviewKeyPage {
+  items: DiffReviewKeySummaryWire[];
+  nextCursor: string | null;
+  sourceContentRevision: string;
+  targetContentRevision: string;
+  structureRevision: string;
+  changeSetHash: string;
+}
+
+/** ReviewExportDocument is the receipt-bound full diff export (R-F) — the
+ *  registered DiffPreviewExport shape. */
+export interface ReviewExportDocument {
+  application: string;
+  source: string;
+  target: string;
+  locales: string[];
+  namespaces: string[];
+  summary: DiffSummaryWire;
+  details: DiffDetailWire[];
+  keys: DiffReviewKeySummaryWire[];
+  changeSetHash: string;
+  sourceContentRevision: string;
+  targetContentRevision: string;
+  structureRevision: string;
+}
+
+/** ApplyOutcome is the parsed outcome of one copy/exact-replace apply. */
+export interface ApplyOutcome {
+  replayed: boolean;
+  /** originalStatus is set on a replayed outcome (the recorded status). */
+  originalStatus: number | null;
+  operation: string;
+}
+
+/** ConditionalExport is the outcome of one conditional snapshot GET. */
+export interface ConditionalExport {
+  /** notModified is true when the server answered 304 (snapshot unchanged). */
+  notModified: boolean;
+  /** result is the fresh snapshot on a 200 (null on a 304). */
+  result: ExportResult | null;
+}
+
+/** PreviewOptions carries the API-008 key and the optional continuation
+ *  receipt of one preview issuance (DFF-004, API-008). */
+export interface PreviewOptions {
+  /** idempotencyKey is the caller-supplied API-008 ULID key. Cursor
+   *  continuations MUST use a FRESH key: the query differs, so the payload
+   *  hash differs and a reused key is a 409 payload mismatch. */
+  idempotencyKey: string;
+  /** receipt is the review-session capability, presented ONLY on cursor
+   *  continuations (first-page requests must not present it). */
+  receipt?: string;
+}
+
+/** ApplyOptions carries the API-008 key and the REQUIRED receipt of one
+ *  copy/exact-replace apply. */
+export interface ApplyOptions {
+  idempotencyKey: string;
+  /** receipt is the X-I18N-Receipt capability the preview issued; its exact
+   *  value is hashed into the API-008 envelope. */
+  receipt: string;
+}
+
+/** ReviewExportQuery is the closed query set of the receipt-bound full
+ *  export route (source, target, optional namespace filter — no limit,
+ *  cursor, or order: the export is complete and deterministically ordered). */
+export interface ReviewExportQuery {
+  source: string;
+  target: string;
+  namespaceSlug?: string;
+}
+
 export interface ApiClient {
   login(email: string, password: string): Promise<void>;
   /** csrfToken returns a valid session-bound CSRF token, fetching one when
@@ -270,6 +425,86 @@ export interface ApiClient {
     contentType: string,
     options: BulkUpsertOptions,
   ): Promise<BulkUpsertResult>;
+  // ---- P4-008 diff/copy/replace review (DFF-004, API-008, CLT-003) ----
+
+  /** previewDiff issues a receipt-bound directional diff review session
+   *  (P4-003). The first page carries the receipt; cursor continuations
+   *  present it with a FRESH ULID key. */
+  previewDiff(
+    application: string,
+    body: DiffPreviewRequestBody,
+    query: PreviewQuery,
+    options: PreviewOptions,
+  ): Promise<PreviewOutcome>;
+  /** previewPreviousCopy issues the immediate-predecessor full-mirror
+   *  review session (P4-006). Continuations re-send the body with the
+   *  cursor, the receipt, and a FRESH ULID key, and adopt the re-issued
+   *  receipt. */
+  previewPreviousCopy(
+    application: string,
+    environment: string,
+    body: CopyPreviewRequestBody,
+    query: PreviewQuery,
+    options: PreviewOptions,
+  ): Promise<PreviewOutcome>;
+  /** previewExactReplace issues the desired-state review session (P4-007).
+   *  body is the EXACT canonical desired-state bytes (CJSONv1) — the server
+   *  hashes the wire bytes. */
+  previewExactReplace(
+    application: string,
+    environment: string,
+    body: string,
+    query: PreviewQuery,
+    options: PreviewOptions,
+  ): Promise<PreviewOutcome>;
+  /** reviewValuePage serves one receipt-bound page of value-level details
+   *  of a diff review session (R-F). */
+  reviewValuePage(
+    application: string,
+    query: ReviewPageQuery,
+    receipt: string,
+  ): Promise<ReviewValuePage>;
+  /** reviewKeyPage serves one receipt-bound page of key summaries of a diff
+   *  review session (R-F). */
+  reviewKeyPage(
+    application: string,
+    query: ReviewPageQuery,
+    receipt: string,
+  ): Promise<ReviewKeyPage>;
+  /** reviewExport serves the receipt-bound FULL diff export of a diff
+   *  review session (R-F). */
+  reviewExport(
+    application: string,
+    query: ReviewExportQuery,
+    receipt: string,
+  ): Promise<ReviewExportDocument>;
+  /** applyPreviousCopy applies a reviewed copy session (P4-006). body is the
+   *  EXACT canonical copy-apply-v1 bytes; the receipt and the ULID key are
+   *  required headers. */
+  applyPreviousCopy(
+    application: string,
+    environment: string,
+    body: string,
+    options: ApplyOptions,
+  ): Promise<ApplyOutcome>;
+  /** applyExactReplace applies a reviewed exact-replace session (P4-007).
+   *  body is the EXACT canonical desired-state bytes the preview was issued
+   *  over (the receipt binds their hash). */
+  applyExactReplace(
+    application: string,
+    environment: string,
+    body: string,
+    options: ApplyOptions,
+  ): Promise<ApplyOutcome>;
+  /** exportEnvironmentConditional refreshes the authorized REST snapshot
+   *  with a conditional GET (P3-001): If-None-Match with the held ETag —
+   *  304 means unchanged, 200 replaces the local snapshot. */
+  exportEnvironmentConditional(
+    application: string,
+    environment: string,
+    format: ExportFormat,
+    ifNoneMatch: string,
+  ): Promise<ConditionalExport>;
 }
 
 export interface ApiClientOptions {
@@ -754,6 +989,203 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         originalStatus: envelope.originalStatus,
       };
     },
+
+    // ---- P4-008 diff/copy/replace review (DFF-004, API-008, CLT-003) ----
+
+    async previewDiff(application, body, query, previewOptions) {
+      requireULID(previewOptions.idempotencyKey);
+      const headers: Record<string, string> = {
+        [IDEMPOTENCY_KEY_HEADER]: previewOptions.idempotencyKey,
+      };
+      if (previewOptions.receipt !== undefined) {
+        headers[RECEIPT_HEADER] = previewOptions.receipt;
+      }
+      const response = await mutationWithCSRFRefresh(
+        'POST',
+        `/v1/applications/${encodeURIComponent(application)}/diffs:preview` +
+          previewQueryString(query),
+        JSON.stringify(body),
+        headers,
+      );
+      return parsePreviewOutcome(response);
+    },
+
+    async previewPreviousCopy(
+      application,
+      environment,
+      body,
+      query,
+      previewOptions,
+    ) {
+      requireULID(previewOptions.idempotencyKey);
+      const headers: Record<string, string> = {
+        [IDEMPOTENCY_KEY_HEADER]: previewOptions.idempotencyKey,
+      };
+      if (previewOptions.receipt !== undefined) {
+        headers[RECEIPT_HEADER] = previewOptions.receipt;
+      }
+      const response = await mutationWithCSRFRefresh(
+        'POST',
+        `/v1/applications/${encodeURIComponent(application)}` +
+          `/environments/${encodeURIComponent(environment)}/copy-previous:preview` +
+          previewQueryString(query),
+        JSON.stringify(body),
+        headers,
+      );
+      return parsePreviewOutcome(response);
+    },
+
+    async previewExactReplace(
+      application,
+      environment,
+      body,
+      query,
+      previewOptions,
+    ) {
+      requireULID(previewOptions.idempotencyKey);
+      const headers: Record<string, string> = {
+        'Content-Type': CANONICAL_JSON_MEDIA_TYPE,
+        [IDEMPOTENCY_KEY_HEADER]: previewOptions.idempotencyKey,
+      };
+      if (previewOptions.receipt !== undefined) {
+        headers[RECEIPT_HEADER] = previewOptions.receipt;
+      }
+      const response = await mutationWithCSRFRefresh(
+        'POST',
+        `/v1/applications/${encodeURIComponent(application)}` +
+          `/environments/${encodeURIComponent(environment)}/exact-replace:preview` +
+          previewQueryString(query),
+        body,
+        headers,
+      );
+      return parsePreviewOutcome(response);
+    },
+
+    async reviewValuePage(application, query, receipt) {
+      const page = await reviewRead<ReviewValuePage>(
+        `/v1/applications/${encodeURIComponent(application)}` +
+          '/diffs:preview/values' +
+          reviewQueryString(query, true),
+        receipt,
+      );
+      return page;
+    },
+
+    async reviewKeyPage(application, query, receipt) {
+      const page = await reviewRead<ReviewKeyPage>(
+        `/v1/applications/${encodeURIComponent(application)}` +
+          '/diffs:preview/keys' +
+          reviewQueryString(query, true),
+        receipt,
+      );
+      return page;
+    },
+
+    async reviewExport(application, query, receipt) {
+      const document = await reviewRead<ReviewExportDocument>(
+        `/v1/applications/${encodeURIComponent(application)}` +
+          '/diffs:preview/export' +
+          reviewQueryString(query, false),
+        receipt,
+      );
+      return document;
+    },
+
+    async applyPreviousCopy(application, environment, body, applyOptions) {
+      requireULID(applyOptions.idempotencyKey);
+      if (applyOptions.receipt === '') {
+        throw new ApiError(
+          0,
+          'invalid_receipt',
+          'the apply requires the X-I18N-Receipt capability the preview issued',
+        );
+      }
+      const response = await mutationWithCSRFRefresh(
+        'POST',
+        `/v1/applications/${encodeURIComponent(application)}` +
+          `/environments/${encodeURIComponent(environment)}/copy-previous:apply`,
+        body,
+        {
+          'Content-Type': CANONICAL_JSON_MEDIA_TYPE,
+          [IDEMPOTENCY_KEY_HEADER]: applyOptions.idempotencyKey,
+          [RECEIPT_HEADER]: applyOptions.receipt,
+        },
+      );
+      return parseApplyOutcome(response);
+    },
+
+    async applyExactReplace(application, environment, body, applyOptions) {
+      requireULID(applyOptions.idempotencyKey);
+      if (applyOptions.receipt === '') {
+        throw new ApiError(
+          0,
+          'invalid_receipt',
+          'the apply requires the X-I18N-Receipt capability the preview issued',
+        );
+      }
+      const response = await mutationWithCSRFRefresh(
+        'POST',
+        `/v1/applications/${encodeURIComponent(application)}` +
+          `/environments/${encodeURIComponent(environment)}/exact-replace:apply`,
+        body,
+        {
+          'Content-Type': CANONICAL_JSON_MEDIA_TYPE,
+          [IDEMPOTENCY_KEY_HEADER]: applyOptions.idempotencyKey,
+          [RECEIPT_HEADER]: applyOptions.receipt,
+        },
+      );
+      return parseApplyOutcome(response);
+    },
+
+    async exportEnvironmentConditional(
+      application,
+      environment,
+      format,
+      ifNoneMatch,
+    ) {
+      if (format === 'locale-json') {
+        throw new ApiError(
+          0,
+          'invalid_argument',
+          'the environment export format must be canonical-json or canonical-ndjson; use exportLocale for locale-json',
+        );
+      }
+      const accept =
+        format === 'canonical-ndjson'
+          ? CANONICAL_NDJSON_MEDIA_TYPE
+          : CANONICAL_JSON_MEDIA_TYPE;
+      const response = await request(
+        'GET',
+        `/v1/applications/${encodeURIComponent(application)}` +
+          `/environments/${encodeURIComponent(environment)}/export`,
+        {
+          headers: { Accept: accept, 'If-None-Match': ifNoneMatch },
+        },
+      );
+      if (response.status === 304) {
+        return { notModified: true, result: null };
+      }
+      if (!response.ok) {
+        const error = await decodeError(response);
+        if (error.status === 401) {
+          notifySessionExpired();
+        }
+        throw error;
+      }
+      const body = await response.text();
+      return {
+        notModified: false,
+        result: {
+          body,
+          contentType: response.headers.get('Content-Type') ?? '',
+          contentRevision: response.headers.get('Content-Revision') ?? '',
+          structureRevision: response.headers.get('Structure-Revision') ?? '',
+          exportStructureHash:
+            response.headers.get('Export-Structure-Hash') ?? '',
+          etag: response.headers.get('ETag') ?? '',
+        },
+      };
+    },
   };
 
   // exportRequest executes one authenticated export GET and classifies the
@@ -782,5 +1214,166 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       exportStructureHash: response.headers.get('Export-Structure-Hash') ?? '',
       etag: response.headers.get('ETag') ?? '',
     };
+  }
+
+  // ---- P4-008 review helpers ----
+
+  /** previewQueryString renders the closed preview query set (limit, order,
+   *  cursor) — only the parameters the caller set are sent (the server
+   *  hashes exact wire spellings; presence matters). */
+  function previewQueryString(query: PreviewQuery): string {
+    const params = new URLSearchParams();
+    if (query.limit !== undefined) {
+      params.set('limit', String(query.limit));
+    }
+    if (query.order !== undefined) {
+      params.set('order', query.order);
+    }
+    if (query.cursor !== undefined && query.cursor !== '') {
+      params.set('cursor', query.cursor);
+    }
+    const rendered = params.toString();
+    return rendered === '' ? '' : `?${rendered}`;
+  }
+
+  /** reviewQueryString renders the closed receipt-bound review query set.
+   *  The paged routes accept limit/cursor/order; the full export route
+   *  accepts only the ordered pair and the optional namespace filter. */
+  function reviewQueryString(
+    query: ReviewPageQuery | ReviewExportQuery,
+    paged: boolean,
+  ): string {
+    const params = new URLSearchParams();
+    params.set('source', query.source);
+    params.set('target', query.target);
+    if (query.namespaceSlug !== undefined && query.namespaceSlug !== '') {
+      params.set('namespaceSlug', query.namespaceSlug);
+    }
+    if (paged) {
+      const pageQuery = query as ReviewPageQuery;
+      if (pageQuery.limit !== undefined) {
+        params.set('limit', String(pageQuery.limit));
+      }
+      if (pageQuery.cursor !== undefined && pageQuery.cursor !== '') {
+        params.set('cursor', pageQuery.cursor);
+      }
+      if (pageQuery.order !== undefined) {
+        params.set('order', pageQuery.order);
+      }
+    }
+    return `?${params.toString()}`;
+  }
+
+  /** requireULID validates one caller-supplied API-008 key (mirroring
+   *  putValue/bulkUpsert). */
+  function requireULID(idempotencyKey: string): void {
+    if (!isValidULID(idempotencyKey)) {
+      throw new ApiError(
+        0,
+        'invalid_idempotency_key',
+        'the idempotency key is not a canonical ULID',
+      );
+    }
+  }
+
+  /** parsePreviewOutcome parses one preview issuance response: a committed
+   *  first execution (the diff-preview / copy-preview / exact-replace-preview
+   *  document with the receipt) or a completed replay (the
+   *  idempotent-replay-v1 envelope — NO receipt token, receiptRedacted). */
+  async function parsePreviewOutcome(
+    response: Response,
+  ): Promise<PreviewOutcome> {
+    const replayed =
+      response.headers.get(IDEMPOTENCY_REPLAYED_HEADER) === 'true';
+    const envelope = (await response.json()) as {
+      kind?: string;
+      receipt?: string;
+      expiresAt?: string;
+      validitySeconds?: number;
+      summary?: DiffSummaryWire;
+      details?: DiffDetailWire[];
+      nextCursor?: string | null;
+      changeSetHash?: string;
+      sourceContentRevision?: string;
+      targetContentRevision?: string;
+      structureRevision?: string;
+      desiredPayloadHash?: string;
+      originalStatus?: number;
+    };
+    if (replayed || envelope.kind === 'idempotent-replay') {
+      // API-008: a replay never returns the raw receipt token — the review
+      // session cannot be recovered through the same key.
+      return {
+        replayed: true,
+        receipt: null,
+        expiresAt: '',
+        validitySeconds: 0,
+        summary: null,
+        details: [],
+        nextCursor: null,
+        changeSetHash: '',
+        sourceContentRevision: null,
+        targetContentRevision: '',
+        structureRevision: '',
+        desiredPayloadHash: null,
+        originalStatus: envelope.originalStatus ?? response.status,
+      };
+    }
+    return {
+      replayed: false,
+      receipt: envelope.receipt ?? null,
+      expiresAt: envelope.expiresAt ?? '',
+      validitySeconds: envelope.validitySeconds ?? 0,
+      summary: envelope.summary ?? null,
+      details: envelope.details ?? [],
+      nextCursor: envelope.nextCursor ?? null,
+      changeSetHash: envelope.changeSetHash ?? '',
+      sourceContentRevision: envelope.sourceContentRevision ?? null,
+      targetContentRevision: envelope.targetContentRevision ?? '',
+      structureRevision: envelope.structureRevision ?? '',
+      desiredPayloadHash: envelope.desiredPayloadHash ?? null,
+      originalStatus: null,
+    };
+  }
+
+  /** parseApplyOutcome parses one apply response: the mutation-result-v1
+   *  first execution or the idempotent-replay-v1 replay (originalStatus +
+   *  bounded summary). */
+  async function parseApplyOutcome(response: Response): Promise<ApplyOutcome> {
+    const replayed =
+      response.headers.get(IDEMPOTENCY_REPLAYED_HEADER) === 'true';
+    const envelope = (await response.json()) as {
+      kind?: string;
+      operation?: string;
+      originalStatus?: number;
+    };
+    return {
+      replayed: replayed || envelope.kind === 'idempotent-replay',
+      originalStatus:
+        envelope.kind === 'idempotent-replay'
+          ? (envelope.originalStatus ?? response.status)
+          : null,
+      operation: envelope.operation ?? '',
+    };
+  }
+
+  /** reviewRead executes one receipt-bound review GET (values/keys/export)
+   *  and classifies the response. The receipt is validated read-only by the
+   *  server; a 401 means the session itself is dead. */
+  async function reviewRead<T>(path: string, receipt: string): Promise<T> {
+    const response = await request('GET', path, {
+      headers: {
+        Accept: CANONICAL_JSON_MEDIA_TYPE,
+        [RECEIPT_HEADER]: receipt,
+      },
+    });
+    if (!response.ok) {
+      const error = await decodeError(response);
+      if (error.status === 401) {
+        notifySessionExpired();
+      }
+      throw error;
+    }
+    return (await response.json()) as T;
   }
 }

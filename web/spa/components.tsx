@@ -39,6 +39,7 @@ import {
 } from 'react';
 import type { Cell, Language } from './api';
 import type { EditAction, EditState } from './editing';
+import type { ChangeType, DiffSummaryWire } from './review';
 
 /**
  * CellValue renders one translation cell value. Missing (value null) and
@@ -67,6 +68,63 @@ export function StatusMessage({ message }: { message: string }) {
     <p role="status" className="status-message">
       {message}
     </p>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// P4-008 review workspace presentational bits (CLT-006 non-color cues)
+// ---------------------------------------------------------------------------
+
+/** changeCueText is the TEXT cue of one change type — the meaning is carried
+ *  by the words and the sign glyph, never by color alone (WCAG 2.2 AA
+ *  1.4.1). The glyph is decorative-constant per type; the word is the cue. */
+export function changeCueText(changeType: ChangeType): string {
+  switch (changeType) {
+    case 'creation':
+      return '+ creation';
+    case 'deletion':
+      return '− deletion';
+    case 'modification':
+      return '~ modification';
+    case 'unchanged':
+      return '= unchanged';
+  }
+}
+
+/**
+ * ChangeBadge renders one change type as a text badge (CLT-006): the cue is
+ * the visible TEXT ("+ creation" etc.), so the review flow never depends on
+ * color perception. Exported for static-markup tests.
+ */
+export function ChangeBadge({ changeType }: { changeType: ChangeType }) {
+  return (
+    <span className={`change-badge change-${changeType}`}>
+      {changeCueText(changeType)}
+    </span>
+  );
+}
+
+/**
+ * ReviewSummaryCounts renders the diff summary counts as a labeled text
+ * list (CLT-006): every count is announced as "N creations" etc. — no
+ * color-only or position-only encoding.
+ */
+export function ReviewSummaryCounts({ summary }: { summary: DiffSummaryWire }) {
+  return (
+    <ul className="review-summary-counts">
+      <li>
+        <ChangeBadge changeType="creation" />: {summary.creations}
+      </li>
+      <li>
+        <ChangeBadge changeType="deletion" />: {summary.deletions}
+      </li>
+      <li>
+        <ChangeBadge changeType="modification" />: {summary.modifications}
+      </li>
+      <li>
+        <ChangeBadge changeType="unchanged" />: {summary.unchanged}
+      </li>
+    </ul>
   );
 }
 

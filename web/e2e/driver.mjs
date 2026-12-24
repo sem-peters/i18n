@@ -297,6 +297,75 @@ function canonicalStringify(value) {
   return `{${parts.join(',')}}`;
 }
 
+// ---------------------------------------------------------------------------
+// P4-008 review workspace helpers (spa_diff_copy / spa_diff_copy_idempotency,
+// ADR-0057). The scenarios drive the receipt-bound preview family through the
+// real bundle: preview issuance, paginated inspection with partial-values
+// reassembly, the full export, apply with X-I18N-Receipt + ULID key, and the
+// conditional snapshot refresh.
+// ---------------------------------------------------------------------------
+
+// Capture every review preview/apply request's security-relevant headers and
+// exact body bytes (the API-008 key, the DFF-004 receipt, the canonical
+// content type) — the scenarios assert the SPA sends them correctly.
+const reviewRequests = [];
+page.on('request', (request) => {
+  const url = request.url();
+  if (
+    request.method() === 'POST' &&
+    (url.includes(':preview') || url.includes(':apply'))
+  ) {
+    reviewRequests.push({
+      url,
+      kind: url.includes(':apply') ? 'apply' : 'preview',
+      key: request.headers()['idempotency-key'] ?? null,
+      receipt: request.headers()['x-i18n-receipt'] ?? null,
+      contentType: request.headers()['content-type'] ?? null,
+      body: request.postData() ?? null,
+    });
+  }
+});
+
+function applyRequests() {
+  return reviewRequests.filter((entry) => entry.kind === 'apply');
+}
+
+const RECEIPT_PATTERN = /^r1_[A-Za-z0-9_-]{43}$/;
+const CANONICAL_JSON_CONTENT_TYPE =
+  'application/vnd.i18n.canonical+json; schema=1';
+
+async function gotoReview() {
+  const path =
+    `/applications/${encodeURIComponent(config.application)}` +
+    `/environments/${encodeURIComponent(config.environment)}/review`;
+  await page.goto(baseUrl + path);
+  await page
+    .getByRole('heading', { name: `Review ${config.environment}`, level: 1 })
+    .waitFor();
+  // The setup section renders once the workspace data has loaded.
+  await page.getByRole('heading', { name: 'Review setup' }).waitFor();
+  check('review_workspace_shown', true, 'the review workspace loaded');
+}
+
+const REVIEW_KIND_LABELS = {
+  diff: 'Diff review',
+  copy: 'Copy from predecessor',
+  'exact-replace': 'Exact replace',
+};
+
+async function selectReviewKind(kind) {
+  await page.getByRole('radio', { name: REVIEW_KIND_LABELS[kind] }).check();
+}
+
+async function runPreviewAndWait() {
+  await page.getByRole('button', { name: 'Run preview' }).click();
+  await page.getByRole('heading', { name: 'Review result' }).waitFor();
+}
+
+function reviewAlert() {
+  return page.locator('.review-alert[role="alert"]');
+}
+
 const scenarios = {
   // CLT-001/CLT-003: application-structure navigation through the routed SPA,
   // including a full reload on a deep client route.
@@ -2156,6 +2225,699 @@ const scenarios = {
       !result.replayed,
       `replayed=${result.replayed} (must be false for a fresh 410)`,
     );
+  },
+
+  // P4-008 CLT-003/CLT-006/DFF-004: the full diff review inspection through
+  // the real bundle — keyboard-operable preview, text (non-color) change
+  // cues, paginated details with partial-values reassembly (contract item
+  // (b)), key summaries, and the full export.
+  async diff_review_inspection() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('diff');
+    await page.getByLabel('Source environment').selectOption(config.source);
+    await page.getByLabel('Target environment').selectOption(config.target);
+    await page.getByLabel('Details page size').selectOption(config.pageSize);
+
+    // CLT-006 keyboard operability: the preview runs from the keyboard —
+    // focus the button and activate it with Enter.
+    await page.getByRole('button', { name: 'Run preview' }).focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('heading', { name: 'Review result' }).waitFor();
+    check(
+      'preview_keyboard_operable',
+      true,
+      'Enter on the focused Run preview button issued the preview',
+    );
+
+    // Deliberate focus management: the completed preview moves focus to the
+    // result heading, never the document body (WCAG 2.4.3).
+    const focused = await activeElementDescription();
+    check(
+      'review_result_focused',
+      focused.startsWith('H2'),
+      `focus after the preview is on the result heading (activeElement=${focused})`,
+    );
+
+    // Summary counts as text.
+    const summaryText = await page
+      .locator('.review-summary-counts')
+      .first()
+      .textContent();
+    check(
+      'summary_counts_text',
+      summaryText.includes(`+ creation: ${config.summaryCreations}`) &&
+        summaryText.includes(`− deletion: ${config.summaryDeletions}`) &&
+        summaryText.includes(
+          `~ modification: ${config.summaryModifications}`,
+        ) &&
+        summaryText.includes(`= unchanged: ${config.summaryUnchanged}`),
+      `summary: ${summaryText}`,
+    );
+
+    // Non-color cues: every rendered change badge carries its meaning as
+    // visible text (the word + sign), never color alone (WCAG 1.4.1).
+    const badgeTexts = await page.locator('.change-badge').allTextContents();
+    check(
+      'non_color_change_cues',
+      badgeTexts.length > 0 &&
+        badgeTexts.every((text) =>
+          [
+            '+ creation',
+            '− deletion',
+            '~ modification',
+            '= unchanged',
+          ].includes(text.trim()),
+        ),
+      `badges: ${badgeTexts.join(' | ')}`,
+    );
+
+    // The first details page (page size 2) shows the first two delta cells.
+    const firstPageRows = await page.locator('.review-details > li').count();
+    check(
+      'details_first_page_shown',
+      firstPageRows === 2,
+      `first page rows: ${firstPageRows}`,
+    );
+
+    // Partial-values reassembly (contract item (b)): span.key's three cells
+    // (de, en, fr) cross the page boundary at page size 2 — the key appears
+    // on two pages with PARTIAL values arrays and the UI must merge the
+    // occurrences into one complete row.
+    const spanRow = page.locator('.review-details > li', {
+      hasText: config.spanKey,
+    });
+    await page.getByRole('button', { name: 'Load more details' }).click();
+    await spanRow.waitFor();
+    await page.getByRole('button', { name: 'Load more details' }).click();
+    await page
+      .getByRole('button', { name: 'Load more details' })
+      .waitFor({ state: 'detached' });
+    const spanCells = await spanRow.locator('ul > li').allTextContents();
+    check(
+      'partial_values_reassembled',
+      spanCells.length === config.spanLocales.length &&
+        config.spanLocales.every((locale) =>
+          spanCells.some((text) => text.includes(locale)),
+        ),
+      `span.key cells after reassembly: ${spanCells.join(' | ')}`,
+    );
+
+    // Key summaries paginate independently (5 keys at page size 2).
+    await page.getByRole('button', { name: 'Load key summaries' }).click();
+    await page.waitForFunction(
+      () => document.querySelectorAll('.review-keys > li').length === 2,
+    );
+    await page.getByRole('button', { name: 'Load more key summaries' }).click();
+    await page.waitForFunction(
+      () => document.querySelectorAll('.review-keys > li').length === 4,
+    );
+    await page.getByRole('button', { name: 'Load more key summaries' }).click();
+    await page.waitForFunction(
+      (total) =>
+        document.querySelectorAll('.review-keys > li').length === total,
+      config.totalKeys,
+    );
+    check(
+      'key_summaries_loaded',
+      true,
+      `${config.totalKeys} key summary rows loaded across pages`,
+    );
+
+    // The receipt-bound full export renders the complete document.
+    await page.getByRole('button', { name: 'Load full export' }).click();
+    await page.getByRole('heading', { name: 'Full diff export' }).waitFor();
+    const exportText = await page.locator('.review-export').textContent();
+    check(
+      'full_export_loaded',
+      exportText.includes(`${config.totalKeys} key summaries`),
+      `export: ${exportText}`,
+    );
+
+    const resultText = await page
+      .locator('section[aria-labelledby="review-result-heading"]')
+      .textContent();
+    check(
+      'receipt_expiry_shown',
+      resultText.includes('valid 900 seconds'),
+      'the receipt expiry is surfaced as text',
+    );
+
+    await checkAxe('axe_review_result');
+  },
+
+  // P4-008 CLT-003/DFF-004/DFF-006/API-008: the copy preview of the target
+  // from its immediate predecessor, the apply with the receipt + fresh ULID
+  // key, and the P3-001 conditional snapshot refresh (200 after the apply,
+  // 304 on an immediate second refresh).
+  async copy_apply_snapshot_refresh() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    const setupText = await page
+      .locator('section[aria-labelledby="review-setup-heading"]')
+      .textContent();
+    check(
+      'copy_predecessor_shown',
+      setupText.includes(config.source),
+      `setup text names the predecessor ${config.source}`,
+    );
+    await runPreviewAndWait();
+    const summaryText = await page
+      .locator('.review-summary-counts')
+      .first()
+      .textContent();
+    check(
+      'preview_summary_shown',
+      summaryText.includes('+ creation') ||
+        summaryText.includes('~ modification'),
+      `summary: ${summaryText}`,
+    );
+
+    // Hold the authorized REST snapshot before the apply.
+    await page.getByRole('button', { name: 'Load snapshot' }).click();
+    await page
+      .locator('p[role="status"]', {
+        hasText: 'Snapshot loaded at content revision',
+      })
+      .waitFor();
+    check('snapshot_loaded', true, 'snapshot loaded with its ETag held');
+
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    const apply = applyRequests()[0];
+    check(
+      'apply_receipt_and_key_sent',
+      apply !== undefined &&
+        ULID_PATTERN.test(apply.key ?? '') &&
+        RECEIPT_PATTERN.test(apply.receipt ?? '') &&
+        apply.contentType === CANONICAL_JSON_CONTENT_TYPE,
+      `apply headers: key=${apply?.key} receipt=${apply?.receipt} contentType=${apply?.contentType}`,
+    );
+    check('applied_notice_shown', true, 'the applied notice rendered');
+    const focused = await activeElementDescription();
+    check(
+      'applied_notice_focused',
+      focused.includes('[role=status]'),
+      `activeElement=${focused}`,
+    );
+
+    // D-8: the post-apply conditional refresh answers 200 (the apply
+    // advanced the target revision) and replaces the held snapshot.
+    await page
+      .locator('p[role="status"]', {
+        hasText: 'Snapshot updated to content revision',
+      })
+      .waitFor();
+    check(
+      'snapshot_refreshed_after_apply',
+      true,
+      'the post-apply refresh replaced the snapshot',
+    );
+
+    // An immediate second refresh with the new ETag answers 304.
+    await page.getByRole('button', { name: 'Refresh snapshot' }).click();
+    const unchanged = page.locator('p[role="status"]', {
+      hasText: 'Snapshot unchanged',
+    });
+    await unchanged.waitFor();
+    check(
+      'snapshot_unchanged_304',
+      (await unchanged.textContent()).includes('304'),
+      `notice: ${await unchanged.textContent()}`,
+    );
+
+    await checkAxe('axe_review_result');
+  },
+
+  // P4-008 CLT-003/DFF-004/DFF-007/API-008: the exact-replace review —
+  // assemble the desired state from the current grid, edit it canonically,
+  // preview desired→current, and apply the EXACT bytes the preview was
+  // issued over.
+  async exact_replace_apply() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('exact-replace');
+    await page.getByRole('button', { name: 'Assemble desired state' }).click();
+    const textarea = page.getByLabel('Desired state (canonical JSON)');
+    await page.waitForFunction(() => {
+      const element = document.getElementById('desired-state');
+      return (
+        element !== null && element.value.includes('"kind":"desired-state"')
+      );
+    });
+    const assembled = await textarea.inputValue();
+    check(
+      'desired_state_assembled',
+      assembled.includes('"kind":"desired-state"') &&
+        assembled.includes(config.modifiedKey),
+      'the assembled canonical desired-state document fills the textarea',
+    );
+
+    // Edit the desired state: modify one value, delete one key, create one
+    // key — keeping the canonical invariants (sorted keys, exact locale set).
+    const desired = JSON.parse(assembled);
+    const appNamespace = desired.namespaces.find((ns) => ns.slug === 'app');
+    const greeting = appNamespace.keys.find(
+      (entry) => entry.key === config.modifiedKey,
+    );
+    greeting.values.en = config.modifiedValue;
+    appNamespace.keys = appNamespace.keys.filter(
+      (entry) => entry.key !== config.deletedKey,
+    );
+    const created = { key: config.createdKey, values: {} };
+    for (const locale of desired.locales) {
+      created.values[locale] = locale === 'en' ? config.createdValue : null;
+    }
+    appNamespace.keys.push(created);
+    appNamespace.keys.sort((a, b) =>
+      a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
+    );
+    const edited = canonicalStringify(desired);
+    await textarea.fill(edited);
+    check(
+      'desired_state_edited',
+      (await textarea.inputValue()) === edited,
+      'the edited canonical document is in the textarea',
+    );
+
+    await runPreviewAndWait();
+    const summaryText = await page
+      .locator('.review-summary-counts')
+      .first()
+      .textContent();
+    check(
+      'preview_summary_shown',
+      summaryText.includes('~ modification') &&
+        summaryText.includes('− deletion') &&
+        summaryText.includes('+ creation'),
+      `summary: ${summaryText}`,
+    );
+
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    const applies = applyRequests().filter((entry) =>
+      entry.url.includes('exact-replace'),
+    );
+    const previews = reviewRequests.filter(
+      (entry) =>
+        entry.kind === 'preview' && entry.url.includes('exact-replace'),
+    );
+    const apply = applies[applies.length - 1];
+    const preview = previews[previews.length - 1];
+    check(
+      'apply_receipt_and_key_sent',
+      apply !== undefined &&
+        ULID_PATTERN.test(apply.key ?? '') &&
+        RECEIPT_PATTERN.test(apply.receipt ?? '') &&
+        apply.contentType === CANONICAL_JSON_CONTENT_TYPE &&
+        preview !== undefined &&
+        apply.body === preview.body,
+      'the apply sends the EXACT canonical bytes the preview was issued over, with the receipt and a fresh ULID key',
+    );
+    check('applied_notice_shown', true, 'the applied notice rendered');
+    await checkAxe('axe_review_result');
+  },
+
+  // P4-008 CLT-006/DFF-004/API-008: a concurrent write between preview and
+  // apply makes the apply 409; the SPA surfaces an accessible stale alert
+  // whose only resolution is a fresh review, which then recovers.
+  async stale_409_fresh_review() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    await runPreviewAndWait();
+    await waitForContinue('before-apply');
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    const alert = reviewAlert();
+    await alert.waitFor();
+    const alertText = await alert.textContent();
+    check(
+      'stale_alert_shown',
+      /The review is stale \(/.test(alertText),
+      `alert: ${alertText}`,
+    );
+    check(
+      'stale_alert_role',
+      (await alert.getAttribute('role')) === 'alert',
+      'role=alert',
+    );
+    const focused = await activeElementDescription();
+    check(
+      'stale_alert_focused',
+      focused.includes('review-alert'),
+      `activeElement=${focused}`,
+    );
+    check(
+      'stale_code_text_not_color_only',
+      /receipt_stale|revision_conflict|receipt_hash_mismatch|receipt_expired/.test(
+        alertText,
+      ),
+      'the rejection code is carried as text',
+    );
+    await checkAxe('axe_stale_alert');
+    const freshButton = page.getByRole('button', {
+      name: 'Start a fresh review',
+    });
+    check(
+      'fresh_review_offered',
+      (await freshButton.count()) === 1,
+      'the fresh-review resolution is offered',
+    );
+    await freshButton.click();
+    await page
+      .getByRole('heading', { name: 'Review result' })
+      .waitFor({ state: 'detached' });
+    await runPreviewAndWait();
+    check(
+      'fresh_review_recovers',
+      true,
+      'a fresh preview issued a new session',
+    );
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    check('applied_after_fresh_review', true, 'the fresh review apply landed');
+  },
+
+  // P4-008 API-008: the apply commits but its response is lost; the SPA
+  // retains the exact key and payload, and the retry replays the recorded
+  // result instead of duplicating the apply.
+  async apply_replay_original_result() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    await runPreviewAndWait();
+
+    let interceptActive = true;
+    await page.route('**/copy-previous:apply', async (route) => {
+      if (!interceptActive) {
+        await route.continue();
+        return;
+      }
+      // Send the request to the real server (it commits), then abort the
+      // response so the page observes a network failure with unknown outcome.
+      await route.fetch();
+      await route.abort('failed');
+    });
+
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    const alert = reviewAlert();
+    await alert.waitFor();
+    const alertText = await alert.textContent();
+    check(
+      'retry_offered_after_network_failure',
+      alertText.includes('Apply outcome unknown'),
+      `alert: ${alertText}`,
+    );
+    const focused = await activeElementDescription();
+    check(
+      'retry_alert_focused',
+      focused.includes('review-alert'),
+      `activeElement=${focused}`,
+    );
+
+    interceptActive = false;
+    await page.getByRole('button', { name: 'Retry' }).click();
+    const notice = page.locator('p[role="status"]', { hasText: 'replayed' });
+    await notice.waitFor();
+    check(
+      'replayed_notice_shown',
+      (await notice.textContent()).includes('no duplicate apply'),
+      `notice: ${await notice.textContent()}`,
+    );
+
+    const applies = applyRequests();
+    check(
+      'same_key_retried',
+      applies.length === 2 &&
+        applies[0].key === applies[1].key &&
+        ULID_PATTERN.test(applies[0].key ?? ''),
+      `keys: ${applies.map((entry) => entry.key).join(', ')}`,
+    );
+    check(
+      'same_payload_retried',
+      applies.length === 2 && applies[0].body === applies[1].body,
+      'the retry payload is byte-identical',
+    );
+    captures.applyKey = applies[0]?.key ?? null;
+    await checkAxe('axe_review_result');
+  },
+
+  // P4-008 API-008: a second apply carrying the FIRST apply's recorded key
+  // with different payload bytes is rejected 409 idempotency_payload_mismatch
+  // and the SPA displays the mismatch accessibly.
+  async payload_mismatch_409() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    await runPreviewAndWait();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    const firstKey = applyRequests()[0]?.key ?? null;
+    check(
+      'first_apply_recorded',
+      ULID_PATTERN.test(firstKey ?? ''),
+      `first apply key: ${firstKey}`,
+    );
+    captures.firstKey = firstKey;
+
+    // A fresh review issues a new session (new receipt, current revisions).
+    await page.getByRole('button', { name: 'Start a fresh review' }).click();
+    await page
+      .getByRole('heading', { name: 'Review result' })
+      .waitFor({ state: 'detached' });
+    await runPreviewAndWait();
+
+    // Rewrite the second apply's Idempotency-Key to the recorded first key
+    // while the payload differs (simulating a stale-key client bug).
+    await page.route('**/copy-previous:apply', async (route) => {
+      await route.continue({
+        headers: {
+          ...route.request().headers(),
+          'idempotency-key': firstKey,
+        },
+      });
+    });
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    const alert = reviewAlert();
+    await alert.waitFor();
+    const alertText = await alert.textContent();
+    check(
+      'mismatch_alert_shown',
+      alertText.includes('Idempotency key reused with a different payload'),
+      `alert: ${alertText}`,
+    );
+    const focused = await activeElementDescription();
+    check(
+      'mismatch_alert_focused',
+      focused.includes('review-alert'),
+      `activeElement=${focused}`,
+    );
+    check(
+      'mismatch_text_not_color_only',
+      alertText.includes('nothing was applied'),
+      'the rejection meaning is carried as text',
+    );
+    check(
+      'fresh_review_offered',
+      (await page
+        .getByRole('button', { name: 'Start a fresh review' })
+        .count()) === 1,
+      'the fresh-review resolution is offered',
+    );
+    await checkAxe('axe_mismatch_alert');
+  },
+
+  // P4-008 API-008 expiry, phase 1: preview + apply once and capture the
+  // SPA-generated apply key.
+  async expired_key_capture() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    await runPreviewAndWait();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    const key = applyRequests()[0]?.key ?? null;
+    check(
+      'first_apply_recorded',
+      ULID_PATTERN.test(key ?? ''),
+      `apply key: ${key}`,
+    );
+    check('applied_notice_shown', true, 'the phase-1 apply landed');
+    captures.applyKey = key;
+  },
+
+  // P4-008 API-008 expiry, phase 2: at the advanced clock the apply carries
+  // the EXPIRED phase-1 key (rewritten onto the wire) and is rejected 410;
+  // the SPA displays the expiry accessibly and the fresh-key recovery
+  // re-applies the same still-valid session with a fresh ULID.
+  async expired_key_410_recovery() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    await runPreviewAndWait();
+
+    let rewriteActive = true;
+    await page.route('**/copy-previous:apply', async (route) => {
+      if (!rewriteActive) {
+        await route.continue();
+        return;
+      }
+      await route.continue({
+        headers: {
+          ...route.request().headers(),
+          'idempotency-key': config.expiredKey,
+        },
+      });
+    });
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    const alert = reviewAlert();
+    await alert.waitFor();
+    const alertText = await alert.textContent();
+    check(
+      'expired_alert_shown',
+      alertText.includes('The idempotency key expired'),
+      `alert: ${alertText}`,
+    );
+    const focused = await activeElementDescription();
+    check(
+      'expired_alert_focused',
+      focused.includes('review-alert'),
+      `activeElement=${focused}`,
+    );
+    check(
+      'expired_never_reexecuted_text',
+      alertText.includes('never silently re-executed'),
+      'the no-re-execution meaning is carried as text',
+    );
+    const freshKeyButton = page.getByRole('button', {
+      name: 'Apply with a fresh key',
+    });
+    check(
+      'fresh_key_recovery_offered',
+      (await freshKeyButton.count()) === 1,
+      'the fresh-key recovery is offered',
+    );
+    await checkAxe('axe_expired_alert');
+
+    // The recovery re-applies the SAME still-valid session with a fresh key.
+    rewriteActive = false;
+    await freshKeyButton.click();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    const applies = applyRequests();
+    check(
+      'fresh_key_apply_lands',
+      applies.length === 2 &&
+        applies[1].key !== config.expiredKey &&
+        ULID_PATTERN.test(applies[1].key ?? ''),
+      `keys: ${applies.map((entry) => entry.key).join(', ')}`,
+    );
+  },
+
+  // P4-008 DFF-004/API-008: the fixed 900-second receipt window expires
+  // between preview and apply; the apply is rejected 409 receipt_expired and
+  // the fresh review (a new receipt at the advanced clock) recovers.
+  async receipt_expiry_recovery() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    await runPreviewAndWait();
+    await waitForContinue('before-apply');
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    const alert = reviewAlert();
+    await alert.waitFor();
+    const alertText = await alert.textContent();
+    check(
+      'stale_alert_shown',
+      /The review is stale \(/.test(alertText),
+      `alert: ${alertText}`,
+    );
+    const focused = await activeElementDescription();
+    check(
+      'stale_alert_focused',
+      focused.includes('review-alert'),
+      `activeElement=${focused}`,
+    );
+    check(
+      'receipt_expired_code_shown',
+      alertText.includes('receipt_expired'),
+      `alert: ${alertText}`,
+    );
+    const freshButton = page.getByRole('button', {
+      name: 'Start a fresh review',
+    });
+    check(
+      'fresh_review_offered',
+      (await freshButton.count()) === 1,
+      'the fresh-review resolution is offered',
+    );
+    await checkAxe('axe_stale_alert');
+    await freshButton.click();
+    await page
+      .getByRole('heading', { name: 'Review result' })
+      .waitFor({ state: 'detached' });
+    await runPreviewAndWait();
+    check(
+      'fresh_review_recovers',
+      true,
+      'a fresh preview minted a new receipt at the advanced clock',
+    );
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    check('applied_after_fresh_review', true, 'the fresh review apply landed');
+  },
+
+  // P4-008 API-008: double-submit prevention — while the apply is held at the
+  // wire the UI shows the applying status with no enabled Apply control, and
+  // exactly one apply request reaches the server.
+  async double_submit_prevention() {
+    await login();
+    await gotoReview();
+    await selectReviewKind('copy');
+    await runPreviewAndWait();
+
+    let releaseApply = null;
+    const applyGate = new Promise((resolve) => {
+      releaseApply = resolve;
+    });
+    let holdActive = true;
+    await page.route('**/copy-previous:apply', async (route) => {
+      if (holdActive) {
+        holdActive = false;
+        await applyGate;
+      }
+      await route.continue();
+    });
+
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page
+      .locator('p[role="status"]', { hasText: 'Applying the reviewed change' })
+      .waitFor();
+    check('applying_status_shown', true, 'the applying status rendered');
+    const applyButtons = page.getByRole('button', {
+      name: 'Apply',
+      exact: true,
+    });
+    check(
+      'apply_control_unavailable_in_flight',
+      (await applyButtons.count()) === 0,
+      `Apply buttons in flight: ${await applyButtons.count()}`,
+    );
+    check(
+      'single_apply_request_in_flight',
+      applyRequests().length === 1,
+      `apply requests so far: ${applyRequests().length}`,
+    );
+
+    releaseApply();
+    await page.locator('p[role="status"]', { hasText: 'Applied' }).waitFor();
+    check('applied_notice_shown', true, 'the held apply landed');
+    check(
+      'single_apply_request_total',
+      applyRequests().length === 1,
+      `apply requests total: ${applyRequests().length}`,
+    );
+    await checkAxe('axe_review_result');
   },
 };
 

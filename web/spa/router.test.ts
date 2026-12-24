@@ -3,6 +3,7 @@ import {
   applicationPath,
   createLocationStore,
   environmentPath,
+  environmentReviewPath,
   normalizePathname,
   resolveRoute,
   shouldHandleNavigation,
@@ -57,6 +58,20 @@ describe('route resolution', () => {
     expect(route.params.application).toBe('acme');
     expect(route.params.environment).toBe('dev');
     expect(route.params.namespace).toBe('app');
+  });
+
+  it('resolves the environment review route with its parameters', () => {
+    const route = resolveRoute('/applications/acme/environments/prod/review');
+    expect(route.name).toBe('environment-review');
+    expect(route.params.application).toBe('acme');
+    expect(route.params.environment).toBe('prod');
+    expect(route.title).toBe('Review prod');
+  });
+
+  it('builds the environment review path', () => {
+    expect(environmentReviewPath('acme', 'prod')).toBe(
+      '/applications/acme/environments/prod/review',
+    );
   });
 
   it('decodes percent-encoded segments', () => {

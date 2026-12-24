@@ -5049,6 +5049,262 @@
           }
         }
       }
+    },
+    "/v1/applications/{applicationSlug}/diffs/summary": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApplicationSlug"
+        }
+      ],
+      "get": {
+        "operationId": "diffSummary",
+        "tags": [
+          "diffs"
+        ],
+        "description": "Serves the aggregate change counts of one directional source-to-target diff between distinct environments in the same application (P4-002 receipt-less presentation, published in the confirmed public contract by P4-008 per ADR-0057 contract item (a)). The ordered pair travels in the closed query set source+target; unknown, repeated, or present-but-empty parameters are 400 validation_failed for every caller before any gate. Requires content.read at whole-environment scope on BOTH sides, fail-closed (compound authz.ActionDiff gate; denial is 403, never the anti-enumeration 404). Receipt-less: this route never touches the API-008 primitive and REJECTS receipt-bound cursors 400 (ADR-0053 ruling D-3). Every 200 carries the snapshot identity (sourceVector, targetVector, changeSetHash) shared by all four presentations of one unchanged state.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SourceQuery"
+          },
+          {
+            "$ref": "#/components/parameters/TargetQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The aggregate change counts under the shared snapshot identity.",
+            "content": {
+              "application/vnd.i18n.canonical+json; schema=1": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffPresentationSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/StructuredError"
+          }
+        }
+      }
+    },
+    "/v1/applications/{applicationSlug}/diffs/values": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApplicationSlug"
+        }
+      ],
+      "get": {
+        "operationId": "diffValues",
+        "tags": [
+          "diffs"
+        ],
+        "description": "Serves one deterministic keyset page of the value-level delta details of one directional diff (P4-002 receipt-less presentation, published by P4-008 per ADR-0057 contract item (a)). Closed query set source+target+limit+cursor. The opaque cursor binds the exact query (kind, application, source, target) and a snapshot fingerprint over both revision vectors plus the change-set hash: a cursor presented after any content or structure change on either side is rejected 409 revision_conflict (checked inside the authorized call) and the client restarts from the first page. Cursor shape and query binding are validated BEFORE authorization (grant-independent 400). Receipt-bound cursors issued by the diffs:preview family are REJECTED 400 on this route (ADR-0053 ruling D-3 route-family rules). Requires content.read at whole-environment scope on BOTH sides, fail-closed.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SourceQuery"
+          },
+          {
+            "$ref": "#/components/parameters/TargetQuery"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One deterministic page of value-level delta details under the shared snapshot identity.",
+            "content": {
+              "application/vnd.i18n.canonical+json; schema=1": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffPresentationValuePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/StructuredError"
+          }
+        }
+      }
+    },
+    "/v1/applications/{applicationSlug}/diffs/keys": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApplicationSlug"
+        }
+      ],
+      "get": {
+        "operationId": "diffKeys",
+        "tags": [
+          "diffs"
+        ],
+        "description": "Serves one deterministic keyset page of the key-level summaries of one directional diff (P4-002 receipt-less presentation, published by P4-008 per ADR-0057 contract item (a)). Same closed query set, cursor binding, snapshot-fingerprint staleness (409 revision_conflict), pre-authorization cursor validation, receipt-bound-cursor rejection (400), and fail-closed both-sides authorization as diffValues.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SourceQuery"
+          },
+          {
+            "$ref": "#/components/parameters/TargetQuery"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One deterministic page of key-level summaries under the shared snapshot identity.",
+            "content": {
+              "application/vnd.i18n.canonical+json; schema=1": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffPresentationKeyPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/StructuredError"
+          }
+        }
+      }
+    },
+    "/v1/applications/{applicationSlug}/diffs/export": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApplicationSlug"
+        }
+      ],
+      "get": {
+        "operationId": "diffExport",
+        "tags": [
+          "diffs"
+        ],
+        "description": "Serves the complete diff document of one snapshot — counts, every value-level detail, and every key-level summary — under the shared snapshot identity (P4-002 receipt-less presentation, published by P4-008 per ADR-0057 contract item (a)). Closed query set source+target. Clients can verify the paginated presentations (diffValues/diffKeys) against this export: the paginated unions equal the export's complete lists and the summary counts equal the export counts for one unchanged state. Requires content.read at whole-environment scope on BOTH sides, fail-closed.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SourceQuery"
+          },
+          {
+            "$ref": "#/components/parameters/TargetQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The complete diff document under the shared snapshot identity.",
+            "content": {
+              "application/vnd.i18n.canonical+json; schema=1": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffPresentationExport"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/StructuredError"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6042,7 +6298,7 @@
           "changeType",
           "values"
         ],
-        "description": "Value-level directional source-to-target detail. Source-only keys are target creations; target-only keys are target deletions."
+        "description": "Value-level directional source-to-target detail. Source-only keys are target creations; target-only keys are target deletions. PAGINATION SEMANTICS (P4-008, contract item (b); gap recorded in ADR-0053 round-D): on the paginated review routes (previewDiffValues and the copy/exact-replace preview continuations) a key whose value cells span a page boundary appears on EVERY page its cells touch, each occurrence carrying a PARTIAL values array covering only that page's cells of the key. Clients MUST reassemble the complete per-key detail by merging the occurrences on (namespaceSlug, translationKey), concatenating the partial values arrays (deduplicating by locale). The full export (previewDiffExport) always carries complete values arrays."
       },
       "DiffSummary": {
         "type": "object",
@@ -7353,6 +7609,431 @@
           "changeSetHash"
         ],
         "description": "The receipt-bound full diff export of the review session — the full-export-with-receipt presentation. Requires the X-I18N-Receipt capability the preview issued; it is validated read-only with the fixed 15-minute window enforced, and the export renders the receipt's bound snapshot (a moved state is 409 receipt_stale)."
+      },
+      "DiffPresentationValueDetail": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "locale": {
+            "type": "string",
+            "minLength": 1
+          },
+          "change": {
+            "type": "string",
+            "enum": [
+              "created",
+              "modified",
+              "deleted",
+              "unchanged"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null is missing; '' is present empty. Exact bytes are compared without normalization or fallback (DOM-009)."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "namespace",
+          "key",
+          "locale",
+          "change",
+          "source",
+          "target"
+        ],
+        "description": "One value-level delta detail of the P4-002 receipt-less diff presentation family (wire vocabulary namespace/key/change/source/target — deliberately distinct from the P4-003 receipt-bound family's namespaceSlug/translationKey/changeType shape; ADR-0057 records the divergence)."
+      },
+      "DiffPresentationKeySummary": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "change": {
+            "type": "string",
+            "enum": [
+              "created",
+              "modified",
+              "deleted",
+              "unchanged"
+            ]
+          },
+          "createdValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "modifiedValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deletedValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "missingValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unchangedValues": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "namespace",
+          "key",
+          "change",
+          "createdValues",
+          "modifiedValues",
+          "deletedValues",
+          "missingValues",
+          "unchangedValues"
+        ],
+        "description": "One key-level summary of the P4-002 receipt-less diff presentation family."
+      },
+      "DiffPresentationCounts": {
+        "type": "object",
+        "properties": {
+          "createdKeys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "modifiedKeys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deletedKeys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unchangedKeys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "modifiedValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deletedValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "missingValues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unchangedValues": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "createdKeys",
+          "modifiedKeys",
+          "deletedKeys",
+          "unchangedKeys",
+          "createdValues",
+          "modifiedValues",
+          "deletedValues",
+          "missingValues",
+          "unchangedValues"
+        ],
+        "description": "The aggregate change-count vocabulary of the P4-002 receipt-less diff presentation family (createdKeys... — deliberately distinct from the P4-003 family's creations/deletions/modifications/unchanged DiffSummary shape)."
+      },
+      "DiffPresentationSummary": {
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 1
+          },
+          "kind": {
+            "type": "string",
+            "const": "diff-summary"
+          },
+          "application": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1
+          },
+          "locales": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "namespaces": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "counts": {
+            "$ref": "#/components/schemas/DiffPresentationCounts"
+          },
+          "sourceVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "targetVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "changeSetHash": {
+            "$ref": "#/components/schemas/Sha256"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "kind",
+          "application",
+          "source",
+          "target",
+          "locales",
+          "namespaces",
+          "counts",
+          "sourceVector",
+          "targetVector",
+          "changeSetHash"
+        ],
+        "description": "The aggregate change counts of one directional diff under its snapshot identity (P4-002 receipt-less presentation, operationId diffSummary). Every presentation of one unchanged state carries the same sourceVector/targetVector/changeSetHash identity (ADR-0052)."
+      },
+      "DiffPresentationValuePage": {
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 1
+          },
+          "kind": {
+            "type": "string",
+            "const": "diff-value-page"
+          },
+          "application": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffPresentationValueDetail"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "targetVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "changeSetHash": {
+            "$ref": "#/components/schemas/Sha256"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "kind",
+          "application",
+          "source",
+          "target",
+          "items",
+          "nextCursor",
+          "sourceVector",
+          "targetVector",
+          "changeSetHash"
+        ],
+        "description": "One deterministic keyset page of value-level delta details of the P4-002 receipt-less presentation (operationId diffValues). The cursor binds the exact query (kind, application, source, target) and a snapshot fingerprint; a cursor presented after any content or structure change on either side is rejected 409 revision_conflict and the client restarts from the first page. Receipt-bound cursors (issued by the diffs:preview family) are REJECTED 400 validation_failed on this route (ADR-0053 ruling D-3 route-family rules)."
+      },
+      "DiffPresentationKeyPage": {
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 1
+          },
+          "kind": {
+            "type": "string",
+            "const": "diff-key-page"
+          },
+          "application": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffPresentationKeySummary"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "targetVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "changeSetHash": {
+            "$ref": "#/components/schemas/Sha256"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "kind",
+          "application",
+          "source",
+          "target",
+          "items",
+          "nextCursor",
+          "sourceVector",
+          "targetVector",
+          "changeSetHash"
+        ],
+        "description": "One deterministic keyset page of key-level summaries of the P4-002 receipt-less presentation (operationId diffKeys). Same cursor and snapshot-fingerprint rules as the value page; receipt-bound cursors are rejected 400."
+      },
+      "DiffPresentationExport": {
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 1
+          },
+          "kind": {
+            "type": "string",
+            "const": "diff-export"
+          },
+          "application": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1
+          },
+          "locales": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "namespaces": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "counts": {
+            "$ref": "#/components/schemas/DiffPresentationCounts"
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffPresentationValueDetail"
+            }
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffPresentationKeySummary"
+            }
+          },
+          "sourceVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "targetVector": {
+            "$ref": "#/components/schemas/RevisionVector"
+          },
+          "changeSetHash": {
+            "$ref": "#/components/schemas/Sha256"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "kind",
+          "application",
+          "source",
+          "target",
+          "locales",
+          "namespaces",
+          "counts",
+          "values",
+          "keys",
+          "sourceVector",
+          "targetVector",
+          "changeSetHash"
+        ],
+        "description": "The complete diff document of one snapshot — counts, every value-level detail, and every key-level summary — under the shared snapshot identity (P4-002 receipt-less presentation, operationId diffExport). Clients can verify the paginated presentations against it."
       }
     },
     "responses": {

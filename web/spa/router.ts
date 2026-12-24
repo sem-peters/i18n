@@ -4,6 +4,7 @@ export type RouteName =
   | 'applications'
   | 'application-structure'
   | 'environment-detail'
+  | 'environment-review'
   | 'translation-table'
   | 'not-found';
 
@@ -83,6 +84,15 @@ export function translationTablePath(
   return `${environmentPath(application, environment)}/namespaces/${encodeURIComponent(namespace)}`;
 }
 
+/** environmentReviewPath builds the diff/copy/replace review workspace path
+ *  of one environment (P4-008). */
+export function environmentReviewPath(
+  application: string,
+  environment: string,
+): string {
+  return `${environmentPath(application, environment)}/review`;
+}
+
 export function resolveRoute(pathname: string): ResolvedRoute {
   const normalized = normalizePathname(pathname);
   const segments = normalized.split('/').filter((segment) => segment !== '');
@@ -140,6 +150,21 @@ export function resolveRoute(pathname: string): ResolvedRoute {
         name: 'environment-detail',
         pathname: normalized,
         title: `Environment ${environment}`,
+        params: { application, environment },
+      };
+    }
+  }
+  if (
+    segments.length === 5 &&
+    segments[2] === 'environments' &&
+    segments[4] === 'review'
+  ) {
+    const environment = decodeSegment(segments[3] ?? '');
+    if (environment !== null) {
+      return {
+        name: 'environment-review',
+        pathname: normalized,
+        title: `Review ${environment}`,
         params: { application, environment },
       };
     }

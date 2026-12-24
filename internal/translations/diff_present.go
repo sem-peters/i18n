@@ -82,16 +82,13 @@ const (
 
 // Operation IDs for the P4-002 diff presentation reads (ADR-0010 grammar:
 // camelCase). Reads never touch the API-008 primitive, so these name only
-// the read operations. They are deliberately NOT added to the pinned
-// Operations() registry in operations.go: that registry is ratified against
-// the OpenAPI document by the canonical_translation_api suite (the suite
-// pins the entry and operation counts; do not hard-code them here), and
-// publishing the diff presentation routes in the confirmed public contract
-// is a Phase 7 public-confirmation decision (ADR-0052 records the deferral).
-// Citation note: ADR-0052 cites "P7-006" for that confirmation, but
-// implementation-plan.md assigns P7-006 to cascading deletion workflows —
-// the cross-reference is stale; the discrepancy is flagged to the
-// coordinator in ADR-0053.
+// the read operations. P4-008 (ADR-0057, contract item (a)) PUBLISHED these
+// four operationIds in the confirmed public contract: they are registered in
+// the pinned Operations() registry in operations.go and documented in
+// api/openapi/v1/openapi.json, and the canonical_translation_api suite pins
+// the extended counts deliberately. The SPA review UI (P4-008) consumes the
+// receipt-bound diffs:preview family for review sessions and treats these
+// routes as the plain-read presentation API (ADR-0057 records the choice).
 const (
 	OperationDiffSummary = "diffSummary"
 	OperationDiffValues  = "diffValues"

@@ -130,6 +130,12 @@ func buildSuitePolicyRegistry() map[suitePolicyKey]SuitePolicy {
 	register(workflowPolicy(KindE2E, "spa_write_idempotency", []string{"spa"}, map[string][]string{
 		"spa": {"replay_after_network_retry", "payload_mismatch_409", "expiry_410_no_reexecution", "replayed_recorded_failure", "csrf_stale_retry", "session_expiry_reauth", "overwrite_after_conflict"},
 	}, []string{"API-008", "AUTH-001", "CLT-003", "CLT-006"}))
+	register(workflowPolicy(KindE2E, "spa_diff_copy", []string{"spa"}, map[string][]string{
+		"spa": {"diff_review_inspection", "copy_apply_snapshot_refresh", "exact_replace_apply", "stale_409_fresh_review"},
+	}, []string{"API-008", "CLT-001", "CLT-003", "CLT-006", "DFF-004", "DFF-006", "DFF-007"}))
+	register(workflowPolicy(KindE2E, "spa_diff_copy_idempotency", []string{"spa"}, map[string][]string{
+		"spa": {"apply_replay_original_result", "payload_mismatch_409", "expired_key_410_recovery", "receipt_expiry_recovery", "double_submit_prevention"},
+	}, []string{"API-008", "CLT-003", "CLT-006", "DFF-004"}))
 	register(workflowPolicy(KindE2E, "cli_translation_slice", []string{"cli"}, map[string][]string{
 		"cli": {"native_identity", "translation_commands", "write_idempotency", "expiry_410", "stable_json_ndjson", "structured_error_exit_mapping", "pagination_through_client"},
 	}, []string{"API-008", "API-001", "CLT-002", "CLT-003", "CLT-004", "CLT-005", "DOM-009", "DOM-012"}))

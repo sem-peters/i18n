@@ -40,6 +40,13 @@ type Operation struct {
 // namespace before the idempotency primitive). The P3-001 exports are direct
 // reads: the environment export authorizes content.read at whole-environment
 // scope and the namespace export at its namespace (AUTH-009 fail-closed).
+// The P4-002 diff presentation reads authorize through the compound
+// authz.ActionDiff gate (content.read at whole-environment scope on BOTH
+// sides, fail-closed) — the registry Action records that compound action.
+// P4-008 (ADR-0057) published the four diff presentation operationIds in the
+// confirmed public contract: they are registered here and documented in
+// api/openapi/v1/openapi.json, and the canonical_translation_api suite pins
+// the extended counts deliberately (a contract extension, not a weakening).
 var operations = []Operation{
 	{ID: OperationPutKey, Method: "PUT", Route: RouteKey, Action: authz.ActionContentWrite, Mutation: true},
 	{ID: OperationGetKey, Method: "GET", Route: RouteKey, Action: authz.ActionContentRead, Mutation: false},
@@ -53,6 +60,13 @@ var operations = []Operation{
 	{ID: OperationExportNamespace, Method: "GET", Route: RouteNamespaceExport, Action: authz.ActionContentRead, Mutation: false},
 	{ID: OperationExportEnvironmentLocale, Method: "GET", Route: RouteLocaleExport, Action: authz.ActionContentRead, Mutation: false},
 	{ID: OperationExportNamespaceLocale, Method: "GET", Route: RouteNamespaceLocaleExport, Action: authz.ActionContentRead, Mutation: false},
+	// P4-002 diff presentation reads, published in the confirmed public
+	// contract by P4-008 (ADR-0057, contract item (a)). Receipt-less plain
+	// reads: they never touch the API-008 primitive (Mutation false).
+	{ID: OperationDiffSummary, Method: "GET", Route: RouteDiffSummary, Action: authz.ActionDiff, Mutation: false},
+	{ID: OperationDiffValues, Method: "GET", Route: RouteDiffValues, Action: authz.ActionDiff, Mutation: false},
+	{ID: OperationDiffKeys, Method: "GET", Route: RouteDiffKeys, Action: authz.ActionDiff, Mutation: false},
+	{ID: OperationDiffExport, Method: "GET", Route: RouteDiffExport, Action: authz.ActionDiff, Mutation: false},
 }
 
 // Operations returns a snapshot of the pinned operation registry for the

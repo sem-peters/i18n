@@ -100,6 +100,20 @@ describe('authentication gate', () => {
     expect(html).toContain('Loading translations');
   });
 
+  it('renders the environment review route behind the auth gate', () => {
+    const anonymous = renderAt(
+      '/applications/acme/environments/prod/review',
+      'anonymous',
+    );
+    expect(anonymous).toContain('Sign in to use the translation workflows.');
+    const authenticated = renderAt(
+      '/applications/acme/environments/prod/review',
+      'authenticated',
+    );
+    expect(authenticated).toContain('Review prod');
+    expect(authenticated).toContain('Loading review workspace');
+  });
+
   it('leaves public routes reachable without authentication', () => {
     const html = renderAt('/', 'anonymous');
     expect(html).toContain('i18n control plane');

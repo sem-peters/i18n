@@ -14,6 +14,7 @@ import {
   ApplicationStructurePage,
   ApplicationsPage,
   EnvironmentPage,
+  EnvironmentReviewPage,
   TranslationsPage,
 } from './pages';
 import {
@@ -62,6 +63,7 @@ function routeRequiresAuth(route: ResolvedRoute): boolean {
     route.name === 'applications' ||
     route.name === 'application-structure' ||
     route.name === 'environment-detail' ||
+    route.name === 'environment-review' ||
     route.name === 'translation-table'
   );
 }
@@ -332,6 +334,18 @@ function Page({
     case 'environment-detail':
       return (
         <EnvironmentPage
+          {...pageProps}
+          application={route.params.application ?? ''}
+          environment={route.params.environment ?? ''}
+        />
+      );
+    case 'environment-review':
+      return (
+        <EnvironmentReviewPage
+          // A different application/environment is a different review
+          // workspace — remount so a review session can never carry over
+          // into another data context (the R2 remount class).
+          key={`${route.params.application ?? ''}/${route.params.environment ?? ''}`}
           {...pageProps}
           application={route.params.application ?? ''}
           environment={route.params.environment ?? ''}

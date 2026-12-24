@@ -3,10 +3,13 @@ import { describe, expect, it } from 'vitest';
 import type { Cell, Language } from './api';
 import {
   CellValue,
+  ChangeBadge,
+  changeCueText,
   ConflictAlert,
   FilterBar,
   LoginForm,
   MAX_VISIBLE_ROWS,
+  ReviewSummaryCounts,
   ROW_PAGE_SIZE,
   StatusMessage,
   TranslationTable,
@@ -541,5 +544,45 @@ describe('TranslationTable structure', () => {
       expect(html).toContain('Retry resends the identical request.');
       expect(html).toContain('Retry');
     });
+  });
+});
+
+describe('P4-008 review non-color cues (CLT-006)', () => {
+  it('ChangeBadge carries the change meaning as visible text, never color-only', () => {
+    for (const [changeType, cue] of [
+      ['creation', '+ creation'],
+      ['deletion', '− deletion'],
+      ['modification', '~ modification'],
+      ['unchanged', '= unchanged'],
+    ] as const) {
+      const markup = renderToStaticMarkup(
+        <ChangeBadge changeType={changeType} />,
+      );
+      expect(markup).toContain(cue);
+      expect(markup).toContain(`change-${changeType}`);
+    }
+  });
+
+  it('changeCueText labels every registered change type', () => {
+    expect(changeCueText('creation')).toBe('+ creation');
+    expect(changeCueText('deletion')).toBe('− deletion');
+    expect(changeCueText('modification')).toBe('~ modification');
+    expect(changeCueText('unchanged')).toBe('= unchanged');
+  });
+
+  it('ReviewSummaryCounts renders every count as labeled text', () => {
+    const markup = renderToStaticMarkup(
+      <ReviewSummaryCounts
+        summary={{ creations: 3, deletions: 1, modifications: 2, unchanged: 5 }}
+      />,
+    );
+    expect(markup).toContain('+ creation');
+    expect(markup).toContain('− deletion');
+    expect(markup).toContain('~ modification');
+    expect(markup).toContain('= unchanged');
+    expect(markup).toContain('3');
+    expect(markup).toContain('1');
+    expect(markup).toContain('2');
+    expect(markup).toContain('5');
   });
 });

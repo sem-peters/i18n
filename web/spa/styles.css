@@ -303,3 +303,38 @@ a[aria-current='page'] {
   display: inline-block;
   min-width: 6rem;
 }
+
+/* P4-008 review workspace. The change badges carry their meaning as TEXT
+   (the word + sign), never color-only (WCAG 2.2 AA 1.4.1); the border and
+   weight differences are redundant decoration over the text cue. */
+.change-badge {
+  display: inline-block;
+  padding: 0 0.35rem;
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.review-field {
+  margin-block: 0.5rem;
+}
+
+.review-details,
+.review-keys,
+.review-summary-counts {
+  padding-left: 1.25rem;
+}
+
+.review-details ul {
+  padding-left: 1.25rem;
+}
+
+.review-alert h3 {
+  margin-top: 0;
+}
+
+#desired-state {
+  font-family: monospace;
+  width: 100%;
+}
