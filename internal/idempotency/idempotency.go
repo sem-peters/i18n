@@ -163,6 +163,49 @@ type Error struct {
 func (e *Error) Error() string { return fmt.Sprintf("HTTP %d %s: %v", e.Status, e.Code, e.Err) }
 func (e *Error) Unwrap() error { return e.Err }
 
+// AbortError is returned by Do/DoTx when a handler aborted the execution
+// WITHOUT recording any outcome (P4-006 fix round ruling G-2, recorded in
+// ADR-0055): the domain transaction rolled back, the durable running record
+// was REMOVED, and Cause is the handler's own error, returned fresh. A
+// same-key retry therefore re-elects and re-executes instead of replaying a
+// recorded outcome or hitting recovery_required — the semantics the
+// registered replay contract requires for non-recordable rejections such as
+// an in-transaction permission_denied (403 is absent from
+// x-api008-replay-contract.recordableStatuses and present in
+// freshStructuredErrorOnlyCodes).
+type AbortError struct {
+	Cause error
+}
+
+func (e *AbortError) Error() string {
+	return fmt.Sprintf("idempotency: execution aborted without recording: %v", e.Cause)
+}
+func (e *AbortError) Unwrap() error { return e.Cause }
+
+// abortSignal is the handler-return wrapper that requests the abort
+// semantics. Handlers build it with AbortWithoutRecord.
+type abortSignal struct{ cause error }
+
+func (e *abortSignal) Error() string { return "idempotency: abort without record: " + e.cause.Error() }
+func (e *abortSignal) Unwrap() error { return e.cause }
+
+// AbortWithoutRecord wraps cause as a handler return value meaning: roll back
+// the domain transaction, remove the durable running record, and return cause
+// to the caller fresh (never recorded, never recovery_required). It is the
+// primitive's non-recordable-rejection mechanism for rejections the
+// registered replay contract forbids recording (P4-006 fix round ruling G-2;
+// the known=false classification precedent of internal/translations
+// classifyDomainError, extended so the key is not poisoned). Handlers must
+// only use it for rejections that made NO content or revision write — the
+// domain transaction rolls back either way, but the record removal is only
+// honest when nothing partial committed (the rollback guarantees that).
+func AbortWithoutRecord(cause error) error {
+	if cause == nil {
+		cause = errors.New("idempotency: abort without record (nil cause)")
+	}
+	return &abortSignal{cause: cause}
+}
+
 // newError builds one contract error.
 func newError(status int, code string, retryAfterSeconds int, err error) error {
 	return &Error{Status: status, Code: code, RetryAfterSeconds: retryAfterSeconds, Err: err}

@@ -2,8 +2,8 @@ package translations
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"strconv"
 
 	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/canonical"
@@ -336,6 +336,18 @@ func (s *Service) PlanPreviousCopy(ctx context.Context, actor Actor, cmd CopyPla
 	if err != nil {
 		return CopyPlan{}, err
 	}
+	return assembleCopyPlan(diff, namespaceRevisions), nil
+}
+
+// assembleCopyPlan builds the CopyPlan artifact from one computed diff and
+// the per-namespace revisions read in the SAME snapshot (the single source of
+// truth for the plan assembly — PlanPreviousCopy and the in-transaction
+// planPreviousCopyOn both delegate here so the artifact cannot diverge
+// between the outside-transaction and inside-transaction paths). Every field
+// derives from the diff or the namespace-revision map: StructureRevision is
+// the diff's target vector structure revision (the same application structure
+// revision readDiffSnapshotOn recorded).
+func assembleCopyPlan(diff EnvironmentDiff, namespaceRevisions map[string]string) CopyPlan {
 	return CopyPlan{
 		Application:       diff.Application,
 		SourceEnvironment: diff.SourceEnvironment,
@@ -355,7 +367,7 @@ func (s *Service) PlanPreviousCopy(ctx context.Context, actor Actor, cmd CopyPla
 		ChangeSetHash:             diff.ChangeSetHash,
 		SourceVector:              diff.SourceVector,
 		TargetVector:              diff.TargetVector,
-		StructureRevision:         strconv.FormatInt(read.structureRevision, 10),
+		StructureRevision:         diff.TargetVector.StructureRevision,
 		NamespaceContentRevisions: namespaceRevisions,
 		// P4-004 fix round ruling m5: the per-value revision maps join the
 		// artifact from the SAME snapshot the diff rows came from, so P4-006
@@ -363,5 +375,43 @@ func (s *Service) PlanPreviousCopy(ctx context.Context, actor Actor, cmd CopyPla
 		// without a second snapshot read.
 		SourceValueRevisions: diff.SourceValueRevisions,
 		TargetValueRevisions: diff.TargetValueRevisions,
-	}, nil
+	}
+}
+
+// planPreviousCopyOn assembles one CopyPlan with EVERY read through the
+// caller's transaction (P4-006 fix round ruling G-1, recorded in ADR-0055):
+// the in-snapshot DFF-003 predecessor enforcement, the shared diff read set,
+// and the set-based per-namespace revisions all join the SAME transaction,
+// and the O(K×L) computation runs on the already-read rows. It is the
+// in-transaction variant of PlanPreviousCopy for the rare monotonic-edge
+// paths that must produce a plan inside an already-open write transaction
+// (the copy-preview stale-basis handler's monotonic edge, where every
+// database access must go through the provided tx — the SQLite
+// MaxOpenConns(1) self-deadlock rule). The per-value revision maps ARE built
+// (computeDiffFromSnapshot): the preview path renders the registered
+// per-value revision wire fields from the plan.
+func (s *Service) planPreviousCopyOn(ctx context.Context, tx *sql.Tx, application domain.Application, cmd CopyPlanCommand) (CopyPlan, error) {
+	source, err := s.resolveCopyPredecessorOn(ctx, tx, application, cmd)
+	if err != nil {
+		return CopyPlan{}, err
+	}
+	diffCmd := DiffCommand{
+		ApplicationSlug:       cmd.ApplicationSlug,
+		SourceEnvironmentSlug: source,
+		TargetEnvironmentSlug: cmd.TargetEnvironmentSlug,
+	}
+	read, err := s.readDiffSnapshotOn(ctx, tx, application, diffCmd)
+	if err != nil {
+		return CopyPlan{}, err
+	}
+	namespaceRevisions, err := s.namespaceContentRevisionsOn(ctx, tx, application.ID, cmd.TargetEnvironmentSlug, read.namespaces)
+	if err != nil {
+		status, code, _ := classifyDomainError(err)
+		return CopyPlan{}, newError(status, code, err)
+	}
+	diff, err := computeDiffFromSnapshot(ctx, application, diffCmd, read)
+	if err != nil {
+		return CopyPlan{}, err
+	}
+	return assembleCopyPlan(diff, namespaceRevisions), nil
 }

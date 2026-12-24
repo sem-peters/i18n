@@ -239,7 +239,28 @@ func (s *Service) readDiffSnapshotOn(ctx context.Context, tx *sql.Tx, applicatio
 // output on both backends for identical inputs. R-O (SEC-004): it honors
 // context cancellation so a canceled request aborts the O(K×L) computation
 // early.
+//
+// It builds the per-value revision maps (R-G) — the preview and presentation
+// paths render the registered DiffValueChange sourceValueRevision /
+// targetValueRevision wire fields from them. The copy APPLY path uses
+// computeDiffFromSnapshotWithoutValueRevisions instead: nothing on that path
+// reads the maps (receiptBindingFromDiff and computeChangeSetHash bind only
+// counts/vectors/hash/scopes), so building them there would be pure O(cells)
+// waste (P4-006 fix round perf minor, recorded in ADR-0055).
 func computeDiffFromSnapshot(ctx context.Context, application domain.Application, cmd DiffCommand, read diffSnapshotRead) (EnvironmentDiff, error) {
+	return computeDiffFromSnapshotImpl(ctx, application, cmd, read, true)
+}
+
+// computeDiffFromSnapshotWithoutValueRevisions is the copy-apply compute
+// phase: identical to computeDiffFromSnapshot except the per-value revision
+// maps are NOT built (the apply path never reads them — see
+// computeDiffFromSnapshot). The change-set hash is byte-identical either way:
+// computeChangeSetHash encodes only the taxonomy, never the maps.
+func computeDiffFromSnapshotWithoutValueRevisions(ctx context.Context, application domain.Application, cmd DiffCommand, read diffSnapshotRead) (EnvironmentDiff, error) {
+	return computeDiffFromSnapshotImpl(ctx, application, cmd, read, false)
+}
+
+func computeDiffFromSnapshotImpl(ctx context.Context, application domain.Application, cmd DiffCommand, read diffSnapshotRead, withValueRevisions bool) (EnvironmentDiff, error) {
 	if err := ctx.Err(); err != nil {
 		return EnvironmentDiff{}, err
 	}
@@ -275,9 +296,12 @@ func computeDiffFromSnapshot(ctx context.Context, application domain.Application
 	// R-G: thread the per-value revisions of every present cell into the
 	// diff so the wire emission can render the registered DiffValueChange
 	// sourceValueRevision/targetValueRevision fields honestly (null when the
-	// side is missing).
-	diff.SourceValueRevisions = valueRevisionMap(read.sourceValues)
-	diff.TargetValueRevisions = valueRevisionMap(read.targetValues)
+	// side is missing). Opt-in per caller (withValueRevisions): the copy
+	// apply path opts out — nothing there reads the maps.
+	if withValueRevisions {
+		diff.SourceValueRevisions = valueRevisionMap(read.sourceValues)
+		diff.TargetValueRevisions = valueRevisionMap(read.targetValues)
+	}
 	changeSetHash, err := computeChangeSetHash(ctx, diff)
 	if err != nil {
 		return EnvironmentDiff{}, newError(500, CodeInternalError, fmt.Errorf("compute change-set hash: %w", err))

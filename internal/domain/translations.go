@@ -2243,14 +2243,15 @@ type MirrorChangeSet struct {
 
 // MirrorApplyResult summarizes one committed staged mirror apply.
 type MirrorApplyResult struct {
-	KeysCreated   int
-	KeysDeleted   int
-	ValuesCreated int
+	KeysCreated    int
+	KeysDeleted    int
+	ValuesCreated  int
 	ValuesModified int
-	ValuesDeleted int
+	ValuesDeleted  int
 	// ChangedNamespaces is the ASCII-sorted set of namespaces whose content
-	// changed; the caller advances their per-namespace content revisions once
-	// on the actual-change path.
+	// changed; ApplyMirrorTx advances their per-namespace content revisions
+	// itself, as its last statements on the actual-change path (the caller
+	// must not advance them again).
 	ChangedNamespaces []string
 	// Changed reports whether any content row changed. A no-op mirror (the
 	// source already equals the target) changes nothing and advances no
@@ -2262,12 +2263,14 @@ type MirrorApplyResult struct {
 // MirrorChangeSetFromDiff classifies one recomputed directional diff
 // (source → target, the direction that makes the target match the source)
 // into the staged MirrorChangeSet (P4-006, DFF-006). It is PURE: no SQL, no
-// store state — the diff and the target's stored value rows were read through
-// the caller's transaction under the application revision-row lock, so the
+// store state — the diff and the target's stored value rows come from ONE
+// coherent snapshot read (the copy apply's phase-B read-only snapshot, whose
+// bound revisions the apply transaction re-verifies under the application
+// revision-row lock before executing the staged writes — ADR-0055), so the
 // classification describes one coherent database state.
 //
 // targetValues are the target environment's stored value rows from the SAME
-// in-transaction read the diff was computed from; they supply the per-value
+// snapshot read the diff was computed from; they supply the per-value
 // versions (modified cells increment the stored version by exactly one,
 // DOM-011) and the preserved created_at timestamps. now stamps the new and
 // rewritten rows.
@@ -2389,11 +2392,11 @@ func (m MirrorChangeSet) Changed() bool {
 // lock (lockApplicationRevisionRowTx as its first statement) and MUST have
 // computed the change set from reads through the SAME transaction — the lock
 // serializes concurrent domain mutators on the application, so the staged
-// writes describe exactly the state the caller validated. The caller advances
-// the environment and per-namespace content revisions once on the
-// actual-change path (ApplyMirrorTx performs those advances itself, as the
-// last statements, matching the BulkUpsert discipline); a no-op change set
-// advances nothing.
+// writes describe exactly the state the caller validated. ApplyMirrorTx
+// performs the environment and per-namespace content-revision advances
+// ITSELF, as its last statements on the actual-change path (matching the
+// BulkUpsert discipline) — the caller must NOT advance them again; a no-op
+// change set advances nothing.
 func (s *TranslationStore) ApplyMirrorTx(ctx context.Context, tx DBTX, applicationID, targetEnvironment string, mirror MirrorChangeSet, now time.Time) (MirrorApplyResult, error) {
 	if err := ValidateSlug(targetEnvironment); err != nil {
 		return MirrorApplyResult{}, fmt.Errorf("apply mirror environment: %w", err)

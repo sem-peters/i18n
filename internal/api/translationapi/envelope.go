@@ -160,6 +160,14 @@ const (
 	// ruling m6; wire code revision_conflict — the registered code, with a
 	// copy-specific fixed message naming the recovery).
 	messageCopyPredecessorChanged = "the environment order changed since this review began; restart the copy review with a fresh preview"
+	// messageCopySnapshotChanged is the fixed client-facing text for a
+	// stale copy-preview basis (P4-006 fix round ruling ux-1, recorded in
+	// ADR-0055; wire code revision_conflict): the declared review basis or
+	// a bound revision no longer matches the planned copy state. Unlike the
+	// diff-specific message, it names the truthful recovery for a FIRST-page
+	// copy preview, where no page was ever issued — request a fresh copy
+	// preview.
+	messageCopySnapshotChanged = "the copy snapshot changed since this preview was issued; request a fresh copy preview"
 )
 
 // databaseUnavailableRetryAfterSeconds is the conservative Retry-After hint
@@ -518,6 +526,15 @@ func mapServiceCode(code string) contractError {
 		// code is added (ADR-0054). The fixed message names the copy-specific
 		// recovery: restart the copy review with a fresh preview.
 		return contractError{Status: http.StatusConflict, Code: CodeRevisionConflict, Message: messageCopyPredecessorChanged}
+	case translations.CodeCopySnapshotChanged:
+		// P4-006 fix round ruling ux-1: a copy preview whose declared basis
+		// or bound revisions no longer match the planned copy state maps
+		// onto the ALREADY-REGISTERED revision_conflict code (409); no new
+		// contract code is added (ADR-0055). The fixed message names the
+		// copy-specific recovery — request a fresh copy preview — which is
+		// truthful even on a first page where no page was ever issued (the
+		// diff-specific message is not).
+		return contractError{Status: http.StatusConflict, Code: CodeRevisionConflict, Message: messageCopySnapshotChanged}
 	case translations.CodeInternalError:
 		return contractError{Status: http.StatusInternalServerError, Code: CodeInternalError, Message: messageInternalError}
 	case CodeInvalidReceipt:

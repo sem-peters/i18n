@@ -148,7 +148,7 @@ func strictDecodeCopyApplyRequest(raw []byte) (copyApplyBody, bool) {
 			}
 		case "changeSetHash":
 			text, ok := field.(string)
-			if !ok || !sha256WireShape(text) {
+			if !ok || !canonical.ValidSha256Digest(text) {
 				return copyApplyBody{}, false
 			}
 			body.changeSetHash = text
@@ -163,20 +163,6 @@ func strictDecodeCopyApplyRequest(raw []byte) (copyApplyBody, bool) {
 		return copyApplyBody{}, false
 	}
 	return body, true
-}
-
-// sha256WireShape reports whether value carries the common-v1 sha256 shape
-// ("sha256:" plus 64 lowercase hex characters).
-func sha256WireShape(value string) bool {
-	if len(value) != len("sha256:")+64 || value[:7] != "sha256:" {
-		return false
-	}
-	for _, c := range value[7:] {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // resolveAndAuthorizeCopyTarget resolves the application and authorizes the
@@ -290,6 +276,26 @@ func (h *Handler) handleCopyPreviousPreview(w http.ResponseWriter, r *http.Reque
 	if domain.ValidateSlug(appSlug) != nil || domain.ValidateSlug(targetSlug) != nil {
 		h.writeValidationError(w)
 		return
+	}
+	// R-N: cursor validation BEFORE authorization — a malformed or foreign
+	// cursor answers 400 for every caller, never a grant-dependent 403/404
+	// (P4-006 fix round coherence minor R-N, recorded in ADR-0055; every
+	// other cursor-accepting route validates the shared format pre-gate).
+	// The copy route's source is SERVER-resolved, so only the shape form
+	// runs here (kind/application/target/order/namespace + the receipt-family
+	// rules — all pure functions of the cursor and the public query); the
+	// service's full ValidateDiffCursor re-checks the source equality once
+	// the predecessor is resolved.
+	if cursor != "" {
+		shapeCmd := translations.DiffCommand{
+			ApplicationSlug:       appSlug,
+			TargetEnvironmentSlug: targetSlug,
+			Order:                 order,
+		}
+		if err := translations.ValidateDiffCursorShape(cursor, translations.DiffKindValues, shapeCmd, r.Header.Get("X-I18N-Receipt")); err != nil {
+			h.writeValidationError(w)
+			return
+		}
 	}
 	_, actor, ctx, ok := h.resolveAndAuthorizeCopyTarget(w, r, appSlug, targetSlug)
 	if !ok {

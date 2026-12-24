@@ -950,7 +950,16 @@ func (h *Handler) parseReviewQuery(w http.ResponseWriter, r *http.Request, paged
 }
 
 // reviewRequestCommand assembles the service command of one receipt-bound
-// review request, carrying the REQUIRED X-I18N-Receipt capability (R-F).
+// review request, carrying the REQUIRED X-I18N-Receipt capability (R-F). The
+// Operation is set EXPLICITLY to the route family's expected receipt-bound
+// operation (P4-006 fix round ruling G-4, recorded in ADR-0055): the
+// diffs:preview review routes expect previewDiff-bound receipts, so the
+// read-only Check binding is built with previewDiff and a receipt bound to
+// any other operation fails 409 receipt_stale. No copy route calls these
+// review presentations — copy-preview continuations validate through the
+// copy flow's own checkCopyReviewReceiptForCursor against the plan binding
+// (applyPreviousCopy by construction) — so previewDiff is the only value
+// this route family ever passes.
 func reviewRequestCommand(cmd translations.DiffCommand, cursor string, limit int, r *http.Request) translations.PreviewReviewCommand {
 	return translations.PreviewReviewCommand{
 		ApplicationSlug:       cmd.ApplicationSlug,
@@ -961,6 +970,7 @@ func reviewRequestCommand(cmd translations.DiffCommand, cursor string, limit int
 		Limit:                 limit,
 		Cursor:                cursor,
 		ReceiptToken:          r.Header.Get("X-I18N-Receipt"),
+		Operation:             receipts.OperationPreviewDiff,
 	}
 }
 

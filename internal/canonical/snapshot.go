@@ -20,6 +20,16 @@ var (
 	sha256Pattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
+// ValidSha256Digest reports whether value carries the common-v1 sha256 wire
+// shape ("sha256:" plus exactly 64 lowercase hex characters). It is the single
+// shared shape check for every layer that validates a sha256 wire value
+// (service and HTTP layers alike — P4-006 fix round ruling quality-5, recorded
+// in ADR-0055: the duplicated per-layer validators were unified here so a
+// future tightening cannot diverge between layers).
+func ValidSha256Digest(value string) bool {
+	return sha256Pattern.MatchString(value)
+}
+
 // Value distinguishes an absent map property, an explicit null (Present=false),
 // and a present string including "" (Present=true, Text="").
 type Value struct {

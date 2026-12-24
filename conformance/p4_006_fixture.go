@@ -3,6 +3,7 @@ package conformance
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"testing"
 
 	"github.com/sempeters/i18n/internal/api/translationapi"
@@ -27,15 +28,20 @@ import (
 // composition root wires (cmd/server/api.go, ADR-0055).
 
 // p4_006Hooks carries the deterministic test instrumentation the P4-006
-// service exposes (recorded in ADR-0055): the before-tx hook fires after the
-// copy apply's pre-execution authorization and before the idempotency DoTx
-// (a case commits a revocation, reorder, or concurrent edit inside that
-// window — barrier-synchronized, no wall-clock), and the after-writes hook
-// fires inside the apply transaction after the staged mirror writes and
-// before the outbox append (mid-apply failure injection). Nil disables each.
+// service exposes (recorded in ADR-0055 §15): the before-tx hook fires after
+// the copy apply's pre-execution authorization and phase-A/B planning and
+// before the idempotency DoTx (a case commits a revocation, reorder, or
+// concurrent edit inside that window — barrier-synchronized, no wall-clock),
+// the after-snapshot-read hook fires after the apply's phase-B snapshot read
+// transaction commits and before the O(K×L) computation (a case commits a
+// concurrent edit inside the compute window — the G-1 soundness proving
+// case), and the after-writes hook fires inside the apply transaction after
+// the staged mirror writes and before the outbox append (mid-apply failure
+// injection). Nil disables each.
 type p4_006Hooks struct {
-	beforeTx    func(ctx context.Context)
-	afterWrites func(ctx context.Context) error
+	beforeTx          func(ctx context.Context)
+	afterSnapshotRead func(ctx context.Context)
+	afterWrites       func(ctx context.Context) error
 }
 
 // p4_006Fixture bundles the full P4-006 stack over one leg database.
@@ -111,8 +117,9 @@ func newP4_006Fixture(t *testing.T, ctx *Context, hooks p4_006Hooks) *p4_006Fixt
 		Outbox:       outboxAppender,
 		Clock:        ctx.Clock.Now,
 
-		CopyApplyBeforeTxHook:    hooks.beforeTx,
-		CopyApplyAfterWritesHook: hooks.afterWrites,
+		CopyApplyBeforeTxHook:          hooks.beforeTx,
+		CopyApplyAfterSnapshotReadHook: hooks.afterSnapshotRead,
+		CopyApplyAfterWritesHook:       hooks.afterWrites,
 	})
 	if err != nil {
 		t.Fatalf("NewService(translations): %v", err)
@@ -241,15 +248,21 @@ func (f *p4_006Fixture) copyApplyErr(actor translations.Actor, cmd translations.
 }
 
 // p4_006ContentSnapshot captures the content-row counts, outbox/receipt row
-// counts, and environment content revisions that a rejected apply must leave
-// untouched (zero row deltas).
+// counts, environment content revisions, and the per-namespace content
+// revisions that a rejected apply must leave untouched (zero row deltas). The
+// namespace-revision map (fix round tests-2 minor, ADR-0055) closes the gap
+// where a rejected apply could advance per-namespace revision rows
+// (advanceNamespaceContentRevisionsTx) while leaving every counted table
+// untouched — the map keys are "environment/namespace" and the values are the
+// content revisions, so any advance is caught.
 type p4_006ContentSnapshot struct {
-	keys         int
-	values       int
-	events       int
-	receipts     int
-	devRevision  int64
-	prodRevision int64
+	keys               int
+	values             int
+	events             int
+	receipts           int
+	devRevision        int64
+	prodRevision       int64
+	namespaceRevisions map[string]int64
 }
 
 // snapshotContent captures the zero-row-delta snapshot over the leg database.
@@ -270,15 +283,37 @@ func (f *p4_006Fixture) snapshotContent(t *testing.T, ctx *Context, applicationI
 	if err != nil {
 		t.Fatalf("prod revision: %v", err)
 	}
+	// The per-namespace content revisions of BOTH environments (one set-based
+	// read; a scope whose content never changed has no row and is absent from
+	// the map — rows are created lazily on the first actual change).
+	snap.namespaceRevisions = map[string]int64{}
+	rows, err := ctx.DB.QueryContext(bg, ctx.Backend.Rebind(
+		"SELECT environment_slug, namespace_slug, content_revision FROM translation_namespace_revisions WHERE application_id = ?"),
+		applicationID)
+	if err != nil {
+		t.Fatalf("read namespace revisions: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var env, ns string
+		var revision int64
+		if err := rows.Scan(&env, &ns, &revision); err != nil {
+			t.Fatalf("scan namespace revision: %v", err)
+		}
+		snap.namespaceRevisions[env+"/"+ns] = revision
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read namespace revisions: %v", err)
+	}
 	return snap
 }
 
 // requireUnchanged asserts a rejected apply left every content row, revision,
-// outbox event, and receipt row untouched.
+// namespace revision, outbox event, and receipt row untouched.
 func (f *p4_006Fixture) requireUnchanged(t *testing.T, ctx *Context, applicationID string, before p4_006ContentSnapshot) {
 	t.Helper()
 	after := f.snapshotContent(t, ctx, applicationID)
-	if after != before {
+	if !reflect.DeepEqual(after, before) {
 		t.Fatalf("content state changed by a rejected apply: before %+v after %+v", before, after)
 	}
 }

@@ -112,7 +112,17 @@ const (
 	// ALREADY-REGISTERED contract code revision_conflict (409); no new
 	// contract code is added.
 	CodeCopyPredecessorChanged = "copy_predecessor_changed"
-	CodeInternalError          = "internal_error"
+	// CodeCopySnapshotChanged is the P4-006 copy-preview staleness
+	// rejection (fix round ruling ux-1, recorded in ADR-0055): the declared
+	// review basis or a bound revision no longer matches the planned copy
+	// state, so the truthful recovery is a FRESH COPY PREVIEW — the
+	// copy-specific counterpart of CodeDiffSnapshotChanged, whose
+	// diff-specific fixed client message ("restart the review from the
+	// first page") is wrong for a first-page copy preview where no page was
+	// ever issued. The HTTP layer maps it onto the ALREADY-REGISTERED
+	// contract code revision_conflict (409); no new contract code is added.
+	CodeCopySnapshotChanged = "copy_snapshot_changed"
+	CodeInternalError       = "internal_error"
 )
 
 // Error is one service-level failure: an HTTP status mapping, a stable
@@ -190,7 +200,7 @@ type Service struct {
 	// tears. Nil in production.
 	copyPlanAfterOrderReadHook func(ctx context.Context)
 	// copyApplyAfterWritesHook is test instrumentation (P4-006, recorded in
-	// ADR-0055): it fires INSIDE the copy-apply transaction, after the staged
+	// ADR-0055 §15): it fires INSIDE the copy-apply transaction, after the staged
 	// set-based mirror writes and before the outbox append, so a test can
 	// inject a mid-apply failure deterministically (barrier-synchronized, no
 	// wall-clock pacing) and prove the rollback leaves no partial mirror and
@@ -198,12 +208,21 @@ type Service struct {
 	// error return aborts the apply. Nil in production.
 	copyApplyAfterWritesHook func(ctx context.Context) error
 	// copyApplyBeforeTxHook is test instrumentation (P4-006, recorded in
-	// ADR-0055): it fires after the copy apply's pre-execution authorization
-	// and before the idempotency DoTx, so a test can commit a grant
-	// revocation or environment reorder in that window deterministically and
-	// prove the in-transaction revalidation (coordinator pins 3 and 5) fails
-	// the apply closed. Nil in production.
+	// ADR-0055 §15): it fires after the copy apply's pre-execution
+	// authorization and phase-A/B planning and before the idempotency DoTx,
+	// so a test can commit a grant revocation or environment reorder in that
+	// window deterministically and prove the in-transaction revalidation
+	// (coordinator pins 3 and 5) fails the apply closed. Nil in production.
 	copyApplyBeforeTxHook func(ctx context.Context)
+	// copyApplyAfterSnapshotReadHook is test instrumentation (P4-006 fix
+	// round ruling G-1, recorded in ADR-0055 §15): it fires after the copy
+	// apply's phase-B snapshot read transaction commits and before the
+	// O(K×L) diff computation, so a test can commit a concurrent content
+	// edit inside that compute window deterministically
+	// (barrier-synchronized, no wall-clock pacing) and prove the phase-C
+	// bound-revision revalidation catches it (recorded 409, zero writes) —
+	// never a torn or lost write. Nil in production.
+	copyApplyAfterSnapshotReadHook func(ctx context.Context)
 	// outbox is the P4-005 generic transactional outbox appender (RT-003).
 	// Nil means the outbox is not configured; the copy-apply flow fails
 	// closed with a coded internal error when it is absent (the
@@ -285,11 +304,15 @@ type Config struct {
 	// production.
 	CopyPlanAfterOrderReadHook func(ctx context.Context)
 	// CopyApplyAfterWritesHook is test instrumentation (P4-006, recorded in
-	// ADR-0055) — see the Service field. Nil in production.
+	// ADR-0055 §15) — see the Service field. Nil in production.
 	CopyApplyAfterWritesHook func(ctx context.Context) error
 	// CopyApplyBeforeTxHook is test instrumentation (P4-006, recorded in
-	// ADR-0055) — see the Service field. Nil in production.
+	// ADR-0055 §15) — see the Service field. Nil in production.
 	CopyApplyBeforeTxHook func(ctx context.Context)
+	// CopyApplyAfterSnapshotReadHook is test instrumentation (P4-006 fix
+	// round ruling G-1, recorded in ADR-0055 §15) — see the Service field.
+	// Nil in production.
+	CopyApplyAfterSnapshotReadHook func(ctx context.Context)
 	// Outbox is the P4-005 generic transactional outbox appender (RT-003)
 	// the copy-apply flow appends its one environment-replaced event
 	// through, inside the apply transaction (DFF-006). Nil means the outbox
@@ -363,27 +386,28 @@ func NewService(cfg Config) (*Service, error) {
 		bulkUpsertMaxDecodedBytes = domain.MaxBulkUpsertDecodedBytes
 	}
 	return &Service{
-		db:                           cfg.DB,
-		rebind:                       cfg.Rebind,
-		storeOpts:                    cfg.StoreOptions,
-		applications:                 cfg.Applications,
-		languages:                    cfg.Languages,
-		namespaces:                   cfg.Namespaces,
-		environments:                 cfg.Environments,
-		engine:                       cfg.Engine,
-		idem:                         cfg.Idempotency,
-		receipts:                     cfg.Receipts,
-		audit:                        audit,
-		snapshotFiles:                snapshotFiles,
-		bulkUpsertMaxValues:          bulkUpsertMaxValues,
-		bulkUpsertMaxDecodedBytes:    bulkUpsertMaxDecodedBytes,
-		previewAfterSnapshotReadHook: cfg.PreviewAfterSnapshotReadHook,
-		copyPlanAfterOrderReadHook:   cfg.CopyPlanAfterOrderReadHook,
-		copyApplyAfterWritesHook:     cfg.CopyApplyAfterWritesHook,
-		copyApplyBeforeTxHook:        cfg.CopyApplyBeforeTxHook,
-		outbox:                       cfg.Outbox,
-		engineOn:                     cfg.EngineOn,
-		now:                          clockOrReal(cfg.Clock),
+		db:                             cfg.DB,
+		rebind:                         cfg.Rebind,
+		storeOpts:                      cfg.StoreOptions,
+		applications:                   cfg.Applications,
+		languages:                      cfg.Languages,
+		namespaces:                     cfg.Namespaces,
+		environments:                   cfg.Environments,
+		engine:                         cfg.Engine,
+		idem:                           cfg.Idempotency,
+		receipts:                       cfg.Receipts,
+		audit:                          audit,
+		snapshotFiles:                  snapshotFiles,
+		bulkUpsertMaxValues:            bulkUpsertMaxValues,
+		bulkUpsertMaxDecodedBytes:      bulkUpsertMaxDecodedBytes,
+		previewAfterSnapshotReadHook:   cfg.PreviewAfterSnapshotReadHook,
+		copyPlanAfterOrderReadHook:     cfg.CopyPlanAfterOrderReadHook,
+		copyApplyAfterWritesHook:       cfg.CopyApplyAfterWritesHook,
+		copyApplyBeforeTxHook:          cfg.CopyApplyBeforeTxHook,
+		copyApplyAfterSnapshotReadHook: cfg.CopyApplyAfterSnapshotReadHook,
+		outbox:                         cfg.Outbox,
+		engineOn:                       cfg.EngineOn,
+		now:                            clockOrReal(cfg.Clock),
 	}, nil
 }
 

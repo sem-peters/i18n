@@ -560,21 +560,20 @@ func validatePreviewDiffCommand(actor Actor, cmd PreviewDiffCommand) (string, er
 	return operation, nil
 }
 
-// previewRequestIdentity resolves the API-008 identity of one preview
+// previewRequestIdentity resolves the API-008 identity of one DIFF-preview
 // request: the registered preview operationId that scopes the idempotency
-// key, the registered route template hashed into the envelope target, the
-// path parameters, and the registered contentSchema of the request body. A
-// diff review scopes under previewDiff (the diffs:preview route); a copy
-// preview scopes under previewPreviousCopy (the copy-previous:preview route,
-// whose environmentSlug path parameter is the copy target) — the EXACT
-// registered operationIds, route templates, and content schemas (R-D).
-func previewRequestIdentity(cmd PreviewDiffCommand, operation string) (previewOperation, route, contentSchema string, path map[string]string) {
-	path = map[string]string{"applicationSlug": cmd.ApplicationSlug}
-	if operation == receipts.OperationApplyPreviousCopy {
-		return receipts.OperationPreviewPreviousCopy, RouteCopyPreviousPreview, contentSchemaCopyPreviewRequest,
-			map[string]string{"applicationSlug": cmd.ApplicationSlug, "environmentSlug": cmd.TargetEnvironmentSlug}
-	}
-	return receipts.OperationPreviewDiff, RouteDiffPreview, contentSchemaDiffPreviewRequest, path
+// key (previewDiff), the registered route template hashed into the envelope
+// target (the diffs:preview route), the path parameters, and the registered
+// contentSchema of the request body — the EXACT registered values (R-D).
+// The copy-preview identity is deliberately NOT resolved here: the pin-2
+// command gate rejects every non-previewDiff operation in PreviewDiff, and
+// the copy flow builds its own identity in copyPreviewPayloadHash (P4-006
+// fix round spec minor, recorded in ADR-0055 — the former applyPreviousCopy
+// branch was unreachable dead code whose doc comment invited routing copy
+// previews back through PreviewDiff, exactly the hole pin 2 closed).
+func previewRequestIdentity(cmd PreviewDiffCommand) (previewOperation, route, contentSchema string, path map[string]string) {
+	return receipts.OperationPreviewDiff, RouteDiffPreview, contentSchemaDiffPreviewRequest,
+		map[string]string{"applicationSlug": cmd.ApplicationSlug}
 }
 
 // previewPayloadHash builds the canonical API-008 payload hash of one preview
@@ -970,7 +969,7 @@ func (s *Service) PreviewDiff(ctx context.Context, actor Actor, cmd PreviewDiffC
 	}
 
 	applicationScope := "application:" + application.Slug
-	previewOperation, route, contentSchema, path := previewRequestIdentity(cmd, operation)
+	previewOperation, route, contentSchema, path := previewRequestIdentity(cmd)
 	payloadHash, err := previewPayloadHash(cmd, previewOperation, route, contentSchema, path, applicationScope)
 	if err != nil {
 		// The envelope is built from server-defined operation / route

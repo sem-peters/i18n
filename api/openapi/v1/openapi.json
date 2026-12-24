@@ -1710,6 +1710,25 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "name": "X-I18N-Receipt",
+            "in": "header",
+            "required": false,
+            "description": "Conditionally REQUIRED: when the cursor query parameter continues a copy-review session, the X-I18N-Receipt capability that issued the cursor must be presented; it is validated read-only against the fresh plan binding (bound operation applyPreviousCopy — the APPLY operation the copy preview authorizes) and hashed into the API-008 envelope under receipt. First-page requests (no cursor) must not present it. Receipt validity is fixed at 900 seconds; an idempotent replay never returns the raw token (receiptRedacted).",
+            "schema": {
+              "type": "string",
+              "pattern": "^r1_[A-Za-z0-9_-]{43}$"
+            }
           }
         ],
         "requestBody": {

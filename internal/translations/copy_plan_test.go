@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -833,15 +834,35 @@ func TestPlanPreviousCopyConcurrentReorderNeverTears(t *testing.T) {
 // — inside or outside a transaction — through exactly one Prepare call (the
 // same seam internal/api/translationapi/export_statement_count_test.go and
 // internal/receipts/roundc_test.go use). inTx counts only statements prepared
-// while the connection is inside a transaction.
+// while the connection is inside a transaction. inTxContentSelects counts the
+// in-transaction SELECTs over the O(K×L) content tables (translation_keys,
+// translation_values) — the P4-006 apply statement-count pin (ruling G-1)
+// asserts this stays ZERO: the apply's write transaction must re-read only
+// the bound revisions (set-based, O(namespaces)), never the content rows.
 type copyPlanStatementCounter struct {
-	total atomic.Int64
-	inTx  atomic.Int64
+	total             atomic.Int64
+	inTx              atomic.Int64
+	inTxContentSelect atomic.Int64
 }
 
 func (c *copyPlanStatementCounter) reset() {
 	c.total.Store(0)
 	c.inTx.Store(0)
+	c.inTxContentSelect.Store(0)
+}
+
+// isContentTableSelect reports whether one prepared statement is a SELECT
+// over the O(K×L) content tables (translation_keys / translation_values).
+// Write statements (INSERT/UPDATE/DELETE — including the chunked mirror
+// writes whose VALUES-subquery shape contains the word SELECT) are not
+// counted: the pin targets reads, and the set-based writes are constant in
+// the row count by construction.
+func isContentTableSelect(query string) bool {
+	trimmed := strings.ToUpper(strings.TrimSpace(query))
+	if !strings.HasPrefix(trimmed, "SELECT") {
+		return false
+	}
+	return strings.Contains(trimmed, "TRANSLATION_KEYS") || strings.Contains(trimmed, "TRANSLATION_VALUES")
 }
 
 type copyPlanCountingDriver struct {
@@ -867,6 +888,9 @@ func (c *copyPlanCountingConn) Prepare(query string) (driver.Stmt, error) {
 	c.counter.total.Add(1)
 	if c.inTx.Load() {
 		c.counter.inTx.Add(1)
+		if isContentTableSelect(query) {
+			c.counter.inTxContentSelect.Add(1)
+		}
 	}
 	return c.inner.Prepare(query)
 }

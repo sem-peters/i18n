@@ -463,8 +463,11 @@ func atomicCopyAuthorizationRevocationBetweenPreviewAndApply(t *testing.T, ctx *
 	// (b) The in-transaction revalidation (pin 5): the grant is restored,
 	// then revoked INSIDE the window between the pre-primitive check and the
 	// apply transaction via the before-tx hook — the in-tx cache-less engine
-	// reads the fresh revoked state through the tx and fails the apply closed
-	// with a recorded 403 and zero writes.
+	// reads the fresh revoked state through the tx and the apply ABORTS
+	// WITHOUT RECORDING (fix round ruling G-2, ADR-0055): a FRESH 403 error,
+	// zero writes, and NO durable idempotency record — the registered replay
+	// contract forbids recording 403 (recordableStatuses excludes it;
+	// freshStructuredErrorOnlyCodes includes permission_denied).
 	fixture.grantEnvironmentCopyScope(t, application.ID, user.ID)
 	revoked := false
 	hookFixture := newP4_006Fixture(t, ctx, p4_006Hooks{
@@ -480,18 +483,53 @@ func atomicCopyAuthorizationRevocationBetweenPreviewAndApply(t *testing.T, ctx *
 	})
 	preview2 := hookFixture.copyPreview(t, ctx, actor, "acme", "prod")
 	before = hookFixture.snapshotContent(t, ctx, application.ID)
+	recordsBefore = countRows(t, ctx, "idempotency_records")
 	cmd2, body2 := copyApplyBody(t, preview2)
-	result2 := hookFixture.copyApply(t, ctx, actor, "acme", "prod", preview2.Receipt.Token, cmd2, body2)
-	if result2.Status != 403 || result2.Code == "" {
-		t.Fatalf("in-tx revoked apply status = %d code %q, want a recorded 403", result2.Status, result2.Code)
-	}
+	cmd2.ApplicationSlug = "acme"
+	cmd2.TargetEnvironmentSlug = "prod"
+	cmd2.ReceiptToken = preview2.Receipt.Token
+	cmd2.Body = body2
+	cmd2.IdempotencyKey = ctx.NextULID().String()
+	// The in-tx revoked apply: a FRESH 403 error — not a recorded outcome —
+	// with zero writes and no durable record.
+	err = hookFixture.copyApplyErr(actor, cmd2)
+	requireServiceError(t, err, 403, translations.CodePermissionDenied, "in-tx revoked apply")
 	if !revoked {
 		t.Fatal("the before-tx hook never fired — the in-tx revalidation window was not exercised")
 	}
 	hookFixture.requireUnchanged(t, ctx, application.ID, before)
+	if got := countRows(t, ctx, "idempotency_records"); got != recordsBefore {
+		t.Fatalf("idempotency records = %d, want %d (the aborted in-tx denial left no durable record)", got, recordsBefore)
+	}
 
-	// (c) Positive control: with the grant restored, the same apply succeeds.
+	// Same-key retry while still revoked: a FRESH 403 again — the
+	// pre-primitive gate denies before the primitive, nothing is recorded,
+	// and nothing replays.
+	err = hookFixture.copyApplyErr(actor, cmd2)
+	requireServiceError(t, err, 403, translations.CodePermissionDenied, "revoked same-key retry")
+	hookFixture.requireUnchanged(t, ctx, application.ID, before)
+	if got := countRows(t, ctx, "idempotency_records"); got != recordsBefore {
+		t.Fatalf("idempotency records after the revoked retry = %d, want %d (still unrecorded)", got, recordsBefore)
+	}
+
+	// Same-key retry after re-grant: a FRESH EXECUTION — not a replayed 403.
+	// The aborted attempt left no durable record, so the retry re-elects and
+	// executes; the outbox event count is the execution counter.
 	fixture.grantEnvironmentCopyScope(t, application.ID, user.ID)
+	eventsBefore := countRows(t, ctx, "outbox_events")
+	result2, err := hookFixture.service.ApplyPreviousCopy(bg, actor, cmd2)
+	if err != nil {
+		t.Fatalf("re-granted same-key retry: %v", err)
+	}
+	if result2.Status != 200 || result2.Replayed {
+		t.Fatalf("re-granted same-key retry status = %d replayed = %v, want a fresh 200 execution (not a replayed 403)", result2.Status, result2.Replayed)
+	}
+	if got := countRows(t, ctx, "outbox_events"); got != eventsBefore+1 {
+		t.Fatalf("outbox events after the re-granted retry = %d, want %d (exactly one fresh execution)", got, eventsBefore+1)
+	}
+
+	// (c) Positive control: with the grant in place (restored by case (b)'s
+	// re-grant), a fresh apply succeeds.
 	preview3 := fixture.copyPreview(t, ctx, actor, "acme", "prod")
 	cmd3, body3 := copyApplyBody(t, preview3)
 	result3 := fixture.copyApply(t, ctx, actor, "acme", "prod", preview3.Receipt.Token, cmd3, body3)
@@ -502,10 +540,12 @@ func atomicCopyAuthorizationRevocationBetweenPreviewAndApply(t *testing.T, ctx *
 
 // atomicCopyConcurrentEditInvalidatesApply proves the concurrent-edit
 // invalidation on both backends, barrier-synchronized with no wall-clock
-// pacing: a second goroutine commits a REAL domain edit inside the window
-// between the apply's pre-execution checks and its transaction (released by
-// the before-tx hook and awaited by it), and the in-transaction
-// revalidation fails the apply closed with zero writes.
+// pacing: a second goroutine commits a REAL domain edit inside the apply's
+// phase-B COMPUTE window (released by the after-snapshot-read hook, which
+// fires after the snapshot read transaction commits and before the O(K×L)
+// computation, and awaited by it), and the phase-C bound-revision
+// revalidation fails the apply closed with zero writes — the G-1 soundness
+// homework case: NEVER a torn or lost write.
 func atomicCopyConcurrentEditInvalidatesApply(t *testing.T, ctx *Context) {
 	bg := context.Background()
 	proceed := make(chan struct{})
@@ -514,7 +554,7 @@ func atomicCopyConcurrentEditInvalidatesApply(t *testing.T, ctx *Context) {
 	hookFired := false
 
 	fixture := newP4_006Fixture(t, ctx, p4_006Hooks{
-		beforeTx: func(ctx context.Context) {
+		afterSnapshotRead: func(ctx context.Context) {
 			hookFired = true
 			close(proceed) // release the editor goroutine
 			<-done         // barrier: wait until the edit committed
@@ -527,7 +567,9 @@ func atomicCopyConcurrentEditInvalidatesApply(t *testing.T, ctx *Context) {
 	receiptsBefore := countRows(t, ctx, "receipt_records")
 
 	// The editor goroutine commits a real concurrent target edit the moment
-	// the apply reaches the before-tx window.
+	// the apply enters its compute window (the phase-B snapshot has already
+	// committed, so the edit lands AFTER the plan's snapshot — exactly the
+	// window the phase-C revalidation exists for).
 	go func() {
 		<-proceed
 		_, editErr = fixture.crud.translations.PutValue(bg, application.ID, "prod", "app", "hello", "en", "Barrier edit")
@@ -540,14 +582,15 @@ func atomicCopyConcurrentEditInvalidatesApply(t *testing.T, ctx *Context) {
 		t.Fatalf("concurrent edit: %v", editErr)
 	}
 	if !hookFired {
-		t.Fatal("the before-tx hook never fired — the concurrent window was not exercised")
+		t.Fatal("the after-snapshot-read hook never fired — the compute window was not exercised")
 	}
-	// The in-tx recompute sees the edit: the reviewed basis no longer
-	// matches, so the apply is a recorded 409 receipt_stale. The ONLY state
-	// change across the whole apply is the editor's own commit: the prod
-	// revision advanced exactly once (the edit's), the target still holds
-	// the editor's text rather than the mirrored source text, and no outbox
-	// event or receipt consumption appeared.
+	// The phase-C revalidation sees the edit (the target content revision
+	// advanced past the plan's bound revision): a recorded 409
+	// receipt_stale. The ONLY state change across the whole apply is the
+	// editor's own commit: the prod revision advanced exactly once (the
+	// edit's), the target still holds the editor's text rather than the
+	// mirrored source text, and no outbox event or receipt consumption
+	// appeared.
 	if result.Status != 409 || result.Code != "receipt_stale" {
 		t.Fatalf("concurrent-edit apply status = %d code %q, want 409 receipt_stale", result.Status, result.Code)
 	}
@@ -627,6 +670,28 @@ func atomicCopySameKeyReplayPayloadMismatchExpiry(t *testing.T, ctx *Context) {
 		t.Errorf("outbox events after replay = %d, want %d (no re-execution)", got, eventsAfterFirst)
 	}
 
+	// Same key, same body bytes, DIFFERENT valid receipt token: 409
+	// idempotency_payload_mismatch (fix round ruling G-5, lesson 9 hash
+	// fidelity). The API-008 payload hash binds the EXACT X-I18N-Receipt wire
+	// value, so a different token under a constant key and constant body must
+	// NOT replay the original 200 — it is a different payload. The second
+	// token comes from a real second preview (a valid capability, not a
+	// forged string), and the outbox event count is the execution counter.
+	preview2 := fixture.copyPreview(t, ctx, actor, "acme", "prod")
+	if preview2.Receipt.Token == preview.Receipt.Token {
+		t.Fatal("second preview issued the same receipt token — the token-variation case would be vacuous")
+	}
+	tokenVaried := cmd
+	tokenVaried.ReceiptToken = preview2.Receipt.Token
+	_, err = fixture.service.ApplyPreviousCopy(bg, actor, tokenVaried)
+	var idemErr *idempotency.Error
+	if !errors.As(err, &idemErr) || idemErr.Status != 409 || idemErr.Code != "idempotency_payload_mismatch" {
+		t.Fatalf("token-varied retry error = %v, want 409 idempotency_payload_mismatch (the exact receipt value is in the payload hash)", err)
+	}
+	if got := countRows(t, ctx, "outbox_events"); got != eventsAfterFirst {
+		t.Errorf("outbox events after the token-varied retry = %d, want %d (no re-execution)", got, eventsAfterFirst)
+	}
+
 	// Same key, different payload: 409 idempotency_payload_mismatch. The
 	// payload hash binds the canonical body BYTES plus the exact receipt
 	// value, so the mismatched retry carries different body bytes.
@@ -652,7 +717,6 @@ func atomicCopySameKeyReplayPayloadMismatchExpiry(t *testing.T, ctx *Context) {
 		PayloadSHA256: mismatchedSHA256,
 	}
 	_, err = fixture.service.ApplyPreviousCopy(bg, actor, mismatched)
-	var idemErr *idempotency.Error
 	if !errors.As(err, &idemErr) || idemErr.Status != 409 || idemErr.Code != "idempotency_payload_mismatch" {
 		t.Fatalf("mismatched retry error = %v, want 409 idempotency_payload_mismatch", err)
 	}

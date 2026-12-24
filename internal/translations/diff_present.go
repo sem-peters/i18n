@@ -343,6 +343,32 @@ func decodeDiffCursor(raw string) (diffCursor, error) {
 // pre-gate validation discloses nothing. The service re-validates
 // identically as defense in depth.
 func ValidateDiffCursor(raw, kind string, cmd DiffCommand, receiptToken string) error {
+	return validateDiffCursor(raw, kind, cmd, receiptToken, true)
+}
+
+// ValidateDiffCursorShape is the pre-authorization gate form of
+// ValidateDiffCursor for route families whose source environment is
+// SERVER-resolved (the P4-006 copy-preview route: the registered wire
+// contract carries no client source selector, so the source half of the
+// query identity cannot be checked before the predecessor pre-resolution,
+// which itself runs after the target authorization to preserve the
+// anti-enumeration ordering of ADR-0054 decision 4). It checks every
+// grant-independent half of the cursor binding — the decode, the
+// presentation kind, the application, the TARGET, the order, the namespace
+// filter, and the receipt-family rules (a receipt-bound cursor must bind the
+// presented X-I18N-Receipt's exact token hash) — and deliberately skips ONLY
+// the source-equality check, which the service's full ValidateDiffCursor
+// re-checks once the predecessor is resolved (P4-006 fix round coherence
+// minor R-N, recorded in ADR-0055: every cursor-accepting route validates
+// the shared cursor format before the authorization gate).
+func ValidateDiffCursorShape(raw, kind string, cmd DiffCommand, receiptToken string) error {
+	return validateDiffCursor(raw, kind, cmd, receiptToken, false)
+}
+
+// validateDiffCursor is the shared implementation; checkSource selects
+// whether the cursor's source environment must equal cmd.SourceEnvironmentSlug
+// (false only for the server-resolved-source pre-gate form).
+func validateDiffCursor(raw, kind string, cmd DiffCommand, receiptToken string, checkSource bool) error {
 	if raw == "" {
 		return nil
 	}
@@ -351,8 +377,9 @@ func ValidateDiffCursor(raw, kind string, cmd DiffCommand, receiptToken string) 
 		return err
 	}
 	if cursor.Kind != kind || cursor.Application != cmd.ApplicationSlug ||
-		cursor.Source != cmd.SourceEnvironmentSlug || cursor.Target != cmd.TargetEnvironmentSlug ||
-		cursor.Order != cmd.Order || cursor.NamespaceFilter != cmd.NamespaceSlug {
+		cursor.Target != cmd.TargetEnvironmentSlug ||
+		cursor.Order != cmd.Order || cursor.NamespaceFilter != cmd.NamespaceSlug ||
+		(checkSource && cursor.Source != cmd.SourceEnvironmentSlug) {
 		return newError(400, CodeInvalidArgument,
 			fmt.Errorf("cursor does not match this diff query (kind/application/source/target/order/namespace mismatch)"))
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -477,7 +478,22 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 		})
 		if err != nil {
 			// The domain transaction rolled back (or its commit outcome is
-			// unknown). Persist recovery_required in an idempotency-only
+			// unknown). A handler abort without recording (P4-006 fix round
+			// ruling G-2) removes the running record so a same-key retry
+			// re-elects and re-executes fresh, and returns the handler's cause
+			// unchanged — never a recorded outcome, never recovery_required.
+			var signal *abortSignal
+			if errors.As(err, &signal) {
+				if derr := s.store.DeleteRunning(ctx, request.Scope, request.KeyText); derr != nil {
+					// Fail closed: if the running record cannot be removed,
+					// fall back to recovery_required rather than leaving a
+					// running record no owner will complete.
+					_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+					return Result{}, errRecoveryRequired(err)
+				}
+				return Result{}, &AbortError{Cause: signal.cause}
+			}
+			// Persist recovery_required in an idempotency-only
 			// transaction; the content changes are gone either way, and the
 			// record is never automatically re-executed.
 			_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
@@ -487,6 +503,14 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 		var err error
 		outcome, err = handler(ctx, nil)
 		if err != nil {
+			var signal *abortSignal
+			if errors.As(err, &signal) {
+				if derr := s.store.DeleteRunning(ctx, request.Scope, request.KeyText); derr != nil {
+					_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+					return Result{}, errRecoveryRequired(err)
+				}
+				return Result{}, &AbortError{Cause: signal.cause}
+			}
 			_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
 			return Result{}, errRecoveryRequired(err)
 		}

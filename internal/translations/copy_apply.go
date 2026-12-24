@@ -41,44 +41,69 @@ import (
 //
 // # Copy apply (coordinator pins 3 and 5, DFF-004/DFF-005/DFF-006)
 //
-// ApplyPreviousCopy runs the whole first-time apply in ONE transaction inside
-// the API-008 DoTx handler, in this order:
+// ApplyPreviousCopy runs the first-time apply in the R-A three-phase
+// structure (P4-006 fix round ruling G-1, recorded in ADR-0055 — the same
+// pattern the P4-003 preview flow uses):
 //
-//  1. lockApplicationRevisionRowTx FIRST (the domain mutator convention) —
-//     every later read describes one coherent state on both backends;
-//  2. re-resolve the immediate predecessor IN-SNAPSHOT through tx (pin 3 —
-//     the backstop that fails closed under a concurrent reorder even if a
-//     receipt was wrongly minted);
-//  3. revalidate authorization INSIDE the tx (pin 5) through the tx-bound,
-//     cache-less engine (Config.EngineOn): the AUTH-003 copy row — source
-//     read + target read + target copy (authz.ActionEnvironmentCopy). A
-//     revocation between preview and apply fails the apply with zero writes;
-//  4. re-read the current content state through tx and recompute the diff and
-//     change-set hash;
-//  5. verify the copy-apply body declarations against the current state
-//     (recorded rejection BEFORE any write);
-//  6. consume/validate the receipt through tx against the current state
-//     (operation, application, target, source, scope, revisions, structure
-//     revision, change-set hash, change counts, fixed 900s validity, prior
-//     consumption) — rejections record WITHOUT consuming (the receipts
-//     primitive evaluates before marking);
-//  7. execute the staged SET-BASED mirror writes (DFF-006 —
-//     domain.MirrorChangeSetFromDiff + TranslationStore.ApplyMirrorTx; no
-//     row-by-row writes) and advance the target content/per-namespace
-//     revisions once on the actual-change path (a no-op apply advances
-//     nothing — addendum §3);
-//  8. append EXACTLY ONE `environment-replaced` outbox event in the same tx
-//     (RT-003/DFF-006) — a no-op apply still emits exactly one with
-//     noop:true, zero counts, and unchanged revisions (addendum §3);
-//  9. return the outcome; the completed idempotency record commits in the
-//     same transaction (ADR-0011 section 4).
+//   - Phase A (outside any write tx): ONE short read-only transaction reads
+//     only the review-basis metadata (three indexed reads) and classifies a
+//     stale declared basis EARLY — before the O(K×L) content reads are paid
+//     (R-Q cheap-metadata-first).
+//   - Phase B (outside any lock): ONE read-only repeatable-read snapshot
+//     transaction — the in-snapshot DFF-003 predecessor enforcement, the
+//     shared diff read set, and the set-based per-namespace revisions —
+//     commits BEFORE the computation; the diff, the change-set hash, the
+//     staged mirror classification, and the receipt binding are computed
+//     OUTSIDE any transaction, so no write lock is held during the O(K×L)
+//     work (the SQLite _txlock=immediate rule). The per-value revision maps
+//     are NOT built on this path (nothing reads them — perf minor).
+//   - Phase C (ONE short DoTx write tx), in this order:
+//      1. lockApplicationRevisionRowTx FIRST (the domain mutator convention)
+//         — every later read describes one coherent state on both backends;
+//      2. re-resolve the immediate predecessor IN-SNAPSHOT through tx
+//         (pin 3 — the backstop that fails closed under a concurrent
+//         reorder even if a receipt was wrongly minted);
+//      3. revalidate authorization INSIDE the tx (pin 5) through the
+//         tx-bound, cache-less engine (Config.EngineOn): the AUTH-003 copy
+//         row — source read + target read + target copy
+//         (authz.ActionEnvironmentCopy). A revocation committed before this
+//         statement ABORTS WITHOUT RECORDING (ruling G-2): the registered
+//         replay contract forbids recording 403, so the handler aborts the
+//         execution — zero writes, no durable record, a FRESH 403, and a
+//         same-key retry re-executes instead of replaying;
+//      4. re-read ALL bound revisions through the tx (set-based,
+//         O(namespaces) statements — NOT O(K×L)): any mismatch vs the plan's
+//         snapshot revisions is a recorded 409 receipt_stale with ZERO
+//         writes; all match → the pre-computed plan is valid by construction
+//         (DOM-011 monotonic revisions guarantee identical content — the
+//         serialization basis verified in ADR-0055);
+//      5. verify the copy-apply body declarations against the plan's
+//         vectors (recorded rejection BEFORE any write) and the declared
+//         change-set hash against the PRE-COMPUTED plan hash — no in-tx
+//         O(K×L) recompute (recorded reasoning in ADR-0055);
+//      6. consume/validate the receipt through tx against the plan binding
+//         (which step 4 proved equal to the live state) — rejections record
+//         WITHOUT consuming;
+//      7. execute the staged SET-BASED mirror writes (DFF-006 —
+//         domain.MirrorChangeSetFromDiff classified in phase B +
+//         TranslationStore.ApplyMirrorTx; no row-by-row writes) — the target
+//         content/per-namespace revisions advance once on the actual-change
+//         path inside ApplyMirrorTx (a no-op apply advances nothing —
+//         addendum §3);
+//      8. append EXACTLY ONE `environment-replaced` outbox event in the same
+//         tx (RT-003/DFF-006) — a no-op apply still emits exactly one with
+//         noop:true, zero counts, and unchanged revisions (addendum §3);
+//      9. return the outcome; the completed idempotency record commits in
+//         the same transaction (ADR-0011 section 4).
 //
 // Every classified rejection before the first content write is a RECORDED
 // known-failure outcome (it commits only the idempotency record — zero
 // content writes); every error at or after the first content write propagates
 // so the transaction rolls back (no partial mirror, no orphan event, no
 // consumed receipt). A handler error follows idempotency recovery
-// (recovery_required) — never a silent re-execution.
+// (recovery_required) — never a silent re-execution. Phase A/B failures
+// return FRESH (they run before the idempotency primitive — the established
+// P4-003 R-A pattern; recorded in ADR-0055).
 //
 // # API-008 (ADR-0011, ADR-0053)
 //
@@ -407,27 +432,10 @@ func validateCopyApplyCommand(actor Actor, cmd CopyApplyCommand) error {
 	if cmd.ChangeSetHash == "" {
 		return newError(400, CodeInvalidArgument, fmt.Errorf("changeSetHash is required"))
 	}
-	if !sha256HexShape(cmd.ChangeSetHash) {
+	if !canonical.ValidSha256Digest(cmd.ChangeSetHash) {
 		return newError(400, CodeInvalidArgument, fmt.Errorf("changeSetHash: want a sha256: hex digest"))
 	}
 	return nil
-}
-
-// sha256HexShape reports whether value carries the "sha256:"-prefixed
-// lowercase hex digest shape (the common-v1 sha256 definition).
-func sha256HexShape(value string) bool {
-	if len(value) != len("sha256:")+64 {
-		return false
-	}
-	if value[:7] != "sha256:" {
-		return false
-	}
-	for _, c := range value[7:] {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // resolveCopyPredecessorPre resolves the target's immediate predecessor in a
@@ -512,6 +520,121 @@ func (s *Service) authorizeOnTx(ctx context.Context, tx *sql.Tx, actor Actor, re
 	return nil
 }
 
+// copyApplyPlan is the phase-B product of one copy apply (R-A, ruling G-1,
+// recorded in ADR-0055): the pre-computed mirror plan — the resolved source,
+// the one-snapshot diff, the staged mirror change set classified from that
+// snapshot, and the receipt binding — all computed OUTSIDE any write
+// transaction. Phase C re-verifies every bound revision through its write
+// transaction; all match → this plan is valid by construction (DOM-011
+// monotonic revisions guarantee identical content), all mismatch → recorded
+// 409 with zero writes.
+type copyApplyPlan struct {
+	source  string
+	diff    EnvironmentDiff
+	mirror  domain.MirrorChangeSet
+	binding receipts.Binding
+}
+
+// assembleApplyPlan computes the phase-B plan from one snapshot read: the
+// diff and change-set hash WITHOUT the per-value revision maps (nothing on
+// the apply path reads them — receiptBindingFromDiff and computeChangeSetHash
+// bind only counts/vectors/hash/scopes; the maps exist for the R-G wire
+// rendering on the preview path only), the staged mirror classification, and
+// the receipt binding. Pure computation over already-read rows.
+func (s *Service) assembleApplyPlan(ctx context.Context, application domain.Application, diffCmd DiffCommand, source string, read diffSnapshotRead, namespaceRevisions map[string]string) (copyApplyPlan, error) {
+	diff, err := computeDiffFromSnapshotWithoutValueRevisions(ctx, application, diffCmd, read)
+	if err != nil {
+		return copyApplyPlan{}, err
+	}
+	mirror, err := domain.MirrorChangeSetFromDiff(diff.Result, read.targetValues, application.ID, diffCmd.TargetEnvironmentSlug, s.now())
+	if err != nil {
+		return copyApplyPlan{}, newError(500, CodeInternalError, fmt.Errorf("classify mirror change set: %w", err))
+	}
+	return copyApplyPlan{
+		source:  source,
+		diff:    diff,
+		mirror:  mirror,
+		binding: receiptBindingFromDiff(diff, receipts.OperationApplyPreviousCopy, "", namespaceRevisions),
+	}, nil
+}
+
+// computeApplyPlanOutsideTx runs phase B (R-A): ONE read-only repeatable-read
+// snapshot transaction — the in-snapshot DFF-003 predecessor enforcement, the
+// shared diff read set, and the set-based per-namespace revisions — commits
+// BEFORE the computation; the O(K×L) diff, change-set hash, and mirror
+// classification then run OUTSIDE any transaction, so no write lock is held
+// during the compute (the SQLite _txlock=immediate rule). The
+// copyApplyAfterSnapshotReadHook fires after the snapshot commit and before
+// the compute (test instrumentation, ADR-0055 §15).
+func (s *Service) computeApplyPlanOutsideTx(ctx context.Context, application domain.Application, diffCmd DiffCommand, planCmd CopyPlanCommand) (copyApplyPlan, error) {
+	tx, err := s.beginExportTx(ctx)
+	if err != nil {
+		return copyApplyPlan{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Predecessor resolution and enforcement join the SAME snapshot as every
+	// content read (the one-snapshot read rule, ADR-0053 §Decision 3).
+	source, err := s.resolveCopyPredecessorOn(ctx, tx, application, planCmd)
+	if err != nil {
+		return copyApplyPlan{}, err
+	}
+	read, err := s.readDiffSnapshotOn(ctx, tx, application, diffCmd)
+	if err != nil {
+		return copyApplyPlan{}, err
+	}
+	// The per-namespace content revisions join the SAME snapshot: one
+	// set-based query on the same transaction (the NamespaceContentRevisionOn
+	// skip-check contract — readDiffSnapshotOn proved existence on this
+	// handle).
+	namespaceRevisions, err := s.namespaceContentRevisionsOn(ctx, tx, application.ID, diffCmd.TargetEnvironmentSlug, read.namespaces)
+	if err != nil {
+		status, code, known := classifyDomainError(err)
+		if !known {
+			return copyApplyPlan{}, err
+		}
+		return copyApplyPlan{}, newError(status, code, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return copyApplyPlan{}, newError(500, CodeInternalError, fmt.Errorf("commit copy apply snapshot: %w", err))
+	}
+	// Test instrumentation: fires after the snapshot read commits and before
+	// the O(K×L) compute, so a test can commit a concurrent edit inside the
+	// compute window deterministically and prove the phase-C revalidation
+	// catches it (recorded 409, zero writes) — never a torn or lost write.
+	if s.copyApplyAfterSnapshotReadHook != nil {
+		s.copyApplyAfterSnapshotReadHook(ctx)
+	}
+	// Pure computation after the commit: no transaction — therefore no write
+	// lock — is held during the diff computation, the change-set hash, and
+	// the mirror classification (R-A).
+	return s.assembleApplyPlan(ctx, application, diffCmd, source, read, namespaceRevisions)
+}
+
+// computeApplyPlanOn is the in-transaction variant of phase B for the rare
+// monotonic edge of the stale-basis path (the declaration named a future
+// revision that has since arrived): every read runs through the caller's
+// write transaction (the SQLite MaxOpenConns(1) self-deadlock rule — the
+// handler contract requires every database access through the provided tx).
+func (s *Service) computeApplyPlanOn(ctx context.Context, tx *sql.Tx, application domain.Application, diffCmd DiffCommand, planCmd CopyPlanCommand) (copyApplyPlan, error) {
+	source, err := s.resolveCopyPredecessorOn(ctx, tx, application, planCmd)
+	if err != nil {
+		return copyApplyPlan{}, err
+	}
+	read, err := s.readDiffSnapshotOn(ctx, tx, application, diffCmd)
+	if err != nil {
+		return copyApplyPlan{}, err
+	}
+	namespaceRevisions, err := s.namespaceContentRevisionsOn(ctx, tx, application.ID, diffCmd.TargetEnvironmentSlug, read.namespaces)
+	if err != nil {
+		status, code, known := classifyDomainError(err)
+		if !known {
+			return copyApplyPlan{}, err
+		}
+		return copyApplyPlan{}, newError(status, code, err)
+	}
+	return s.assembleApplyPlan(ctx, application, diffCmd, source, read, namespaceRevisions)
+}
+
 // EnvironmentDiff renders the EnvironmentDiff view of one CopyPlan (the same
 // assembly CopyPlan.ReceiptBinding delegates through), for the snapshot
 // fingerprint, pagination, and wire-rendering helpers that consume an
@@ -532,17 +655,17 @@ func (p CopyPlan) EnvironmentDiff() EnvironmentDiff {
 	}
 }
 
-// declaredCopyBasisMismatch returns the name of the first declared revision
-// expectation that no longer matches the plan's vectors, or "" when every
-// present expectation matches (or none was declared).
-func declaredCopyBasisMismatch(cmd CopyPreviewCommand, plan CopyPlan) string {
-	if cmd.ExpectedSourceContentRevision != "" && cmd.ExpectedSourceContentRevision != plan.SourceVector.ContentRevision {
+// declaredCopyBasisMismatchMeta returns the name of the first declared
+// revision expectation that no longer matches the phase-A metadata, or ""
+// when every present expectation matches (or none was declared).
+func declaredCopyBasisMismatchMeta(cmd CopyPreviewCommand, meta previewMetadata) string {
+	if cmd.ExpectedSourceContentRevision != "" && cmd.ExpectedSourceContentRevision != meta.sourceContentRevision {
 		return "sourceContentRevision"
 	}
-	if cmd.ExpectedTargetContentRevision != "" && cmd.ExpectedTargetContentRevision != plan.TargetVector.ContentRevision {
+	if cmd.ExpectedTargetContentRevision != "" && cmd.ExpectedTargetContentRevision != meta.targetContentRevision {
 		return "targetContentRevision"
 	}
-	if cmd.ExpectedStructureRevision != "" && cmd.ExpectedStructureRevision != plan.TargetVector.StructureRevision {
+	if cmd.ExpectedStructureRevision != "" && cmd.ExpectedStructureRevision != meta.structureRevision {
 		return "structureRevision"
 	}
 	return ""
@@ -741,13 +864,31 @@ func (s *Service) PreviewPreviousCopy(ctx context.Context, actor Actor, cmd Copy
 	// Pin 1: the plan — and therefore the receipt binding — comes EXCLUSIVELY
 	// from PlanPreviousCopy, which enforces the DFF-003 immediate-predecessor
 	// rule in-snapshot over the unfiltered full mirror.
-	plan, err := s.PlanPreviousCopy(ctx, actor, CopyPlanCommand{
-		ApplicationSlug:       cmd.ApplicationSlug,
-		SourceEnvironmentSlug: source,
-		TargetEnvironmentSlug: cmd.TargetEnvironmentSlug,
-	})
+	//
+	// Phase A (R-Q cheap-metadata-first, P4-006 fix round ruling G-1 folded
+	// with coherence minor R-Q, recorded in ADR-0055): ONE short read-only
+	// transaction reads only the review-basis metadata and classifies a stale
+	// declared basis EARLY — before the O(K×L) plan is paid. A stale basis
+	// records the 409 from the cheap read (the handler re-verifies in-tx); a
+	// matching basis pays the phase-B plan (whose snapshot read commits
+	// before the computation, so no write lock is held during the O(K×L)
+	// work — R-A).
+	meta, err := s.readPreviewMetadata(ctx, application, diffCmd)
 	if err != nil {
 		return CopyPreviewResult{}, err
+	}
+	basisStale := declaredCopyBasisMismatchMeta(cmd, meta) != ""
+
+	var plan CopyPlan
+	if !basisStale {
+		plan, err = s.PlanPreviousCopy(ctx, actor, CopyPlanCommand{
+			ApplicationSlug:       cmd.ApplicationSlug,
+			SourceEnvironmentSlug: source,
+			TargetEnvironmentSlug: cmd.TargetEnvironmentSlug,
+		})
+		if err != nil {
+			return CopyPreviewResult{}, err
+		}
 	}
 
 	applicationScope := "application:" + application.Slug
@@ -764,21 +905,24 @@ func (s *Service) PreviewPreviousCopy(ctx context.Context, actor Actor, cmd Copy
 		return CopyPreviewResult{}, mapIdempotencyError(err)
 	}
 
-	resourceID := copyResourceID(cmd.ApplicationSlug, plan.SourceEnvironment, cmd.TargetEnvironmentSlug)
+	resourceID := copyResourceID(cmd.ApplicationSlug, source, cmd.TargetEnvironmentSlug)
 	var handler idempotency.TxHandler
 	var captured struct {
 		issued receipts.IssuedReceipt
+		plan   CopyPlan
 	}
 
-	switch {
-	case declaredCopyBasisMismatch(cmd, plan) != "":
-		// The declared basis is stale against the planned state — record the
-		// 409 (DFF-004: stale state requires a fresh preview). The handler
-		// re-verifies against its own fresh snapshot first; the rare monotonic
-		// edge falls through to the issuance handler, whose binding
-		// revalidation still fails closed if the state moved.
-		handler = s.copyPreviewStaleBasisHandler(application, cmd, diffCmd, plan, resourceID, &captured.issued)
-	default:
+	if basisStale {
+		// The declared basis mismatched the phase-A metadata — the recorded
+		// 409 comes from the cheap read WITHOUT paying the plan (R-Q;
+		// DFF-004: stale state requires a fresh preview). The handler
+		// re-verifies against its own fresh snapshot first; the rare
+		// monotonic edge computes the plan inside the transaction and falls
+		// through to the issuance handler, whose binding revalidation still
+		// fails closed if the state moved.
+		handler = s.copyPreviewStaleBasisHandler(application, cmd, diffCmd, resourceID, &captured.issued, &captured.plan)
+	} else {
+		captured.plan = plan
 		if cmd.Cursor != "" {
 			// R-F: the continuation presents the review-session receipt. It is
 			// validated READ-ONLY here (before the idempotency primitive; a
@@ -791,10 +935,12 @@ func (s *Service) PreviewPreviousCopy(ctx context.Context, actor Actor, cmd Copy
 			}
 			if !ok {
 				handler = fixedOutcomeHandler(outcome)
-				break
+			} else {
+				handler = s.copyPreviewIssueHandler(application, cmd, diffCmd, plan, resourceID, &captured.issued)
 			}
+		} else {
+			handler = s.copyPreviewIssueHandler(application, cmd, diffCmd, plan, resourceID, &captured.issued)
 		}
-		handler = s.copyPreviewIssueHandler(application, cmd, diffCmd, plan, resourceID, &captured.issued)
 	}
 
 	result, err := s.idem.DoTx(ctx, request, handler)
@@ -850,7 +996,7 @@ func (s *Service) PreviewPreviousCopy(ctx context.Context, actor Actor, cmd Copy
 		}
 		position = &decoded
 	}
-	diff := plan.EnvironmentDiff()
+	diff := captured.plan.EnvironmentDiff()
 	pageOpts := diffPageOptions{
 		Order:            cmd.Order,
 		ReceiptHash:      captured.issued.Record.TokenHash,
@@ -862,7 +1008,7 @@ func (s *Service) PreviewPreviousCopy(ctx context.Context, actor Actor, cmd Copy
 	}
 	return CopyPreviewResult{
 		Operation:  receipts.OperationPreviewPreviousCopy,
-		Plan:       plan,
+		Plan:       captured.plan,
 		Receipt:    captured.issued,
 		Details:    details,
 		NextCursor: nextCursor,
@@ -873,12 +1019,19 @@ func (s *Service) PreviewPreviousCopy(ctx context.Context, actor Actor, cmd Copy
 }
 
 // copyPreviewStaleBasisHandler builds the handler for a declared basis that
-// mismatched the planned state. It re-verifies the declaration against its own
-// fresh snapshot through the DoTx transaction: still stale → the recorded 409
-// diff_snapshot_changed; the rare monotonic edge (the declaration named a
-// future revision that has since arrived) → the issuance handler, whose bound-
-// revision revalidation still fails closed when the state moved.
-func (s *Service) copyPreviewStaleBasisHandler(application domain.Application, cmd CopyPreviewCommand, diffCmd DiffCommand, plan CopyPlan, resourceID string, issued *receipts.IssuedReceipt) idempotency.TxHandler {
+// mismatched the phase-A metadata (R-Q cheap-metadata-first). It re-verifies
+// the declaration against its own fresh snapshot through the DoTx transaction:
+// still stale → the recorded 409 copy_snapshot_changed (no content reads were
+// paid in phase B — the copy-specific staleness code whose wire message names
+// the truthful recovery, a fresh copy preview, even on a first page where no
+// page was ever issued; ruling ux-1, recorded in ADR-0055); the rare monotonic
+// edge (the declaration named a future revision that has since arrived) → the
+// plan is computed INSIDE this transaction (every read through tx — the
+// MaxOpenConns(1) self-deadlock rule) and the issuance handler runs over it,
+// whose binding revalidation still fails closed when the state moved. The
+// issued receipt and the in-tx plan are captured for the post-DoTx response
+// assembly.
+func (s *Service) copyPreviewStaleBasisHandler(application domain.Application, cmd CopyPreviewCommand, diffCmd DiffCommand, resourceID string, issued *receipts.IssuedReceipt, plan *CopyPlan) idempotency.TxHandler {
 	return func(handlerCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
 		meta, err := s.readPreviewMetadataOn(handlerCtx, tx, application, diffCmd)
 		if err != nil {
@@ -888,9 +1041,20 @@ func (s *Service) copyPreviewStaleBasisHandler(application domain.Application, c
 			(cmd.ExpectedTargetContentRevision != "" && cmd.ExpectedTargetContentRevision != meta.targetContentRevision) ||
 			(cmd.ExpectedStructureRevision != "" && cmd.ExpectedStructureRevision != meta.structureRevision)
 		if stillStale {
-			return recordedCopyFailureOutcome(409, CodeDiffSnapshotChanged, resourceID), nil
+			return recordedCopyFailureOutcome(409, CodeCopySnapshotChanged, resourceID), nil
 		}
-		return s.copyPreviewIssueHandler(application, cmd, diffCmd, plan, resourceID, issued)(handlerCtx, tx)
+		// Monotonic edge: the declared basis matches now. Compute the plan
+		// inside this transaction and run the issuance handler over it.
+		fresh, err := s.planPreviousCopyOn(handlerCtx, tx, application, CopyPlanCommand{
+			ApplicationSlug:       cmd.ApplicationSlug,
+			SourceEnvironmentSlug: diffCmd.SourceEnvironmentSlug,
+			TargetEnvironmentSlug: cmd.TargetEnvironmentSlug,
+		})
+		if err != nil {
+			return copyPreviewRecordedFailure(err, resourceID)
+		}
+		*plan = fresh
+		return s.copyPreviewIssueHandler(application, cmd, diffCmd, fresh, resourceID, issued)(handlerCtx, tx)
 	}
 }
 
@@ -913,7 +1077,7 @@ func (s *Service) copyPreviewIssueHandler(application domain.Application, cmd Co
 			return copyPreviewRecordedFailure(err, resourceID)
 		}
 		if mismatch != "" {
-			return recordedCopyFailureOutcome(409, CodeDiffSnapshotChanged, resourceID), nil
+			return recordedCopyFailureOutcome(409, CodeCopySnapshotChanged, resourceID), nil
 		}
 		// (2) The declared basis is re-verified against the fresh state.
 		meta, err := s.readPreviewMetadataOn(handlerCtx, tx, application, diffCmd)
@@ -923,7 +1087,7 @@ func (s *Service) copyPreviewIssueHandler(application domain.Application, cmd Co
 		if (cmd.ExpectedSourceContentRevision != "" && cmd.ExpectedSourceContentRevision != meta.sourceContentRevision) ||
 			(cmd.ExpectedTargetContentRevision != "" && cmd.ExpectedTargetContentRevision != meta.targetContentRevision) ||
 			(cmd.ExpectedStructureRevision != "" && cmd.ExpectedStructureRevision != meta.structureRevision) {
-			return recordedCopyFailureOutcome(409, CodeDiffSnapshotChanged, resourceID), nil
+			return recordedCopyFailureOutcome(409, CodeCopySnapshotChanged, resourceID), nil
 		}
 		if cmd.Cursor != "" {
 			decoded, derr := decodeDiffCursor(cmd.Cursor)
@@ -931,7 +1095,7 @@ func (s *Service) copyPreviewIssueHandler(application domain.Application, cmd Co
 				return copyPreviewRecordedFailure(derr, resourceID)
 			}
 			if decoded.Snapshot != diffSnapshotFingerprint(plan.EnvironmentDiff()) {
-				return recordedCopyFailureOutcome(409, CodeDiffSnapshotChanged, resourceID), nil
+				return recordedCopyFailureOutcome(409, CodeCopySnapshotChanged, resourceID), nil
 			}
 		}
 		// (3) Issue the receipt from the PLAN binding through the SAME
@@ -993,9 +1157,9 @@ func (s *Service) checkCopyReviewReceiptForCursor(ctx context.Context, cmd CopyP
 // the client refresh its snapshot from the apply response (deliverable 3).
 func buildCopyApplySummary(outcome CopyApplyOutcome) []byte {
 	document := canonical.Object{
-		"resourceType": "environment",
-		"resourceId":   copyResourceID(outcome.Application, outcome.SourceEnvironment, outcome.TargetEnvironment),
-		"state":        "replaced",
+		"resourceType":  "environment",
+		"resourceId":    copyResourceID(outcome.Application, outcome.SourceEnvironment, outcome.TargetEnvironment),
+		"state":         "replaced",
 		"changeSetHash": outcome.ChangeSetHash,
 		"revisionVector": canonical.Object{
 			"contentRevision":     outcome.TargetVector.ContentRevision,
@@ -1031,12 +1195,12 @@ func buildCopyApplySummary(outcome CopyApplyOutcome) []byte {
 func environmentReplacedPayload(outcome CopyApplyOutcome) (string, error) {
 	counts := outcome.ChangeCounts
 	document := canonical.Object{
-		"schemaVersion":       1,
-		"kind":                environmentReplacedKind,
-		"application":         outcome.Application,
-		"sourceEnvironment":   outcome.SourceEnvironment,
-		"targetEnvironment":   outcome.TargetEnvironment,
-		"noop":                outcome.Noop,
+		"schemaVersion":     1,
+		"kind":              environmentReplacedKind,
+		"application":       outcome.Application,
+		"sourceEnvironment": outcome.SourceEnvironment,
+		"targetEnvironment": outcome.TargetEnvironment,
+		"noop":              outcome.Noop,
 		"changeCounts": canonical.Object{
 			"createdKeys":    counts.CreatedKeys,
 			"modifiedKeys":   counts.ModifiedKeys,
@@ -1059,18 +1223,21 @@ func environmentReplacedPayload(outcome CopyApplyOutcome) (string, error) {
 }
 
 // ApplyPreviousCopy atomically applies the reviewed immediate-predecessor full
-// mirror of one target environment in ONE transaction (DFF-003, DFF-004,
-// DFF-005, DFF-006, RT-003, API-008, AUTH-003) — see the file header for the
-// in-transaction step order and the fail-closed recording discipline.
+// mirror of one target environment (DFF-003, DFF-004, DFF-005, DFF-006,
+// RT-003, API-008, AUTH-003) in the R-A three-phase structure — see the file
+// header for the phase A/B/C step order, the fail-closed recording discipline,
+// and the G-2 abort-without-recording semantics.
 //
 // Pre-execution order: grant-independent validation → application resolution →
 // target authorization (content.read, caller-named slug — anti-enumeration) →
 // predecessor pre-resolution → the AUTH-003 copy-row authorization
 // (authz.ActionEnvironmentCopy: source read + target read + target copy)
 // BEFORE the idempotency primitive (a revocation denies a replay immediately
-// and authorization failures are never recorded) → the API-008 request
+// and authorization failures are never recorded) → phase A cheap metadata
+// read with the early stale-basis classification → phase B one-snapshot plan
+// compute outside any lock → the API-008 request
 // (HashBodyEnvelopeWithReceipt over the canonical copy-apply-v1 body WITH the
-// exact receipt value — rulings R-M/R-S) → DoTx.
+// exact receipt value — rulings R-M/R-S) → DoTx (phase C).
 func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyApplyCommand) (CopyApplyResult, error) {
 	if s.receipts == nil {
 		return CopyApplyResult{}, newError(500, CodeInternalError, fmt.Errorf("receipts service is not configured"))
@@ -1135,10 +1302,48 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 	}
 	var captured CopyApplyOutcome
 
-	// Test instrumentation (P4-006, recorded in ADR-0055): fires after the
-	// pre-execution authorization and before DoTx, so a test can commit a
-	// revocation or reorder in that window deterministically and prove the
-	// in-transaction revalidation (pins 3 and 5) fails the apply closed.
+	// Phase A (R-A/R-Q, ruling G-1, recorded in ADR-0055): ONE short
+	// read-only transaction reads only the review-basis metadata (three
+	// indexed reads) and classifies a stale declared basis EARLY — before the
+	// O(K×L) phase-B content reads are paid. A stale basis skips phase B
+	// entirely; the phase-C handler re-verifies the declarations against its
+	// own fresh in-tx state (still stale → recorded 409 receipt_stale; the
+	// rare monotonic edge → the plan is computed inside the transaction).
+	meta, err := s.readPreviewMetadata(ctx, application, diffCmd)
+	if err != nil {
+		return CopyApplyResult{}, err
+	}
+	basisStale := cmd.SourceContentRevision != meta.sourceContentRevision ||
+		cmd.TargetContentRevision != meta.targetContentRevision ||
+		cmd.StructureRevision != meta.structureRevision
+
+	// Phase B (R-A): ONE read-only repeatable-read snapshot transaction — the
+	// in-snapshot DFF-003 predecessor enforcement, the shared diff read set,
+	// and the set-based per-namespace revisions — commits BEFORE the
+	// computation; the diff, the change-set hash, the staged mirror
+	// classification, and the receipt binding are computed OUTSIDE any
+	// transaction, so no write lock is held during the O(K×L) work. Phase A/B
+	// failures return FRESH (they run before the idempotency primitive — the
+	// established P4-003 R-A pattern, recorded in ADR-0055).
+	planCmd := CopyPlanCommand{
+		ApplicationSlug:       cmd.ApplicationSlug,
+		SourceEnvironmentSlug: source,
+		TargetEnvironmentSlug: cmd.TargetEnvironmentSlug,
+	}
+	var plan *copyApplyPlan
+	if !basisStale {
+		computed, err := s.computeApplyPlanOutsideTx(ctx, application, diffCmd, planCmd)
+		if err != nil {
+			return CopyApplyResult{}, err
+		}
+		plan = &computed
+	}
+
+	// Test instrumentation (P4-006, recorded in ADR-0055 §15): fires after the
+	// pre-execution authorization and the phase-A/B planning and before DoTx,
+	// so a test can commit a revocation or reorder in that window
+	// deterministically and prove the in-transaction revalidation (pins 3 and
+	// 5) fails the apply closed.
 	if s.copyApplyBeforeTxHook != nil {
 		s.copyApplyBeforeTxHook(ctx)
 	}
@@ -1153,59 +1358,95 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 		// 2. Pin 3: re-resolve the immediate predecessor IN-SNAPSHOT through
 		// tx — the backstop that fails closed under a concurrent reorder even
 		// if a receipt was wrongly minted.
-		resolvedSource, err := s.resolveCopyPredecessorOn(handlerCtx, tx, application, CopyPlanCommand{
-			ApplicationSlug:       cmd.ApplicationSlug,
-			SourceEnvironmentSlug: source,
-			TargetEnvironmentSlug: cmd.TargetEnvironmentSlug,
-		})
+		resolvedSource, err := s.resolveCopyPredecessorOn(handlerCtx, tx, application, planCmd)
 		if err != nil {
 			return copyApplyRecordedFailure(err, resourceID)
 		}
 		// 3. Pin 5: revalidate authorization INSIDE the tx through the
 		// tx-bound, cache-less engine — the AUTH-003 copy row. A revocation
-		// between preview and apply fails the apply with zero writes. The
-		// failure is a RECORDED 403 outcome (decision D-07: a handler error
-		// would poison the durable record to recovery_required).
+		// committed before this statement ABORTS WITHOUT RECORDING (ruling
+		// G-2, recorded in ADR-0055): the registered replay contract forbids
+		// recording 403 (recordableStatuses excludes it;
+		// freshStructuredErrorOnlyCodes includes permission_denied), so the
+		// handler aborts the execution — the domain transaction rolls back,
+		// the running record is removed, and the 403 returns FRESH. A
+		// same-key retry re-elects and re-executes instead of replaying a
+		// recorded 403. Infrastructure errors (not denials) still propagate
+		// to recovery — fail-closed.
 		if err := s.authorizeOnTx(handlerCtx, tx, actor, authz.Request{
 			Action:            authz.ActionEnvironmentCopy,
 			ApplicationID:     application.ID,
 			Environment:       cmd.TargetEnvironmentSlug,
 			SourceEnvironment: resolvedSource,
 		}); err != nil {
-			return copyApplyRecordedFailure(err, resourceID)
+			var svcErr *Error
+			if errors.As(err, &svcErr) && svcErr.Code == CodePermissionDenied {
+				return idempotency.Outcome{}, idempotency.AbortWithoutRecord(err)
+			}
+			return idempotency.Outcome{}, err
 		}
-		// 4. Re-read the current content state through tx (under the lock)
-		// and recompute the diff and change-set hash.
-		read, err := s.readDiffSnapshotOn(handlerCtx, tx, application, diffCmd)
-		if err != nil {
-			return copyApplyRecordedFailure(err, resourceID)
+		// 4. The plan revalidation (R-A phase C). With a phase-B plan: every
+		// bound revision is re-read through this write transaction
+		// (set-based, O(namespaces) statements — NOT O(K×L)); a write that
+		// committed between the phase-B snapshot and this transaction advanced
+		// a monotonic counter and is detected here — a recorded 409 with ZERO
+		// writes. All match → the pre-computed plan is valid by construction
+		// (DOM-011 monotonic revisions guarantee identical content — the
+		// serialization basis verified in ADR-0055). Without a plan (the
+		// phase-A stale basis): re-verify the declarations against this
+		// transaction's fresh state — still stale → the recorded 409
+		// receipt_stale; the rare monotonic edge → compute the plan inside
+		// this transaction and continue over it.
+		activePlan := plan
+		if activePlan == nil {
+			freshMeta, err := s.readPreviewMetadataOn(handlerCtx, tx, application, diffCmd)
+			if err != nil {
+				return copyApplyRecordedFailure(err, resourceID)
+			}
+			stillStale := cmd.SourceContentRevision != freshMeta.sourceContentRevision ||
+				cmd.TargetContentRevision != freshMeta.targetContentRevision ||
+				cmd.StructureRevision != freshMeta.structureRevision
+			if stillStale {
+				return recordedCopyFailureOutcome(409, "receipt_stale", resourceID), nil
+			}
+			computed, err := s.computeApplyPlanOn(handlerCtx, tx, application, diffCmd, planCmd)
+			if err != nil {
+				return copyApplyRecordedFailure(err, resourceID)
+			}
+			activePlan = &computed
+		} else {
+			mismatch, err := s.revalidateBoundRevisions(handlerCtx, tx, application, diffCmd, activePlan.binding)
+			if err != nil {
+				return copyApplyRecordedFailure(err, resourceID)
+			}
+			if mismatch != "" {
+				return recordedCopyFailureOutcome(409, "receipt_stale", resourceID), nil
+			}
 		}
-		namespaceRevisions, err := s.namespaceContentRevisionsOn(handlerCtx, tx, application.ID, cmd.TargetEnvironmentSlug, read.namespaces)
-		if err != nil {
-			return copyApplyRecordedFailure(err, resourceID)
-		}
-		freshDiff, err := computeDiffFromSnapshot(handlerCtx, application, diffCmd, read)
-		if err != nil {
-			return copyApplyRecordedFailure(err, resourceID)
-		}
-		// 5. Verify the copy-apply body declarations against the current
-		// state BEFORE any write: a revision mismatch is a recorded 409
-		// receipt_stale, a change-set hash mismatch a recorded 409
-		// receipt_hash_mismatch (decision D-08).
-		if cmd.SourceContentRevision != freshDiff.SourceVector.ContentRevision ||
-			cmd.TargetContentRevision != freshDiff.TargetVector.ContentRevision ||
-			cmd.StructureRevision != freshDiff.TargetVector.StructureRevision {
+		// 5. Verify the copy-apply body declarations against the plan's
+		// vectors (proven current by step 4) BEFORE any write: a revision
+		// mismatch is a recorded 409 receipt_stale, a change-set hash mismatch
+		// a recorded 409 receipt_hash_mismatch (decision D-08). The hash is
+		// the PRE-COMPUTED plan hash — no in-tx O(K×L) recompute: step 4
+		// proved no content write occurred since the phase-B snapshot, and
+		// DOM-011 monotonic revisions guarantee identical content, hence an
+		// identical change-set hash by construction (recorded in ADR-0055).
+		if cmd.SourceContentRevision != activePlan.diff.SourceVector.ContentRevision ||
+			cmd.TargetContentRevision != activePlan.diff.TargetVector.ContentRevision ||
+			cmd.StructureRevision != activePlan.diff.TargetVector.StructureRevision {
 			return recordedCopyFailureOutcome(409, "receipt_stale", resourceID), nil
 		}
-		if cmd.ChangeSetHash != freshDiff.ChangeSetHash {
+		if cmd.ChangeSetHash != activePlan.diff.ChangeSetHash {
 			return recordedCopyFailureOutcome(409, "receipt_hash_mismatch", resourceID), nil
 		}
-		// 6. Consume/validate the receipt through tx against the current
-		// state. Rejections record WITHOUT consuming (the receipts primitive
-		// evaluates every binding before marking); success marks the receipt
-		// consumed inside tx, committing atomically with the apply.
-		binding := receiptBindingFromDiff(freshDiff, receipts.OperationApplyPreviousCopy, "", namespaceRevisions)
-		record, err := s.receipts.Validate(handlerCtx, tx, cmd.ReceiptToken, validationFromBinding(binding))
+		// 6. Consume/validate the receipt through tx. The presented current
+		// state is the PLAN binding — step 4 proved it equal to the live
+		// state — so the primitive's comparison is receipt-binding vs live
+		// state transitively. Rejections record WITHOUT consuming (the
+		// receipts primitive evaluates every binding before marking); success
+		// marks the receipt consumed inside tx, committing atomically with the
+		// apply.
+		record, err := s.receipts.Validate(handlerCtx, tx, cmd.ReceiptToken, validationFromBinding(activePlan.binding))
 		if err != nil {
 			var receiptErr *receipts.Error
 			if errors.As(err, &receiptErr) {
@@ -1214,16 +1455,14 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 			return idempotency.Outcome{}, err
 		}
 		_ = record // the consumption mark is the authorization; the binding matched the current state by construction
-		// 7. The staged SET-BASED mirror writes (DFF-006). From here on ANY
-		// error propagates (rollback — no partial mirror, no orphan event, no
-		// consumed receipt); nothing is recorded after the first content
-		// write.
+		// 7. The staged SET-BASED mirror writes (DFF-006) from the PRE-COMPUTED
+		// phase-B plan — the mirror was classified outside any lock from the
+		// same snapshot the binding describes, and step 4 proved that snapshot
+		// still current. From here on ANY error propagates (rollback — no
+		// partial mirror, no orphan event, no consumed receipt); nothing is
+		// recorded after the first content write.
 		now := s.now()
-		mirror, err := domain.MirrorChangeSetFromDiff(freshDiff.Result, read.targetValues, application.ID, cmd.TargetEnvironmentSlug, now)
-		if err != nil {
-			return idempotency.Outcome{}, newError(500, CodeInternalError, fmt.Errorf("classify mirror change set: %w", err))
-		}
-		applyResult, err := s.storeOn(tx).ApplyMirrorTx(handlerCtx, tx, application.ID, cmd.TargetEnvironmentSlug, mirror, now)
+		applyResult, err := s.storeOn(tx).ApplyMirrorTx(handlerCtx, tx, application.ID, cmd.TargetEnvironmentSlug, activePlan.mirror, now)
 		if err != nil {
 			return idempotency.Outcome{}, err
 		}
@@ -1243,9 +1482,10 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 			return idempotency.Outcome{}, err
 		}
 		noop := !applyResult.Changed
-		// The change counts come truthful by construction from the recomputed
-		// in-tx diff. On a NO-OP apply the addendum §3 rule is controlling and
-		// more specific than the common-v1 state-count vocabulary: the one
+		// The change counts come truthful by construction from the
+		// pre-computed phase-B diff (proven current by the step-4
+		// revalidation). On a NO-OP apply the addendum §3 rule is controlling
+		// and more specific than the common-v1 state-count vocabulary: the one
 		// environment-replaced event carries noop:true with ZERO change counts
 		// — all seven counts, including the missingValues post-state count —
 		// and unchanged revisions (continuation decision D-19, ADR-0055; the
@@ -1259,22 +1499,22 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 			TargetEnvironment: cmd.TargetEnvironmentSlug,
 			Noop:              noop,
 			ChangeCounts: ChangeCounts{
-				CreatedKeys:    freshDiff.Result.CreatedKeys,
-				ModifiedKeys:   freshDiff.Result.ModifiedKeys,
-				DeletedKeys:    freshDiff.Result.DeletedKeys,
-				CreatedValues:  freshDiff.Result.CreatedValues,
-				ModifiedValues: freshDiff.Result.ModifiedValues,
-				DeletedValues:  freshDiff.Result.DeletedValues,
-				MissingValues:  freshDiff.Result.MissingValues,
+				CreatedKeys:    activePlan.diff.Result.CreatedKeys,
+				ModifiedKeys:   activePlan.diff.Result.ModifiedKeys,
+				DeletedKeys:    activePlan.diff.Result.DeletedKeys,
+				CreatedValues:  activePlan.diff.Result.CreatedValues,
+				ModifiedValues: activePlan.diff.Result.ModifiedValues,
+				DeletedValues:  activePlan.diff.Result.DeletedValues,
+				MissingValues:  activePlan.diff.Result.MissingValues,
 			},
 			TargetVector: canonical.RevisionVector{
 				ContentRevision:     strconv.FormatInt(postTargetRevision, 10),
-				StructureRevision:   freshDiff.TargetVector.StructureRevision,
-				ExportStructureHash: freshDiff.TargetVector.ExportStructureHash,
+				StructureRevision:   activePlan.diff.TargetVector.StructureRevision,
+				ExportStructureHash: activePlan.diff.TargetVector.ExportStructureHash,
 			},
-			ChangeSetHash:        freshDiff.ChangeSetHash,
-			SourceContentRevision: freshDiff.SourceVector.ContentRevision,
-			OutboxStream:         application.Slug,
+			ChangeSetHash:         activePlan.diff.ChangeSetHash,
+			SourceContentRevision: activePlan.diff.SourceVector.ContentRevision,
+			OutboxStream:          application.Slug,
 		}
 		if noop {
 			// Addendum §3: a no-op apply carries zero change counts in the
@@ -1307,6 +1547,14 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 
 	result, err := s.idem.DoTx(ctx, request, handler)
 	if err != nil {
+		// G-2: an in-transaction authorization denial aborted WITHOUT
+		// recording — return the handler's own 403 FRESH (never a recorded
+		// outcome, never recovery_required). This check must precede
+		// mapIdempotencyError, which would map the AbortError to a 500.
+		var abortErr *idempotency.AbortError
+		if errors.As(err, &abortErr) {
+			return CopyApplyResult{}, abortErr.Cause
+		}
 		return CopyApplyResult{}, mapIdempotencyError(err)
 	}
 

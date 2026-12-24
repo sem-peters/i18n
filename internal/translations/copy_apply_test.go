@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,9 +14,11 @@ import (
 	"github.com/sempeters/i18n/internal/canonical"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/idempotency"
+	"github.com/sempeters/i18n/internal/migrations"
 	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/storage/contract"
+	"github.com/sempeters/i18n/internal/storage/sqlite"
 )
 
 // This file adds the `make test` regression net for the P4-006 atomic copy
@@ -587,9 +590,12 @@ func TestCopyApplyStaleAndTamperedWriteNothing(t *testing.T) {
 // TestCopyApplyAuthorizationRevocation proves coordinator pin 5 on both
 // backends: a permission revocation between preview and apply fails the apply
 // with ZERO writes — both at the pre-primitive gate (unrecorded 403) and at
-// the in-transaction revalidation (recorded 403, proven via the
-// before-tx hook that commits the revocation in the window between the
-// pre-primitive check and the apply transaction).
+// the in-transaction revalidation (a FRESH unrecorded 403 via the abort
+// without recording, fix round ruling G-2 — proven via the before-tx hook
+// that commits the revocation in the window between the pre-primitive check
+// and the apply transaction), with the same-key retry semantics the
+// registered replay contract requires (fresh 403 while revoked, fresh
+// execution after re-grant — never a replayed 403).
 func TestCopyApplyAuthorizationRevocation(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {
@@ -630,9 +636,12 @@ func TestCopyApplyAuthorizationRevocation(t *testing.T) {
 			// (b) The in-transaction revalidation (pin 5): the grant is
 			// restored, then revoked INSIDE the window between the
 			// pre-primitive check and the apply transaction via the before-tx
-			// hook — the in-tx engine reads the fresh revoked state through the
-			// tx and fails the apply closed with a recorded 403 and zero
-			// writes.
+			// hook — the in-tx cache-less engine reads the fresh revoked state
+			// through the tx and the apply ABORTS WITHOUT RECORDING (fix round
+			// ruling G-2, ADR-0055): a FRESH 403 error, zero writes, and NO
+			// durable idempotency record — the registered replay contract
+			// forbids recording 403 (recordableStatuses excludes it;
+			// freshStructuredErrorOnlyCodes includes permission_denied).
 			fixture.grantCopyScope(t, application.ID, user.ID)
 			preview2 := fixture.copyPreview(t, actor, application.Slug, "prod")
 			revoked := false
@@ -647,15 +656,52 @@ func TestCopyApplyAuthorizationRevocation(t *testing.T) {
 			}
 			defer func() { fixture.service.copyApplyBeforeTxHook = nil }()
 			before = fixture.snapshotContent(t, handle, application.ID)
+			recordsBefore := fixture.countRows(t, handle, "idempotency_records")
 			cmd2, body2 := copyApplyBody(t, preview2)
-			result2 := fixture.copyApply(t, actor, application.Slug, "prod", preview2.Receipt.Token, cmd2, body2)
-			if result2.Status != 403 || result2.Code != CodePermissionDenied {
-				t.Fatalf("in-tx revoked apply status = %d code %q, want 403 permission_denied", result2.Status, result2.Code)
-			}
+			cmd2.ApplicationSlug = application.Slug
+			cmd2.TargetEnvironmentSlug = "prod"
+			cmd2.ReceiptToken = preview2.Receipt.Token
+			cmd2.Body = body2
+			cmd2.IdempotencyKey = nextPreviewKey(t, fixture.testFixture)
+			// The in-tx revoked apply: a FRESH 403 error — not a recorded
+			// outcome — with zero writes and no durable record (the aborted
+			// running record is removed, so the count is unchanged).
+			_, err = fixture.service.ApplyPreviousCopy(bg, actor, cmd2)
+			requireServiceError(t, err, 403, CodePermissionDenied)
 			if !revoked {
 				t.Fatal("the before-tx hook never fired — the in-tx revalidation window was not exercised")
 			}
 			fixture.requireUnchanged(t, handle, application.ID, before)
+			if got := fixture.countRows(t, handle, "idempotency_records"); got != recordsBefore {
+				t.Fatalf("idempotency records = %d, want %d (the aborted in-tx denial left no durable record)", got, recordsBefore)
+			}
+
+			// Same-key retry while still revoked: a FRESH 403 again — the
+			// pre-primitive gate denies before the primitive, nothing is
+			// recorded, and nothing replays.
+			_, err = fixture.service.ApplyPreviousCopy(bg, actor, cmd2)
+			requireServiceError(t, err, 403, CodePermissionDenied)
+			fixture.requireUnchanged(t, handle, application.ID, before)
+			if got := fixture.countRows(t, handle, "idempotency_records"); got != recordsBefore {
+				t.Fatalf("idempotency records after the revoked retry = %d, want %d (still unrecorded)", got, recordsBefore)
+			}
+
+			// Same-key retry after re-grant: a FRESH EXECUTION — not a
+			// replayed 403. The aborted attempt left no durable record, so the
+			// retry re-elects and executes; the outbox event count is the
+			// execution counter.
+			fixture.grantCopyScope(t, application.ID, user.ID)
+			eventsBefore := fixture.countRows(t, handle, "outbox_events")
+			result2, err := fixture.service.ApplyPreviousCopy(bg, actor, cmd2)
+			if err != nil {
+				t.Fatalf("re-granted same-key retry: %v", err)
+			}
+			if result2.Status != 200 || result2.Replayed {
+				t.Fatalf("re-granted same-key retry status = %d replayed = %v, want a fresh 200 execution (not a replayed 403)", result2.Status, result2.Replayed)
+			}
+			if got := fixture.countRows(t, handle, "outbox_events"); got != eventsBefore+1 {
+				t.Fatalf("outbox events after the re-granted retry = %d, want %d (exactly one fresh execution)", got, eventsBefore+1)
+			}
 		})
 	}
 }
@@ -764,6 +810,30 @@ func TestCopyApplyReplayMismatchExpiry(t *testing.T) {
 				t.Errorf("outbox events after replay = %d, want %d (no re-execution)", got, eventsAfterFirst)
 			}
 
+			// Same key, same body bytes, DIFFERENT valid receipt token: 409
+			// idempotency_payload_mismatch (fix round ruling G-5, lesson 9
+			// hash fidelity). The API-008 payload hash binds the EXACT
+			// X-I18N-Receipt wire value (HashBodyEnvelopeWithReceipt), so a
+			// different token under a constant key and constant body must NOT
+			// replay the original 200 — it is a different payload. The second
+			// token comes from a real second preview (a valid capability, not
+			// a forged string), and the outbox event count is the execution
+			// counter proving no re-execution.
+			preview2 := fixture.copyPreview(t, actor, application.Slug, "prod")
+			if preview2.Receipt.Token == preview.Receipt.Token {
+				t.Fatal("second preview issued the same receipt token — the token-variation case would be vacuous")
+			}
+			tokenVaried := cmd
+			tokenVaried.ReceiptToken = preview2.Receipt.Token
+			_, err = fixture.service.ApplyPreviousCopy(bg, actor, tokenVaried)
+			var idemErr *idempotency.Error
+			if !errors.As(err, &idemErr) || idemErr.Status != 409 || idemErr.Code != "idempotency_payload_mismatch" {
+				t.Fatalf("token-varied retry error = %v, want 409 idempotency_payload_mismatch (the exact receipt value is in the payload hash)", err)
+			}
+			if got := fixture.countRows(t, handle, "outbox_events"); got != eventsAfterFirst {
+				t.Errorf("outbox events after the token-varied retry = %d, want %d (no re-execution)", got, eventsAfterFirst)
+			}
+
 			// Same key, different payload: 409 idempotency_payload_mismatch.
 			// The API-008 payload hash binds the canonical copy-apply-v1 BODY
 			// BYTES (cmd.Body) plus the exact receipt value — not the decoded
@@ -794,7 +864,6 @@ func TestCopyApplyReplayMismatchExpiry(t *testing.T) {
 				PayloadSHA256: mismatchedSHA256,
 			}
 			_, err = fixture.service.ApplyPreviousCopy(bg, actor, mismatched)
-			var idemErr *idempotency.Error
 			if !errors.As(err, &idemErr) || idemErr.Status != 409 || idemErr.Code != "idempotency_payload_mismatch" {
 				t.Fatalf("mismatched retry error = %v, want 409 idempotency_payload_mismatch", err)
 			}
@@ -965,8 +1034,15 @@ func TestCopyPreviewReplayAndContinuation(t *testing.T) {
 			}
 
 			// A diff-review receipt presented to the copy-preview continuation
-			// route family: 409 receipt_stale (route-family isolation, pin 4 —
-			// both directions fail closed).
+			// route family (route-family isolation, pin 4, direction 2 — fix
+			// round ruling G-4): the EXACT rejection is 409 receipt_stale (the
+			// operation mismatch), not a hedge. The presented cursor is the
+			// DIFF preview's own next cursor, so it binds the PRESENTED
+			// foreign receipt's identity — the grant-independent cursor check
+			// passes and the receipt check itself rejects on the operation
+			// mismatch (a copy cursor under a foreign token would fail the
+			// cursor-identity check 400 first, proving nothing about the
+			// operation binding).
 			diffPreview, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
 				ApplicationSlug:       application.Slug,
 				SourceEnvironmentSlug: "dev",
@@ -979,25 +1055,182 @@ func TestCopyPreviewReplayAndContinuation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PreviewDiff: %v", err)
 			}
+			if diffPreview.NextCursor == "" {
+				t.Fatal("diff preview produced no next cursor (the seeded diff has several details)")
+			}
+			receiptRowsBefore := fixture.countRows(t, handle, "receipt_records")
 			foreign := cmd
 			foreign.IdempotencyKey = nextPreviewKey(t, fixture.testFixture)
-			foreign.Cursor = first.NextCursor
+			foreign.Cursor = diffPreview.NextCursor
 			foreign.ReceiptToken = diffPreview.Receipt.Token
-			_, err = fixture.service.PreviewPreviousCopy(bg, actor, foreign)
-			// The cursor binds the copy receipt's hash, so the foreign receipt
-			// fails the cursor-identity check (400) or the receipt check
-			// (409) — both fail closed; assert a classified rejection.
-			var svcErr *Error
-			if !errors.As(err, &svcErr) || svcErr.Status < 400 {
-				t.Fatalf("foreign-receipt continuation error = %v, want a classified 4xx rejection", err)
+			foreignResult, err := fixture.service.PreviewPreviousCopy(bg, actor, foreign)
+			if err != nil {
+				t.Fatalf("foreign-receipt continuation returned a fresh error: %v (want the recorded 409 outcome)", err)
+			}
+			if foreignResult.Status != 409 || foreignResult.Code != "receipt_stale" {
+				t.Fatalf("foreign-receipt continuation status = %d code %q, want the EXACT 409 receipt_stale (operation mismatch)", foreignResult.Status, foreignResult.Code)
+			}
+			if got := fixture.countRows(t, handle, "receipt_records"); got != receiptRowsBefore {
+				t.Errorf("receipt rows after the foreign-receipt continuation = %d, want %d (the rejection minted nothing)", got, receiptRowsBefore)
 			}
 		})
 	}
 }
 
+// TestCopyPreviewReviewRouteFamilyIsolation proves coordinator pin 4's
+// route-family isolation on the diffs:preview review routes (direction 1 —
+// fix round ruling G-4) with EXACT assertions on both backends: a
+// copy-operation-bound receipt (applyPreviousCopy) presented to the
+// receipt-bound review presentations is 409 receipt_stale (operation
+// mismatch), a previewDiff-bound receipt under a foreign expected operation
+// is likewise 409 receipt_stale, and the positive controls (matching
+// receipt+operation) return 200. The Operation=applyPreviousCopy positive
+// control is the case with teeth against a future re-hardcoding of
+// previewDiff inside previewReviewSnapshot: it proves the cmd.Operation
+// parameter is actually honored (the HTTP diff review routes now wire
+// Operation=previewDiff explicitly in reviewRequestCommand; no copy route
+// calls these review presentations — copy continuations validate through
+// checkCopyReviewReceiptForCursor against the plan binding).
+func TestCopyPreviewReviewRouteFamilyIsolation(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newCopyTestFixture(t, handle)
+			bg := context.Background()
+			application, user, actor := fixture.setup(t)
+			fixture.grantCopyScope(t, application.ID, user.ID)
+			seedCopyContent(t, fixture.testFixture, application.ID)
+
+			// A copy-preview receipt (bound to applyPreviousCopy — the APPLY
+			// operation the copy preview authorizes, pin 4) and a diff-preview
+			// receipt (bound to previewDiff) over the SAME ordered pair and
+			// the SAME content state.
+			copyPreview := fixture.copyPreview(t, actor, application.Slug, "prod")
+			if copyPreview.Receipt.Record.Binding.Operation != receipts.OperationApplyPreviousCopy {
+				t.Fatalf("copy receipt operation = %q, want applyPreviousCopy", copyPreview.Receipt.Record.Binding.Operation)
+			}
+			diffPreview, err := fixture.service.PreviewDiff(bg, actor, PreviewDiffCommand{
+				ApplicationSlug:       application.Slug,
+				SourceEnvironmentSlug: "dev",
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture.testFixture),
+			})
+			if err != nil {
+				t.Fatalf("PreviewDiff: %v", err)
+			}
+
+			reviewCmd := func(token, operation string) PreviewReviewCommand {
+				return PreviewReviewCommand{
+					ApplicationSlug:       application.Slug,
+					SourceEnvironmentSlug: "dev",
+					TargetEnvironmentSlug: "prod",
+					ReceiptToken:          token,
+					Operation:             operation,
+				}
+			}
+
+			// Direction 1 (the ruling's case): the copy-operation-bound
+			// receipt on the diffs:preview review routes, which expect
+			// previewDiff — the EXACT 409 receipt_stale operation mismatch.
+			_, err = fixture.service.PreviewDiffValues(bg, actor, reviewCmd(copyPreview.Receipt.Token, receipts.OperationPreviewDiff))
+			requireServiceError(t, err, 409, "receipt_stale")
+
+			// The reverse mismatch: the previewDiff-bound receipt under a
+			// foreign expected operation — likewise the EXACT 409
+			// receipt_stale.
+			_, err = fixture.service.PreviewDiffValues(bg, actor, reviewCmd(diffPreview.Receipt.Token, receipts.OperationApplyPreviousCopy))
+			requireServiceError(t, err, 409, "receipt_stale")
+
+			// Positive control 1: the matching receipt+operation on the review
+			// routes — 200 (the diff-review session paginates).
+			page, err := fixture.service.PreviewDiffValues(bg, actor, reviewCmd(diffPreview.Receipt.Token, receipts.OperationPreviewDiff))
+			if err != nil {
+				t.Fatalf("matching diff receipt on the review routes: %v (want 200)", err)
+			}
+			if len(page.Values) == 0 {
+				t.Error("matching diff receipt returned an empty page (the seeded diff has details)")
+			}
+
+			// Positive control 2 (the parameterization proof): the
+			// copy-operation-bound receipt under Operation=applyPreviousCopy —
+			// 200. This is the case that fails if previewReviewSnapshot ever
+			// re-hardcodes previewDiff and ignores cmd.Operation.
+			if _, err := fixture.service.PreviewDiffValues(bg, actor, reviewCmd(copyPreview.Receipt.Token, receipts.OperationApplyPreviousCopy)); err != nil {
+				t.Fatalf("copy receipt under Operation=applyPreviousCopy: %v (want 200 — proves cmd.Operation is honored)", err)
+			}
+		})
+	}
+}
+
+// TestCopyPreviewPayloadHashBindsExactReceipt proves the preview flow's
+// API-008 payload hash binds the EXACT presented receipt token (fix round
+// ruling G-5, lesson 9 hash fidelity — the preview-side audit). A
+// BEHAVIORAL same-key+different-token 409 is unreachable on this flow by
+// construction, and this unit test pins the property directly instead:
+//   - first pages reject any presented receipt grant-independently
+//     (validateCopyPreviewCommand: X-I18N-Receipt is only accepted together
+//     with a cursor), so no receipt token reaches the hash on a first page;
+//   - continuations validate the cursor against the presented token BEFORE
+//     the idempotency primitive (ValidateDiffCursor: cursor.ReceiptHash must
+//     equal HashToken(presented token) — a different token is a 400
+//     cursor-identity rejection, never a payload-hash comparison).
+//
+// So the only way the token reaches the payload hash is bound to its cursor,
+// and the hash function itself must still bind the exact wire value — pinned
+// here: different tokens produce different hashes, the same token the same
+// hash (recorded in ADR-0055).
+func TestCopyPreviewPayloadHashBindsExactReceipt(t *testing.T) {
+	base := CopyPreviewCommand{
+		ApplicationSlug:       "acme",
+		TargetEnvironmentSlug: "prod",
+		IdempotencyKey:        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+		Cursor:                "some-cursor",
+		Limit:                 1,
+		LimitSet:              true,
+		LimitRaw:              "1",
+	}
+	withToken := func(token string) CopyPreviewCommand {
+		cmd := base
+		cmd.ReceiptToken = token
+		return cmd
+	}
+	tokenA := "r1_" + strings.Repeat("A", 43)
+	tokenB := "r1_" + strings.Repeat("B", 43)
+	hashA1, err := copyPreviewPayloadHash(withToken(tokenA), "application:acme")
+	if err != nil {
+		t.Fatalf("hash A1: %v", err)
+	}
+	hashA2, err := copyPreviewPayloadHash(withToken(tokenA), "application:acme")
+	if err != nil {
+		t.Fatalf("hash A2: %v", err)
+	}
+	hashB, err := copyPreviewPayloadHash(withToken(tokenB), "application:acme")
+	if err != nil {
+		t.Fatalf("hash B: %v", err)
+	}
+	if hashA1 != hashA2 {
+		t.Errorf("same token produced different hashes: %q vs %q", hashA1, hashA2)
+	}
+	if hashA1 == hashB {
+		t.Errorf("different tokens produced the same hash %q — the exact receipt value is NOT bound into the preview payload hash", hashA1)
+	}
+	// A missing receipt (first page) hashes differently from any presented
+	// token — the envelope's receipt field is not dropped silently.
+	hashNone, err := copyPreviewPayloadHash(base, "application:acme")
+	if err != nil {
+		t.Fatalf("hash none: %v", err)
+	}
+	if hashNone == hashA1 {
+		t.Errorf("a missing receipt hashed identically to a presented token %q — the receipt field is not bound", hashA1)
+	}
+}
+
 // TestCopyPreviewPredecessorEnforcement proves the preview flow enforces
 // DFF-003 through the planner on both backends: a first-environment target is
-// 400, and a reorder between the pre-resolution and the plan fails closed.
+// 400, an unknown target is 404, and authorization is fail-closed on both
+// sides. The preview-time reorder window is proven separately in
+// TestCopyPreviewReorderWindowFailsClosed (the planner's in-snapshot
+// enforcement itself is P4-004 machinery proven by the copy_planning suite).
 func TestCopyPreviewPredecessorEnforcement(t *testing.T) {
 	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
 		t.Run(backend.String(), func(t *testing.T) {
@@ -1048,6 +1281,327 @@ func TestCopyPreviewPredecessorEnforcement(t *testing.T) {
 			})
 			requireServiceError(t, err, 403, CodePermissionDenied)
 		})
+	}
+}
+
+// TestCopyPreviewReorderWindowFailsClosed proves the preview seam's reorder
+// behavior end to end on both backends (fix round tests-1 minor, ADR-0055):
+// a reorder committed inside the planning window (via the existing
+// CopyPlanAfterOrderReadHook, which fires inside the planner's snapshot after
+// the order read) advances the structure revision past the plan's bound
+// revision, and the issuance handler's in-transaction bound-revision
+// revalidation catches it — the preview records 409 copy_snapshot_changed and
+// mints NO receipt (fail closed, zero writes). A fresh preview afterwards
+// resolves the new predecessor (positive control: the reorder really
+// committed and fresh requests see it). The planner's in-snapshot enforcement
+// itself is P4-004 machinery proven by the copy_planning suite; the window
+// between the preview's pre-resolution and the plan's order read has no
+// deterministic injection point without new production hooks, so the proven
+// composition (planner enforcement + issuance revalidation + this seam test)
+// is the evidence — recorded in ADR-0055.
+func TestCopyPreviewReorderWindowFailsClosed(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newCopyTestFixture(t, handle)
+			bg := context.Background()
+			application, user, actor := fixture.setup(t)
+			fixture.grantCopyScope(t, application.ID, user.ID)
+			seedCopyContent(t, fixture.testFixture, application.ID)
+			// A third environment so a reorder can change prod's predecessor.
+			if _, err := fixture.environments.Create(bg, application.ID, "staging", "Name staging"); err != nil {
+				t.Fatalf("create staging: %v", err)
+			}
+			// Order is now [dev, prod, staging]; prod's predecessor is dev.
+
+			// The hook fires INSIDE the planner's snapshot, after the order
+			// read and predecessor resolution. Commit the reorder there:
+			// [dev, prod, staging] → [dev, staging, prod], so staging becomes
+			// prod's predecessor and the structure revision advances past the
+			// plan's bound revision.
+			reordered := false
+			fixture.service.copyPlanAfterOrderReadHook = func(ctx context.Context) {
+				if reordered {
+					return
+				}
+				reordered = true
+				if err := fixture.environments.Reorder(bg, application.ID, []string{"dev", "staging", "prod"}); err != nil {
+					t.Errorf("hook reorder: %v", err)
+				}
+			}
+			defer func() { fixture.service.copyPlanAfterOrderReadHook = nil }()
+
+			// The preview over the disturbed window: the plan itself does not
+			// tear (the repeatable-read snapshot cannot see the reorder), but
+			// the issuance revalidation reads the CURRENT structure revision
+			// through the DoTx transaction, sees the advance, and records the
+			// 409 — no receipt is minted over moved state.
+			receiptRowsBefore := fixture.countRows(t, handle, "receipt_records")
+			before := fixture.snapshotContent(t, handle, application.ID)
+			result, err := fixture.service.PreviewPreviousCopy(bg, actor, CopyPreviewCommand{
+				ApplicationSlug:       application.Slug,
+				TargetEnvironmentSlug: "prod",
+				IdempotencyKey:        nextPreviewKey(t, fixture.testFixture),
+			})
+			if err != nil {
+				t.Fatalf("reorder-window preview returned a fresh error: %v (want the recorded 409 outcome)", err)
+			}
+			if !reordered {
+				t.Fatal("the plan hook never fired — the reorder window was not exercised")
+			}
+			if result.Status != 409 || result.Code != CodeCopySnapshotChanged {
+				t.Fatalf("reorder-window preview status = %d code %q, want 409 %s (the issuance revalidation caught the structure-revision move)", result.Status, result.Code, CodeCopySnapshotChanged)
+			}
+			if got := fixture.countRows(t, handle, "receipt_records"); got != receiptRowsBefore {
+				t.Errorf("receipt rows after the reorder-window rejection = %d, want %d (no receipt minted over moved state)", got, receiptRowsBefore)
+			}
+			// Zero content writes: the recorded 409 commits only the
+			// idempotency record (the reorder itself touched no content rows).
+			fixture.requireUnchanged(t, handle, application.ID, before)
+			fixture.service.copyPlanAfterOrderReadHook = nil
+
+			// Positive control: a fresh preview now resolves the NEW
+			// predecessor — the reorder really committed and fresh requests
+			// see it.
+			fresh := fixture.copyPreview(t, actor, application.Slug, "prod")
+			if fresh.Plan.SourceEnvironment != "staging" {
+				t.Fatalf("fresh preview source = %q, want staging (the post-reorder predecessor)", fresh.Plan.SourceEnvironment)
+			}
+		})
+	}
+}
+
+// TestCopyPreviewStaleBasisRecordsCopySnapshotChanged proves the copy-preview
+// stale-basis rejection carries the COPY-SPECIFIC staleness code (fix round
+// ruling ux-1, ADR-0055) on both backends: a declared review basis that no
+// longer matches the planned state is a recorded 409 copy_snapshot_changed —
+// whose wire message names the truthful recovery (request a fresh copy
+// preview) even on a first page where no page was ever issued — and the
+// rejection mints no receipt. It also pins the R-Q phase-A ordering
+// structurally: the classification runs on the cheap metadata read before the
+// plan is paid (the handler re-verifies in-tx and records the same code).
+func TestCopyPreviewStaleBasisRecordsCopySnapshotChanged(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newCopyTestFixture(t, handle)
+			bg := context.Background()
+			application, user, actor := fixture.setup(t)
+			fixture.grantCopyScope(t, application.ID, user.ID)
+			seedCopyContent(t, fixture.testFixture, application.ID)
+
+			preview := fixture.copyPreview(t, actor, application.Slug, "prod")
+			// A concurrent target edit invalidates the declared basis.
+			if _, err := fixture.store.PutValue(bg, application.ID, "prod", "app", "hello", "en", "Concurrent edit"); err != nil {
+				t.Fatalf("concurrent edit: %v", err)
+			}
+			receiptRowsBefore := fixture.countRows(t, handle, "receipt_records")
+			result, err := fixture.service.PreviewPreviousCopy(bg, actor, CopyPreviewCommand{
+				ApplicationSlug:               application.Slug,
+				TargetEnvironmentSlug:         "prod",
+				ExpectedSourceContentRevision: preview.Plan.SourceVector.ContentRevision,
+				ExpectedTargetContentRevision: preview.Plan.TargetVector.ContentRevision,
+				ExpectedStructureRevision:     preview.Plan.TargetVector.StructureRevision,
+				IdempotencyKey:                nextPreviewKey(t, fixture.testFixture),
+			})
+			if err != nil {
+				t.Fatalf("stale-basis preview returned a fresh error: %v (want the recorded 409 outcome)", err)
+			}
+			if result.Status != 409 || result.Code != CodeCopySnapshotChanged {
+				t.Fatalf("stale-basis preview status = %d code %q, want 409 %s", result.Status, result.Code, CodeCopySnapshotChanged)
+			}
+			if got := fixture.countRows(t, handle, "receipt_records"); got != receiptRowsBefore {
+				t.Errorf("receipt rows after the stale-basis rejection = %d, want %d (the rejection minted nothing)", got, receiptRowsBefore)
+			}
+		})
+	}
+}
+
+// TestCopyApplyConcurrentEditComputeWindow proves the G-1 soundness homework
+// on both backends, barrier-synchronized with no wall-clock pacing: a
+// concurrent edit committed while the apply is in its phase-B COMPUTE window
+// (released by the CopyApplyAfterSnapshotReadHook, which fires after the
+// snapshot read commits and before the O(K×L) computation) is caught by the
+// phase-C bound-revision revalidation — a recorded 409 receipt_stale with
+// ZERO writes. NEVER a torn or lost write: the editor's text survives intact,
+// no outbox event appears, and the receipt is not consumed.
+func TestCopyApplyConcurrentEditComputeWindow(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			bg := context.Background()
+			proceed := make(chan struct{})
+			done := make(chan struct{})
+			var editErr error
+			hookFired := false
+
+			fixture := newCopyTestFixture(t, handle)
+			application, user, actor := fixture.setup(t)
+			fixture.grantCopyScope(t, application.ID, user.ID)
+			seedCopyContent(t, fixture.testFixture, application.ID)
+
+			fixture.service.copyApplyAfterSnapshotReadHook = func(ctx context.Context) {
+				hookFired = true
+				close(proceed) // release the editor goroutine
+				<-done         // barrier: wait until the edit committed
+			}
+			defer func() { fixture.service.copyApplyAfterSnapshotReadHook = nil }()
+
+			preview := fixture.copyPreview(t, actor, application.Slug, "prod")
+			receiptsBefore := fixture.countRows(t, handle, "receipt_records")
+
+			// The editor goroutine commits a real concurrent target edit the
+			// moment the apply enters its compute window (the phase-B snapshot
+			// has already committed, so the edit lands AFTER the plan's
+			// snapshot — exactly the window the phase-C revalidation exists
+			// for).
+			go func() {
+				<-proceed
+				_, editErr = fixture.store.PutValue(bg, application.ID, "prod", "app", "hello", "en", "Compute-window edit")
+				close(done)
+			}()
+
+			cmd, body := copyApplyBody(t, preview)
+			result := fixture.copyApply(t, actor, application.Slug, "prod", preview.Receipt.Token, cmd, body)
+			if editErr != nil {
+				t.Fatalf("concurrent edit: %v", editErr)
+			}
+			if !hookFired {
+				t.Fatal("the after-snapshot-read hook never fired — the compute window was not exercised")
+			}
+			// The phase-C revalidation sees the edit (the target content
+			// revision advanced past the plan's bound revision): recorded 409
+			// receipt_stale, zero writes.
+			if result.Status != 409 || result.Code != "receipt_stale" {
+				t.Fatalf("compute-window edit apply status = %d code %q, want 409 receipt_stale", result.Status, result.Code)
+			}
+			// NEVER a torn or lost write: the editor's text is intact, the prod
+			// revision advanced exactly once (the editor's own commit), and no
+			// outbox event or receipt consumption appeared.
+			prodRevision, err := domain.EnvironmentContentRevisionOn(bg, handle.DB, handle.Backend, application.ID, "prod")
+			if err != nil {
+				t.Fatalf("prod revision: %v", err)
+			}
+			if want := mustParseRevision(t, preview.Plan.TargetVector.ContentRevision) + 1; prodRevision != want {
+				t.Errorf("prod revision = %d, want %d (only the concurrent edit advanced it)", prodRevision, want)
+			}
+			targetValues := readEnvValues(t, fixture.testFixture, application.ID, "prod")
+			if got := targetValues["app/hello/en"]; got != "Compute-window edit" {
+				t.Errorf("prod cell app/hello/en = %q, want the concurrent edit %q (the rejected apply wrote nothing)", got, "Compute-window edit")
+			}
+			if got := fixture.countRows(t, handle, "outbox_events"); got != 0 {
+				t.Errorf("outbox events = %d, want 0 (no orphan event from the rejected apply)", got)
+			}
+			if got := fixture.countRows(t, handle, "receipt_records"); got != receiptsBefore {
+				t.Errorf("receipt rows = %d, want %d (the rejected apply consumed nothing)", got, receiptsBefore)
+			}
+		})
+	}
+}
+
+// TestCopyApplyStatementCountContentIndependent pins the apply flow's
+// in-transaction statement count (fix round ruling G-1, the P4-004 m4b
+// pattern) at the SQLite driver seam — the PostgreSQL driver is not
+// injectable through contract.Config, the same accepted seam the m4b pin and
+// internal/receipts/roundc_test.go use. The counter is reset inside the
+// before-tx hook, so only the DoTx window (phase C) is counted. The pin
+// asserts two things:
+//   - ZERO in-transaction SELECTs over the O(K×L) content tables
+//     (translation_keys / translation_values): phase C re-reads only the
+//     bound revisions (set-based, O(namespaces)) and executes the pre-computed
+//     mirror — never the content rows;
+//   - the in-transaction TOTAL is identical between a small-content run and
+//     a 50-namespace/200-key identical-content run carrying the SAME one-cell
+//     delta — the in-tx work is independent of K×L.
+func TestCopyApplyStatementCountContentIndependent(t *testing.T) {
+	counter := &copyPlanStatementCounter{}
+	ctx := context.Background()
+	handle, err := sqlite.OpenIsolated(ctx, contract.Config{
+		Backend:    contract.BackendSQLite,
+		Directory:  t.TempDir(),
+		DriverName: registerCopyPlanCountingDriver(t, counter),
+	})
+	if err != nil {
+		t.Fatalf("open isolated sqlite: %v", err)
+	}
+	defer func() { _ = handle.Close() }()
+	if err := migrations.Migrate(ctx, handle.DB, handle.Backend); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	fixture := newCopyTestFixture(t, handle)
+	bg := context.Background()
+	application, user, actor := fixture.setup(t)
+	fixture.grantCopyScope(t, application.ID, user.ID)
+
+	// The one-cell delta: both sides hold key app/hello with en+de; dev's en
+	// value differs from prod's — exactly one modified cell, no key changes.
+	put := func(env, ns, key, locale, value string) {
+		t.Helper()
+		if _, err := fixture.store.PutValue(bg, application.ID, env, ns, key, locale, value); err != nil {
+			t.Fatalf("PutValue %s/%s/%s/%s: %v", env, ns, key, locale, err)
+		}
+	}
+	put("dev", "app", "hello", "en", "Hello dev")
+	put("dev", "app", "hello", "de", "Hallo")
+	put("prod", "app", "hello", "en", "Hello prod")
+	put("prod", "app", "hello", "de", "Hallo")
+
+	// The counter resets inside the before-tx hook (after phase A/B, before
+	// DoTx), so the counted statements are exactly the phase-C window.
+	fixture.service.copyApplyBeforeTxHook = func(ctx context.Context) { counter.reset() }
+	defer func() { fixture.service.copyApplyBeforeTxHook = nil }()
+
+	apply := func() {
+		t.Helper()
+		preview := fixture.copyPreview(t, actor, application.Slug, "prod")
+		cmd, body := copyApplyBody(t, preview)
+		result := fixture.copyApply(t, actor, application.Slug, "prod", preview.Receipt.Token, cmd, body)
+		if result.Status != 200 {
+			t.Fatalf("apply status = %d code %q, want 200 (summary %s)", result.Status, result.Code, result.Summary)
+		}
+	}
+
+	// Run 1: small content (2 namespaces, 1 shared key).
+	apply()
+	smallInTx := counter.inTx.Load()
+	smallContentSelects := counter.inTxContentSelect.Load()
+	if smallContentSelects != 0 {
+		t.Fatalf("small run: in-tx content-table SELECTs = %d, want 0 (phase C must not read the O(K×L) content rows)", smallContentSelects)
+	}
+	if smallInTx == 0 {
+		t.Fatal("small run: the in-tx counter never fired — the reset hook window was not exercised")
+	}
+
+	// Re-open the same one-cell delta (the run-1 apply mirrored dev onto
+	// prod): dev's en value moves again.
+	put("dev", "app", "hello", "en", "Hello dev v2")
+
+	// Grow the application to 50 namespaces / 200 keys of IDENTICAL content on
+	// both sides — the row count grows ~200x, the delta stays one cell.
+	for i := 0; i < 48; i++ {
+		ns := fmt.Sprintf("ns%02d", i)
+		if _, err := fixture.namespaces.Add(bg, application.ID, ns, "Name "+ns); err != nil {
+			t.Fatalf("Add namespace %s: %v", ns, err)
+		}
+		for k := 0; k < 4; k++ {
+			key := fmt.Sprintf("k%02d", k)
+			for _, locale := range []string{"en", "de"} {
+				value := fmt.Sprintf("%s/%s/%s", ns, key, locale)
+				put("dev", ns, key, locale, value)
+				put("prod", ns, key, locale, value)
+			}
+		}
+	}
+
+	// Run 2: the same one-cell delta over the grown content.
+	apply()
+	bigInTx := counter.inTx.Load()
+	bigContentSelects := counter.inTxContentSelect.Load()
+	if bigContentSelects != 0 {
+		t.Fatalf("grown run: in-tx content-table SELECTs = %d, want 0", bigContentSelects)
+	}
+	if bigInTx != smallInTx {
+		t.Errorf("in-tx statement count grew with content: small = %d, grown (50 namespaces / 200 keys) = %d — the apply's write transaction must be independent of K×L", smallInTx, bigInTx)
 	}
 }
 

@@ -171,6 +171,27 @@ func (s *Store) InsertRunning(ctx context.Context, record *Record) (bool, error)
 	return won, nil
 }
 
+// DeleteRunning removes a durable RUNNING record without recording any
+// outcome (P4-006 fix round ruling G-2, recorded in ADR-0055). It is the
+// store half of the AbortWithoutRecord mechanism: when a handler aborts an
+// execution without recording, the running record must not survive — a
+// surviving running record would make same-key retries wait on a record no
+// owner will ever complete (bounded wait → 503) instead of re-electing and
+// re-executing fresh. The DELETE is scoped to state = 'running' so a
+// completed, aborted, or recovery_required record is never removed by this
+// path (fail-closed: only the record this execution itself inserted can be
+// removed, and only while it is still running).
+func (s *Store) DeleteRunning(ctx context.Context, scope Scope, keyText string) error {
+	del := s.backend.Rebind(`DELETE FROM idempotency_records
+		WHERE subject = ? AND operation = ? AND application_scope = ? AND idempotency_key = ? AND state = ?`)
+	_, err := s.db.ExecContext(ctx, del,
+		scope.Subject, scope.Operation, scope.ApplicationScope, keyText, string(StateRunning))
+	if err != nil {
+		return markStorage("delete running record", err)
+	}
+	return nil
+}
+
 // completeTx marks a running record completed with its known outcome inside
 // tx. When the caller passes the domain transaction, the completed outcome
 // commits atomically with the domain mutation (ADR-0011 section 4).
