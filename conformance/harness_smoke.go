@@ -81,6 +81,8 @@ var SuiteManifest = map[string]func() Suite{
 	"cli_translation_slice":      CLITranslationSliceSuite,
 	"cli_write_idempotency":      CLIWriteIdempotencySuite,
 	"cli_auth":                   CLIAuthSuite,
+	"cli_diff_copy":              CLIDiffCopySuite,
+	"cli_diff_copy_idempotency":  CLIDiffCopyIdempotencySuite,
 	"spa_translation_slice":      SPATranslationSliceSuite,
 	"spa_write_idempotency":      SPAWriteIdempotencySuite,
 	"spa_diff_copy":              SPADiffCopySuite,

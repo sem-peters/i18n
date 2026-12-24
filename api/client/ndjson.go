@@ -49,3 +49,41 @@ func WriteCellNDJSON(w io.Writer, cells []Cell, nextCursor *string) error {
 	}
 	return nil
 }
+
+// DetailCursorTrailer is the final NDJSON line of a diff-review detail
+// output, carrying the pagination cursor so it is never dropped (the same
+// rule CellCursorTrailer applies to cell lists). NextCursor is nil when the
+// page is the last.
+type DetailCursorTrailer struct {
+	SchemaVersion int     `json:"schemaVersion"`
+	Kind          string  `json:"kind"`
+	NextCursor    *string `json:"nextCursor"`
+}
+
+// DetailCursorTrailerKind is the kind value of the diff-review cursor
+// trailer line.
+const DetailCursorTrailerKind = "diff-detail-cursor"
+
+// WriteDetailNDJSON renders one page (or a collected walk) of diff-review
+// value details as NDJSON: each DiffDetail is one compact JSON line,
+// followed by exactly one DetailCursorTrailer line carrying the pagination
+// cursor. It mirrors WriteCellNDJSON's framing contract (buffered writer,
+// flushed before returning) so the diff-review NDJSON shape is defined once
+// in the public client and testable by the conformance suite against the
+// real server (P4-009, CLT-004).
+func WriteDetailNDJSON(w io.Writer, details []DiffDetail, nextCursor *string) error {
+	buffered := bufio.NewWriter(w)
+	encoder := json.NewEncoder(buffered)
+	for _, detail := range details {
+		if err := encoder.Encode(detail); err != nil {
+			return &Error{Code: CodeLocalInternalError, Message: "could not encode an NDJSON detail line", err: err}
+		}
+	}
+	if err := encoder.Encode(DetailCursorTrailer{SchemaVersion: 1, Kind: DetailCursorTrailerKind, NextCursor: nextCursor}); err != nil {
+		return &Error{Code: CodeLocalInternalError, Message: "could not encode the NDJSON cursor trailer", err: err}
+	}
+	if err := buffered.Flush(); err != nil {
+		return &Error{Code: CodeLocalInternalError, Message: "could not write the NDJSON output", err: err}
+	}
+	return nil
+}

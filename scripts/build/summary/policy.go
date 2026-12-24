@@ -142,6 +142,12 @@ func buildSuitePolicyRegistry() map[suitePolicyKey]SuitePolicy {
 	register(workflowPolicy(KindE2E, "cli_write_idempotency", []string{"cli"}, map[string][]string{
 		"cli": {"replay_and_payload_mismatch", "expiry_410_no_reexecution", "concurrent_single_flight"},
 	}, []string{"API-008", "CLT-004"}))
+	register(workflowPolicy(KindE2E, "cli_diff_copy", []string{"cli"}, map[string][]string{
+		"cli": {"diff_preview_and_paginated_review", "copy_preview_apply_snapshot_refresh", "exact_replace_preview_apply", "stale_409_fresh_preview_recovery"},
+	}, []string{"API-008", "CLT-003", "CLT-004", "DFF-004", "DFF-006", "DFF-007"}))
+	register(workflowPolicy(KindE2E, "cli_diff_copy_idempotency", []string{"cli"}, map[string][]string{
+		"cli": {"apply_replay_original_result", "payload_mismatch_409", "expired_key_410", "receipt_expiry_409", "concurrent_same_key_single_flight", "apply_without_receipt_refused"},
+	}, []string{"API-008", "CLT-004", "DFF-004"}))
 	register(workflowPolicy(KindE2E, "bulk_workflows", []string{"cli", "spa"}, map[string][]string{
 		"cli": {"cli_snapshot_export", "cli_canonical_upsert", "cli_pagination", "cli_machine_readable_results"},
 		"spa": {"spa_snapshot_export", "spa_canonical_upsert", "spa_pagination", "spa_machine_readable_results"},

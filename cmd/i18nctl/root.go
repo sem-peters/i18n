@@ -147,7 +147,7 @@ configuration directory (CLT-005).`,
 			}
 			// MAJOR-3: NDJSON is only valid on commands that declare support.
 			if format == outputNDJSON && command.Annotations[annotationNDJSON] != "true" {
-				return usageError(fmt.Errorf("output format %q is only supported by the list command", value))
+				return usageError(fmt.Errorf("output format %q is only supported by the commands that declare NDJSON support (list, diff review)", value))
 			}
 			deps.out.format = format
 			return nil
@@ -171,7 +171,7 @@ configuration directory (CLT-005).`,
 
 	command.PersistentFlags().StringVar(&deps.flagProfile, "profile", "", "named profile (env: I18N_PROFILE)")
 	command.PersistentFlags().StringVar(&deps.flagServer, "server", "", "installation URL (env: I18N_SERVER)")
-	command.PersistentFlags().StringVar(&deps.flagOutput, "output", "", "output format: json or ndjson (ndjson is list-only; env: I18N_OUTPUT)")
+	command.PersistentFlags().StringVar(&deps.flagOutput, "output", "", "output format: json or ndjson (ndjson on list and diff review; env: I18N_OUTPUT)")
 
 	command.AddCommand(
 		newGetCommand(deps),
@@ -180,6 +180,9 @@ configuration directory (CLT-005).`,
 		newDeleteCommand(deps),
 		newExportCommand(deps),
 		newImportCommand(deps),
+		newDiffCommand(deps),
+		newCopyPreviousCommand(deps),
+		newExactReplaceCommand(deps),
 		newLoginCommand(deps),
 		newLogoutCommand(deps),
 		newStatusCommand(deps),
