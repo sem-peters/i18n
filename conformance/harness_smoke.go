@@ -114,6 +114,7 @@ var SuiteManifest = map[string]func() Suite{
 	"realtime_recovery":          RealtimeRecoverySuite,
 	"replay_compaction":          ReplayCompactionSuite,
 	"websocket_authorization":    WebSocketAuthorizationSuite,
+	"auto_translation":           AutoTranslationSuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {
