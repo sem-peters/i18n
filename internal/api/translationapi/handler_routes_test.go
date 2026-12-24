@@ -19,6 +19,7 @@ import (
 	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/identity"
 	"github.com/sempeters/i18n/internal/migrations"
+	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/receipts"
 	"github.com/sempeters/i18n/internal/reqscope"
 	"github.com/sempeters/i18n/internal/secrets"
@@ -187,6 +188,32 @@ func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook 
 	if err != nil {
 		t.Fatalf("receipts.NewService: %v", err)
 	}
+	// P4-006 fix round ruling O-1 (ADR-0055 §24): wire the outbox appender and
+	// the tx-bound cache-less authorization factory exactly as production wires
+	// them (cmd/server/api.go), so the copy-apply route is exercisable from
+	// this fixture too. Additive: no pre-existing test exercises the apply
+	// route here (verified by grep before the change).
+	outboxAppender, err := outbox.NewAppender(db, handle.Backend, outbox.WithClock(clock.Now))
+	if err != nil {
+		t.Fatalf("NewAppender(outbox): %v", err)
+	}
+	engineOn := func(dbh domain.DBTX) *authz.Engine {
+		txLookup := domain.ExistingUserLookupFunc(func(ctx context.Context, id string) (domain.ExistingUser, error) {
+			user, err := users.ByIDTx(ctx, dbh, id)
+			if err != nil {
+				return domain.ExistingUser{}, domain.ErrUserNotFound
+			}
+			return domain.ExistingUser{ID: user.ID}, nil
+		})
+		return authz.NewEngine(
+			authz.NewSubjectGrantReader(
+				domain.NewGrantStore(dbh, handle.Backend, txLookup, storeOptions...),
+				domain.NewAPIKeyStore(dbh, handle.Backend, apiKeyHMAC, storeOptions...),
+			),
+			&authz.IdentityMarkerReaderOn{Users: users, DB: dbh},
+			authz.WithClock(clock.Now),
+		)
+	}
 	service, err := translations.NewService(translations.Config{
 		DB:           db,
 		Rebind:       handle.Backend,
@@ -198,6 +225,8 @@ func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook 
 		Engine:       engine,
 		Idempotency:  idem,
 		Receipts:     receiptService,
+		Outbox:       outboxAppender,
+		EngineOn:     engineOn,
 		// Round-D close-out: the after-snapshot-read barrier hook (R-K(2)),
 		// wired by the export-timeout gate test; nil for every other caller.
 		PreviewAfterSnapshotReadHook: hook,
@@ -254,7 +283,10 @@ func newRoutesFixtureWithHookAndOptions(t testing.TB, cfg contract.Config, hook 
 	if err != nil {
 		t.Fatalf("create api key: %v", err)
 	}
-	for _, scope := range []domain.Scope{domain.ScopeContentRead, domain.ScopeContentWrite} {
+	// ScopeEnvironmentCopy added for the P4-006 fix round ruling O-1 apply-route
+	// overload-controls test (copy_controls_test.go): the apply route requires
+	// environment:copy on the caller's grant.
+	for _, scope := range []domain.Scope{domain.ScopeContentRead, domain.ScopeContentWrite, domain.ScopeEnvironmentCopy} {
 		if _, err := apiKeys.Grant(bg, application.ID, key.ID, scope); err != nil {
 			t.Fatalf("grant %s: %v", scope, err)
 		}

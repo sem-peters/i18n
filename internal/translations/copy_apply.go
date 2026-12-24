@@ -1555,6 +1555,14 @@ func (s *Service) ApplyPreviousCopy(ctx context.Context, actor Actor, cmd CopyAp
 		if errors.As(err, &abortErr) {
 			return CopyApplyResult{}, abortErr.Cause
 		}
+		// O-1 (coordinator ruling, recorded in ADR-0055 §24): a request
+		// cancellation returns FRESH — the primitive removed the running
+		// record for a pre-commit cancellation (the key is not poisoned; a
+		// same-key retry re-executes), and a pre-primitive cancellation
+		// never created one. Never mapped to a 500 or recovery_required.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return CopyApplyResult{}, err
+		}
 		return CopyApplyResult{}, mapIdempotencyError(err)
 	}
 

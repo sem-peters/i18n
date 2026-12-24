@@ -163,7 +163,7 @@ func (s *Service) Do(ctx context.Context, request Request, handler Handler) (Res
 	}
 	return s.execute(ctx, request, func(txCtx context.Context, tx *sql.Tx) (Outcome, error) {
 		return handler(txCtx)
-	}, false, sql.LevelDefault)
+	}, false, DoTxOptions{})
 }
 
 // DoTxOptions controls the domain transaction begun for one DoTx call.
@@ -179,6 +179,11 @@ type DoTxOptions struct {
 	// Isolation is the sql.IsolationLevel of the domain transaction.
 	// sql.LevelDefault (the zero value) means the backend default.
 	Isolation sql.IsolationLevel
+	// Hooks are optional transaction-boundary hooks passed through to
+	// contract.WithTx — the repo's established failure-injection seam,
+	// used to prove the pre-commit vs post-commit cancellation windows
+	// (coordinator ruling O-1, recorded in ADR-0055 §24). Nil in production.
+	Hooks contract.TxHooks
 }
 
 // DoTx executes one idempotent mutation inside a domain transaction; the
@@ -200,14 +205,14 @@ func (s *Service) DoTxWithOptions(ctx context.Context, request Request, handler 
 	if handler == nil {
 		return Result{}, fmt.Errorf("idempotency: nil handler")
 	}
-	return s.execute(ctx, request, handler, true, options.Isolation)
+	return s.execute(ctx, request, handler, true, options)
 }
 
 // execute implements the shared ADR-0011 section 3 processing order for Do
 // and DoTx. when transactional is false the handler runs without a domain
 // transaction and the completed outcome persists in an idempotency-only
-// transaction afterwards. isolation applies only to the transactional path.
-func (s *Service) execute(ctx context.Context, request Request, handler TxHandler, transactional bool, isolation sql.IsolationLevel) (Result, error) {
+// transaction afterwards. options apply only to the transactional path.
+func (s *Service) execute(ctx context.Context, request Request, handler TxHandler, transactional bool, options DoTxOptions) (Result, error) {
 	if err := request.Scope.Validate(); err != nil {
 		return Result{}, err
 	}
@@ -275,7 +280,7 @@ func (s *Service) execute(ctx context.Context, request Request, handler TxHandle
 			s.finishInflight(request, call)
 			continue
 		}
-		return s.runLeader(ctx, request, call, handler, transactional, expiry, isolation)
+		return s.runLeader(ctx, request, call, handler, transactional, expiry, options)
 	}
 }
 
@@ -437,7 +442,7 @@ func (s *Service) replayResult(record *Record, now time.Time) Result {
 // waiters always observe the durable result. The expiry is passed from
 // execute so the returned Record is constructed directly — no post-completion
 // re-read round trip.
-func (s *Service) runLeader(ctx context.Context, request Request, call *inflightCall, handler TxHandler, transactional bool, expiry time.Time, isolation sql.IsolationLevel) (Result, error) {
+func (s *Service) runLeader(ctx context.Context, request Request, call *inflightCall, handler TxHandler, transactional bool, expiry time.Time, options DoTxOptions) (Result, error) {
 	defer s.finishInflight(request, call)
 
 	var outcome Outcome
@@ -462,7 +467,7 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 		// TxHandler), validateOutcome is pure, and completeTx writes through
 		// tx. MarkRecoveryRequired below runs only after WithTx has returned
 		// and the tx is closed.
-		err := contract.WithTx(ctx, s.db, contract.TxOptions{Isolation: isolation}, func(txCtx context.Context, tx *sql.Tx) error {
+		err := contract.WithTx(ctx, s.db, contract.TxOptions{Isolation: options.Isolation, Hooks: options.Hooks}, func(txCtx context.Context, tx *sql.Tx) error {
 			var err error
 			outcome, err = handler(txCtx, tx)
 			if err != nil {
@@ -477,6 +482,11 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 			return s.store.completeTx(txCtx, tx, request.Scope, request.KeyText, outcome, completedAt)
 		})
 		if err != nil {
+			// All post-error record cleanup runs on a cancellation-stripped
+			// context: under a request cancellation the request ctx itself is
+			// done, and a cleanup issued through it would fail and leave the
+			// record running (coordinator ruling O-1, ADR-0055 §24).
+			cleanupCtx := context.WithoutCancel(ctx)
 			// The domain transaction rolled back (or its commit outcome is
 			// unknown). A handler abort without recording (P4-006 fix round
 			// ruling G-2) removes the running record so a same-key retry
@@ -484,34 +494,76 @@ func (s *Service) runLeader(ctx context.Context, request Request, call *inflight
 			// unchanged — never a recorded outcome, never recovery_required.
 			var signal *abortSignal
 			if errors.As(err, &signal) {
-				if derr := s.store.DeleteRunning(ctx, request.Scope, request.KeyText); derr != nil {
+				if derr := s.store.DeleteRunning(cleanupCtx, request.Scope, request.KeyText); derr != nil {
 					// Fail closed: if the running record cannot be removed,
 					// fall back to recovery_required rather than leaving a
 					// running record no owner will complete.
-					_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+					_ = s.store.MarkRecoveryRequired(cleanupCtx, request.Scope, request.KeyText)
 					return Result{}, errRecoveryRequired(err)
 				}
 				return Result{}, &AbortError{Cause: signal.cause}
 			}
+			// Coordinator ruling O-1 (P4-006 fix round, recorded in ADR-0055
+			// §24) — cancellation window semantics. contract.WithTx
+			// distinguishes the windows: a callback/begin/before-commit
+			// failure rolls back (the outcome is KNOWN — nothing committed),
+			// while *CommitOutcomeUnknown / *PostCommitError mean the commit
+			// may have or did happen (the outcome is UNCERTAIN).
+			var commitUnknown *contract.CommitOutcomeUnknown
+			var postCommit *contract.PostCommitError
+			if errors.As(err, &commitUnknown) || errors.As(err, &postCommit) {
+				// Ambiguous post-commit window: the existing designed
+				// behavior — recovery_required, never auto-re-executed.
+				_ = s.store.MarkRecoveryRequired(cleanupCtx, request.Scope, request.KeyText)
+				return Result{}, errRecoveryRequired(err)
+			}
+			// Pre-commit cancellation: the request context was canceled or
+			// its deadline passed and the error surfaced before commit, so
+			// the transaction rolled back with certainty. The key must NOT be
+			// poisoned: remove the running record (fail-closed fallback to
+			// recovery_required if the removal fails) and return the
+			// cancellation fresh — a same-key retry re-elects and re-executes.
+			// The cause is the context error itself when the request context
+			// is done: the cancellation is the root cause and the storage
+			// error that surfaced it is only the messenger (domain storage
+			// wrapping flattens causes to text, so the chain alone cannot
+			// carry it). The HTTP layer maps a deadline to the registered
+			// retryable 503 overloaded; a raw client cancellation keeps its
+			// pinned mapping.
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				if derr := s.store.DeleteRunning(cleanupCtx, request.Scope, request.KeyText); derr != nil {
+					_ = s.store.MarkRecoveryRequired(cleanupCtx, request.Scope, request.KeyText)
+					return Result{}, errRecoveryRequired(err)
+				}
+				cause := err
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					cause = ctxErr
+				}
+				return Result{}, &AbortError{Cause: cause}
+			}
 			// Persist recovery_required in an idempotency-only
 			// transaction; the content changes are gone either way, and the
 			// record is never automatically re-executed.
-			_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+			_ = s.store.MarkRecoveryRequired(cleanupCtx, request.Scope, request.KeyText)
 			return Result{}, errRecoveryRequired(err)
 		}
 	} else {
 		var err error
 		outcome, err = handler(ctx, nil)
 		if err != nil {
+			// Non-transactional path: no rollback guarantee exists, so the
+			// O-1 pre-commit cancellation conversion does NOT apply here —
+			// only the explicit handler abort (G-2) removes the record.
+			cleanupCtx := context.WithoutCancel(ctx)
 			var signal *abortSignal
 			if errors.As(err, &signal) {
-				if derr := s.store.DeleteRunning(ctx, request.Scope, request.KeyText); derr != nil {
-					_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+				if derr := s.store.DeleteRunning(cleanupCtx, request.Scope, request.KeyText); derr != nil {
+					_ = s.store.MarkRecoveryRequired(cleanupCtx, request.Scope, request.KeyText)
 					return Result{}, errRecoveryRequired(err)
 				}
 				return Result{}, &AbortError{Cause: signal.cause}
 			}
-			_ = s.store.MarkRecoveryRequired(ctx, request.Scope, request.KeyText)
+			_ = s.store.MarkRecoveryRequired(cleanupCtx, request.Scope, request.KeyText)
 			return Result{}, errRecoveryRequired(err)
 		}
 		if err := s.validateOutcome(outcome); err != nil {

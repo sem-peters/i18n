@@ -424,9 +424,14 @@ func (h *Handler) writeCopyPreviewReplayEnvelope(w http.ResponseWriter, result t
 // MutationResult response contract (mutation-result-v1 on first execution,
 // idempotent-replay-v1 on replay, the structured error envelope on a recorded
 // failure).
+//
+// Overload controls (coordinator ruling O-1, recorded in ADR-0055 §24): the
+// apply keeps the concurrency semaphore and the per-subject rate bucket
+// (bounding concurrent heavy writes is correct overload protection) but does
+// NOT inherit the read-calibrated export timeout — acquireApplyControls.
 func (h *Handler) handleCopyPreviousApply(w http.ResponseWriter, r *http.Request) {
 	var ok bool
-	r, release, ok := h.acquirePreviewControls(w, r)
+	r, release, ok := h.acquireApplyControls(w, r)
 	if !ok {
 		return
 	}

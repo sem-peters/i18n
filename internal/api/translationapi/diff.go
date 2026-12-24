@@ -641,6 +641,25 @@ func diffReviewKeySummaryWire(summary domain.DiffKeySummary) map[string]any {
 // configured export timeout bounds the whole handler invocation. It returns
 // the (possibly deadline-bound) request and a release function.
 func (h *Handler) acquirePreviewControls(w http.ResponseWriter, r *http.Request) (*http.Request, func(), bool) {
+	return h.acquireOverloadControls(w, r, true)
+}
+
+// acquireApplyControls runs the overload gates of the copy-apply write
+// mutation: the SAME concurrency semaphore and (separately) the same
+// per-subject rate bucket as the preview routes, but WITHOUT the export
+// timeout component (coordinator ruling O-1, recorded in ADR-0055 §24): a
+// read-calibrated timeout can cancel a long write apply mid-transaction.
+// An apply-specific timeout, if ever desired, must be separately configured
+// with a default accommodating the DFF-006 budget (>= 10s wall) — simplest:
+// no apply timeout by default.
+func (h *Handler) acquireApplyControls(w http.ResponseWriter, r *http.Request) (*http.Request, func(), bool) {
+	return h.acquireOverloadControls(w, r, false)
+}
+
+// acquireOverloadControls is the shared semaphore gate; withTimeout selects
+// whether the configured export timeout also bounds the invocation (true for
+// the read-heavy preview/review routes, false for the copy-apply write).
+func (h *Handler) acquireOverloadControls(w http.ResponseWriter, r *http.Request, withTimeout bool) (*http.Request, func(), bool) {
 	if h.exportSemaphore != nil {
 		if !h.exportSemaphore.Acquire() {
 			h.errors.write(w, http.StatusServiceUnavailable, CodeOverloaded, staticMessage(CodeOverloaded), true, h.effectiveRetryAfterSeconds())
@@ -652,7 +671,7 @@ func (h *Handler) acquirePreviewControls(w http.ResponseWriter, r *http.Request)
 			h.exportSemaphore.Release()
 		}
 	}
-	if h.exportTimeout > 0 {
+	if withTimeout && h.exportTimeout > 0 {
 		ctx, cancel := h.exportTimeoutCtx(r.Context())
 		return r.WithContext(ctx), func() { cancel(); release() }, true
 	}

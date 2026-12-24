@@ -1499,6 +1499,86 @@ func TestCopyApplyConcurrentEditComputeWindow(t *testing.T) {
 	}
 }
 
+// TestCopyApplyPreCommitCancellation proves coordinator ruling O-1's
+// pre-commit cancellation semantics end to end on both backends (recorded in
+// ADR-0055 §24): a request-context cancellation that surfaces inside the
+// apply transaction (injected deterministically through the after-writes
+// hook, before the outbox append) rolls the whole transaction back, removes
+// the running idempotency record, and returns the cancellation FRESH — never
+// recovery_required. The key is NOT poisoned: a same-key retry with a
+// healthy context re-elects and executes (the outbox event count is the
+// execution counter). Zero writes: no partial mirror, no orphan event, no
+// consumed receipt.
+func TestCopyApplyPreCommitCancellation(t *testing.T) {
+	for _, backend := range []contract.Backend{contract.BackendSQLite, contract.BackendPostgreSQL} {
+		t.Run(backend.String(), func(t *testing.T) {
+			handle := openTestDB(t, backend)
+			fixture := newCopyTestFixture(t, handle)
+			bg := context.Background()
+			application, user, actor := fixture.setup(t)
+			fixture.grantCopyScope(t, application.ID, user.ID)
+			seedCopyContent(t, fixture.testFixture, application.ID)
+
+			preview := fixture.copyPreview(t, actor, application.Slug, "prod")
+			cmd, body := copyApplyBody(t, preview)
+			cmd.ApplicationSlug = application.Slug
+			cmd.TargetEnvironmentSlug = "prod"
+			cmd.ReceiptToken = preview.Receipt.Token
+			cmd.Body = body
+			cmd.IdempotencyKey = nextPreviewKey(t, fixture.testFixture)
+
+			reqCtx, cancel := context.WithCancel(bg)
+			defer cancel()
+			cancelled := false
+			fixture.service.copyApplyAfterWritesHook = func(hookCtx context.Context) error {
+				if cancelled {
+					return nil
+				}
+				cancelled = true
+				cancel() // fire the cancellation inside the apply transaction
+				return nil
+			}
+			defer func() { fixture.service.copyApplyAfterWritesHook = nil }()
+
+			before := fixture.snapshotContent(t, handle, application.ID)
+			recordsBefore := fixture.countRows(t, handle, "idempotency_records")
+			_, err := fixture.service.ApplyPreviousCopy(reqCtx, actor, cmd)
+			if !cancelled {
+				t.Fatal("the after-writes hook never fired — the in-transaction window was not exercised")
+			}
+			// The cancellation returns FRESH (the AbortError cause), carrying
+			// context.Canceled — never recovery_required, never a 500 mapping.
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled apply error = %v, want a fresh error carrying context.Canceled", err)
+			}
+			var idemErr *idempotency.Error
+			if errors.As(err, &idemErr) && idemErr.Code == "idempotency_recovery_required" {
+				t.Fatalf("cancellation surfaced as recovery_required — the key would be poisoned: %v", err)
+			}
+			// Zero writes: the staged mirror writes rolled back with the
+			// transaction; no orphan event; the receipt was not consumed.
+			fixture.requireUnchanged(t, handle, application.ID, before)
+			// The running record was removed: the key is not poisoned.
+			if got := fixture.countRows(t, handle, "idempotency_records"); got != recordsBefore {
+				t.Fatalf("idempotency records = %d, want %d (the aborted execution left no durable record)", got, recordsBefore)
+			}
+
+			// Same-key retry with a healthy context re-elects and executes.
+			eventsBefore := fixture.countRows(t, handle, "outbox_events")
+			result, err := fixture.service.ApplyPreviousCopy(bg, actor, cmd)
+			if err != nil {
+				t.Fatalf("same-key retry after cancellation: %v", err)
+			}
+			if result.Status != 200 || result.Replayed {
+				t.Fatalf("retry status = %d replayed = %v, want a fresh 200 execution (key not poisoned)", result.Status, result.Replayed)
+			}
+			if got := fixture.countRows(t, handle, "outbox_events"); got != eventsBefore+1 {
+				t.Errorf("outbox events after retry = %d, want %d (exactly one fresh execution)", got, eventsBefore+1)
+			}
+		})
+	}
+}
+
 // TestCopyApplyStatementCountContentIndependent pins the apply flow's
 // in-transaction statement count (fix round ruling G-1, the P4-004 m4b
 // pattern) at the SQLite driver seam — the PostgreSQL driver is not
