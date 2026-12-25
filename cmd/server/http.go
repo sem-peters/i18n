@@ -32,11 +32,17 @@ func newHandler(checker health.Checker, identityHandler http.Handler) (http.Hand
 // surface unmounted, preserving the pre-P2-014 behavior the pinned tests
 // assert (API misses fall through to the SPA handler, which answers 404).
 func newHandlerWithAPI(checker health.Checker, identityHandler, apiHandler http.Handler) (http.Handler, error) {
+	return newHandlerWithAPIAndMetrics(checker, identityHandler, apiHandler, nil)
+}
+
+// newHandlerWithAPIAndMetrics is newHandlerWithAPI plus the protected
+// metrics endpoint (P8-006).
+func newHandlerWithAPIAndMetrics(checker health.Checker, identityHandler, apiHandler, metricsHandler http.Handler) (http.Handler, error) {
 	spaHandler, err := spa.NewHandler()
 	if err != nil {
 		return nil, fmt.Errorf("construct production SPA handler: %w", err)
 	}
-	return newRouteMuxWithAPI(spaHandler, checker, identityHandler, apiHandler), nil
+	return newRouteMuxWithAPIAndMetrics(spaHandler, checker, identityHandler, apiHandler, metricsHandler), nil
 }
 
 func newRouteMux(spaHandler http.Handler, checker health.Checker, identityHandler http.Handler) *http.ServeMux {
@@ -44,6 +50,16 @@ func newRouteMux(spaHandler http.Handler, checker health.Checker, identityHandle
 }
 
 func newRouteMuxWithAPI(spaHandler http.Handler, checker health.Checker, identityHandler, apiHandler http.Handler) *http.ServeMux {
+	return newRouteMuxWithAPIAndMetrics(spaHandler, checker, identityHandler, apiHandler, nil)
+}
+
+// newRouteMuxWithAPIAndMetrics is newRouteMuxWithAPI plus the protected
+// Prometheus metrics endpoint (P8-006, OPS-003). A nil metricsHandler
+// leaves /metrics unmounted (a 404 through the SPA catch-all's API-miss
+// rule), preserving the pre-P8-006 behavior the pinned tests assert. The
+// metrics handler arrives already wrapped in the reqscope Authenticator by
+// the composition root.
+func newRouteMuxWithAPIAndMetrics(spaHandler http.Handler, checker health.Checker, identityHandler, apiHandler, metricsHandler http.Handler) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleLiveness)
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +67,14 @@ func newRouteMuxWithAPI(spaHandler http.Handler, checker health.Checker, identit
 	})
 	mux.HandleFunc("GET /healthz/", http.NotFound)
 	mux.HandleFunc("GET /readyz/", http.NotFound)
+	if metricsHandler != nil {
+		// Protected operational telemetry: the handler itself enforces
+		// instance-administrator authorization; the composition root wraps
+		// it in the reqscope Authenticator so unauthenticated requests fail
+		// closed with 401 before any route logic.
+		mux.Handle("GET /metrics", metricsHandler)
+		mux.HandleFunc("GET /metrics/", http.NotFound)
+	}
 	if identityHandler != nil {
 		// The identity handler routes POST /v1/auth/login and GET
 		// /v1/auth/csrf itself. Method-specific subtree mounts keep every

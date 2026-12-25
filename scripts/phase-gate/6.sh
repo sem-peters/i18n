@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# scripts/phase-gate/5.sh — Phase 5 exit gate (standalone, pure bash + go).
+#
+# Invoked by the verification dispatcher:
+#   make phase-gate PHASE=6
+#     -> scripts/build/run-suite.sh phase-gate 6
+#       -> scripts/phase-gate/5.sh   (this file)
+#
+# Phase 5 exit gate (docs/implementation-plan.md, "Phase 5 exit gate"):
+# SPA live editing converges through authorized push and snapshot refresh;
+# CLI convergence is proven by invoking mandatory sync after edits, copy,
+# exact replace, disconnects, compaction, and crashes, without automatic
+# non-watch detection; same-value conflicts are explicit and presence remains
+# scope-filtered. CLI watch remains optional and is not required by this gate.
+#
+# This script is deliberately standalone: it does NOT source
+# scripts/phase-gate/common.sh or scripts/conformance/common.sh (both require
+# node, which is not available in this environment). All suites run
+# SEQUENTIALLY so PostgreSQL connections are never exhausted, and the direct
+# go test invocation uses -p 1.
+
+root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root_dir"
+umask 077
+
+if [[ -n "${GOROOT:-}" && -d "$GOROOT/bin" ]]; then
+  PATH="$GOROOT/bin:$PATH"
+fi
+if [[ -n "${GOPATH:-}" && -d "$GOPATH/bin" ]]; then
+  PATH="$GOPATH/bin:$PATH"
+fi
+export PATH
+
+kind="${I18N_SUITE_KIND:-phase-gate}"
+selector="${I18N_SUITE_SELECTOR:-6}"
+summary_file="${I18N_SUMMARY_FILE:-}"
+evidence_dir="${I18N_EVIDENCE_DIR:-}"
+
+requirements="API-008,AUTH-003,CLT-003,CLT-004,CLT-006,DOM-004,DOM-011,OPS-004,OPS-005,RT-003,SEC-003,TR-001,TR-002,TR-003,TR-004,TR-005,TR-006,TR-007,TR-008,TR-009"
+
+started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+json_quote() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\b'/\\b}
+  value=${value//$'\f'/\\f}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\t'/\\t}
+  printf '"%s"' "$value"
+}
+
+requirements_json_array() {
+  local IFS=','
+  local ids=($requirements)
+  local out="" id
+  for id in "${ids[@]}"; do
+    if [[ -n "$out" ]]; then out+=","; fi
+    out+="$(json_quote "$id")"
+  done
+  printf '[%s]' "$out"
+}
+
+extract_backend_status() {
+  local file="$1" backend="$2"
+  local match
+  match="$(grep -o "\"backend\":\"$backend\",\"status\":\"[a-z_]*\"" "$file" 2>/dev/null | head -1 || true)"
+  if [[ -n "$match" ]]; then
+    printf '%s' "$match" | sed -E 's/.*"status":"([a-z_]+)".*/\1/'
+  fi
+}
+
+if [[ -z "$evidence_dir" ]]; then
+  mkdir -p "$root_dir/.tmp"
+  evidence_dir="$(mktemp -d "$root_dir/.tmp/phase-gate-6.XXXXXXXX")"
+  chmod 700 "$evidence_dir"
+fi
+result_file="$evidence_dir/phase-gate-6-result.json"
+
+summary_written=0
+suite_entries=()
+sqlite_leg_entries=()
+postgres_leg_entries=()
+failed_suites=()
+leg_problems=()
+
+write_result_file() {
+  local finished_at="$1"
+  local result_status="passed"
+  if [[ "${#failed_suites[@]}" -gt 0 || "${#leg_problems[@]}" -gt 0 ]]; then
+    result_status="failed"
+  fi
+  local joined="" entry
+  for entry in "${suite_entries[@]}"; do
+    if [[ -n "$joined" ]]; then joined+=","; fi
+    joined+="$entry"
+  done
+  local failed_json="" name
+  for name in "${failed_suites[@]}" "${leg_problems[@]}"; do
+    if [[ -n "$failed_json" ]]; then failed_json+=","; fi
+    failed_json+="$(json_quote "$name")"
+  done
+  printf '{"schemaVersion":"i18n.phase-gate-result.v1","phase":5,"status":%s,"startedAt":%s,"finishedAt":%s,"suites":[%s],"failedSuites":[%s]}\n' \
+    "$(json_quote "$result_status")" "$(json_quote "$started_at")" \
+    "$(json_quote "$finished_at")" "$joined" "$failed_json" > "$result_file"
+  chmod 600 "$result_file" 2>/dev/null || true
+}
+
+emit_failed_envelope() {
+  local code="$1" message="$2" exit_code="$3"
+  local finished_at
+  finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  write_result_file "$finished_at"
+  local emit_args=(emit --kind phase-gate --suite 6 --status failed
+    --error-code "$code" --error-message "$message"
+    --requirements "$requirements")
+  if [[ -f "$result_file" ]]; then
+    emit_args+=(--result-file "$result_file")
+  fi
+  set +e
+  go run ./scripts/build/summarycmd "${emit_args[@]}" > "$summary_file"
+  local emit_exit=$?
+  set -e
+  if [[ "$emit_exit" -ne 0 || ! -s "$summary_file" ]]; then
+    printf '{"schemaVersion":"i18n.verification-result.v1","kind":"phase-gate","suite":"6","status":"failed","startedAt":%s,"finishedAt":%s,"requirements":%s,"backends":[],"error":{"code":%s,"message":%s}}\n' \
+      "$(json_quote "$started_at")" "$(json_quote "$finished_at")" \
+      "$(requirements_json_array)" "$(json_quote "$code")" \
+      "$(json_quote "$message")" > "$summary_file"
+  fi
+  chmod 600 "$summary_file" 2>/dev/null || true
+  summary_written=1
+  printf 'phase-gate 6: FAILED [%s] %s\n' "$code" "$message" >&2
+  exit "$exit_code"
+}
+
+build_leg_json() {
+  local backend="$1"
+  shift
+  local entries=("$@")
+  local joined="" entry
+  for entry in "${entries[@]}"; do
+    if [[ -n "$joined" ]]; then joined+=","; fi
+    joined+="$entry"
+  done
+  printf '{"backend":%s,"status":"passed","result":{"real_backend":true,"suites":[%s],"passedCount":%d,"totalCount":%d}}' \
+    "$(json_quote "$backend")" "$joined" "${#entries[@]}" "${#entries[@]}"
+}
+
+emit_passed_envelope() {
+  local finished_at="$1"
+  local envelope
+  envelope="$(printf '{"schemaVersion":"i18n.verification-result.v1","kind":"phase-gate","suite":"6","status":"passed","startedAt":%s,"finishedAt":%s,"requirements":%s,"backends":[%s,%s],"result":%s}' \
+    "$(json_quote "$started_at")" "$(json_quote "$finished_at")" \
+    "$(requirements_json_array)" \
+    "$(build_leg_json sqlite "${sqlite_leg_entries[@]}")" \
+    "$(build_leg_json postgres "${postgres_leg_entries[@]}")" \
+    "$(cat "$result_file")")"
+  printf '%s\n' "$envelope" > "$summary_file"
+  chmod 600 "$summary_file" 2>/dev/null || true
+  set +e
+  go run ./scripts/build/summarycmd validate \
+    --file "$summary_file" --exit-code 0 \
+    --expected-kind phase-gate --expected-suite 5 \
+    > "$evidence_dir/self-validation.json" 2> "$evidence_dir/self-validation.stderr.log"
+  local validate_exit=$?
+  set -e
+  if [[ "$validate_exit" -ne 0 ]]; then
+    cat "$evidence_dir/self-validation.stderr.log" >&2
+    emit_failed_envelope invalid_summary \
+      "phase gate 5 internal error: assembled passed envelope failed dispatcher validation" 4
+  fi
+  summary_written=1
+  printf 'phase-gate 6: PASSED (all suites passed on both backends)\n' >&2
+  exit 0
+}
+
+on_exit() {
+  local exit_code=$?
+  trap - EXIT
+  if [[ "$summary_written" != "1" && -n "$summary_file" ]]; then
+    set +e
+    go run ./scripts/build/summarycmd emit \
+      --kind phase-gate --suite 6 --status failed \
+      --error-code phase_gate_incomplete \
+      --error-message "phase gate 5 exited $exit_code without writing its summary envelope" \
+      --requirements "$requirements" > "$summary_file" 2>/dev/null
+    set -e
+  fi
+  exit "$exit_code"
+}
+trap on_exit EXIT
+
+record_suite() {
+  local name="$1" suite_kind="$2" status="$3" exit_code="$4" evidence_path="$5"
+  local sqlite_status="$6" postgres_status="$7"
+  suite_entries+=("$(printf '{"name":%s,"kind":%s,"status":%s,"exitCode":%d,"evidence":%s}' \
+    "$(json_quote "$name")" "$(json_quote "$suite_kind")" \
+    "$(json_quote "$status")" "$exit_code" "$(json_quote "$evidence_path")")")
+  if [[ "$suite_kind" != "direct" ]]; then
+    local leg_sqlite="${sqlite_status:-missing}"
+    local leg_postgres="${postgres_status:-missing}"
+    sqlite_leg_entries+=("$(printf '{"name":%s,"kind":%s,"status":%s}' \
+      "$(json_quote "$name")" "$(json_quote "$suite_kind")" "$(json_quote "$leg_sqlite")")")
+    postgres_leg_entries+=("$(printf '{"name":%s,"kind":%s,"status":%s}' \
+      "$(json_quote "$name")" "$(json_quote "$suite_kind")" "$(json_quote "$leg_postgres")")")
+    if [[ "$status" == "passed" && ( "$leg_sqlite" != "passed" || "$leg_postgres" != "passed" ) ]]; then
+      leg_problems+=("$name(sqlite=$leg_sqlite,postgres=$leg_postgres)")
+    fi
+  fi
+  if [[ "$status" != "passed" ]]; then
+    failed_suites+=("$name")
+  fi
+}
+
+run_wrapper_suite() {
+  local name="$1" expected_kind="$2" script="$3" record_name="${4:-$1}"
+  local suite_dir="$evidence_dir/suites/$record_name"
+  mkdir -p "$suite_dir"
+  chmod 700 "$suite_dir"
+  local suite_summary="$suite_dir/summary.json"
+  local suite_log="$suite_dir/output.log"
+
+  if [[ ! -f "$root_dir/$script" ]]; then
+    printf 'phase-gate 6: suite %s MISSING script %s\n' "$record_name" "$script" >&2
+    record_suite "$record_name" "$expected_kind" "failed" 3 "$root_dir/$script" "" ""
+    return 0
+  fi
+
+  printf 'phase-gate 6: running %s suite %s\n' "$expected_kind" "$record_name" >&2
+  local exit_code=0
+  set +e
+  if [[ "$expected_kind" == "benchmark" ]]; then
+    env -u I18N_SUITE_KIND -u I18N_CONFORMANCE_SUITE -u I18N_CONFORMANCE_SUMMARY_FILE \
+      I18N_SUITE_SELECTOR="$name" \
+      I18N_SUMMARY_FILE="$suite_summary" \
+      I18N_EVIDENCE_DIR="$suite_dir/evidence" \
+      bash "$root_dir/$script" > "$suite_log" 2>&1
+  else
+    env -u I18N_SUMMARY_FILE -u I18N_SUITE_KIND -u I18N_SUITE_SELECTOR \
+      I18N_CONFORMANCE_SUITE="$name" \
+      I18N_CONFORMANCE_SUMMARY_FILE="$suite_summary" \
+      bash "$root_dir/$script" > "$suite_log" 2>&1
+  fi
+  exit_code=$?
+  set -e
+
+  local validation_exit=-1
+  if [[ -s "$suite_summary" ]]; then
+    set +e
+    go run ./scripts/build/summarycmd validate \
+      --file "$suite_summary" --exit-code "$exit_code" \
+      --expected-kind "$expected_kind" --expected-suite "$name" \
+      > "$suite_dir/validated-summary.json" 2> "$suite_dir/validate.stderr.log"
+    validation_exit=$?
+    set -e
+  fi
+
+  local status="failed"
+  if [[ "$exit_code" -eq 0 && "$validation_exit" -eq 0 ]]; then
+    status="passed"
+  fi
+  local sqlite_status="" postgres_status=""
+  if [[ -s "$suite_dir/validated-summary.json" ]]; then
+    sqlite_status="$(extract_backend_status "$suite_dir/validated-summary.json" sqlite)"
+    postgres_status="$(extract_backend_status "$suite_dir/validated-summary.json" postgres)"
+  fi
+  chmod 600 "$suite_log" "$suite_summary" "$suite_dir/validated-summary.json" "$suite_dir/validate.stderr.log" 2>/dev/null || true
+  record_suite "$record_name" "$expected_kind" "$status" "$exit_code" "$suite_summary" "$sqlite_status" "$postgres_status"
+  printf 'phase-gate 6: suite %s exit=%d validation=%d status=%s (sqlite=%s postgres=%s)\n' \
+    "$record_name" "$exit_code" "$validation_exit" "$status" \
+    "${sqlite_status:-none}" "${postgres_status:-none}" >&2
+}
+
+run_go_test_suite() {
+  local name="go-test-internal"
+  local suite_dir="$evidence_dir/suites/$name"
+  mkdir -p "$suite_dir"
+  chmod 700 "$suite_dir"
+  local suite_log="$suite_dir/output.log"
+  printf 'phase-gate 6: running pure Go test suites (autotranslate, changefeed, realtime)\n' >&2
+  local exit_code=0
+  set +e
+  go test -count=1 -p 1 \
+    ./internal/autotranslate/... \
+    ./internal/changefeed/... \
+    ./internal/realtime/... > "$suite_log" 2>&1
+  exit_code=$?
+  set -e
+  local status="failed"
+  if [[ "$exit_code" -eq 0 ]]; then
+    status="passed"
+  fi
+  chmod 600 "$suite_log" 2>/dev/null || true
+  record_suite "$name" "direct" "$status" "$exit_code" "$suite_log" "" ""
+  printf 'phase-gate 6: suite %s exit=%d status=%s\n' "$name" "$exit_code" "$status" >&2
+}
+
+main() {
+  if [[ -z "$summary_file" ]]; then
+    echo "error: I18N_SUMMARY_FILE is required; run via: make phase-gate PHASE=6" >&2
+    exit 2
+  fi
+  if [[ "$kind" != "phase-gate" || "$selector" != "6" ]]; then
+    emit_failed_envelope invalid_invocation \
+      "phase gate 5 expected I18N_SUITE_KIND=phase-gate and I18N_SUITE_SELECTOR=5, got kind=$kind selector=$selector" 2
+  fi
+
+  if [[ -z "${I18N_CONFORMANCE_POSTGRES_DSN:-${I18N_POSTGRES_DSN:-${I18N_POSTGRES_URL:-${POSTGRES_DSN:-}}}}" ]]; then
+    emit_failed_envelope postgres_dsn_required \
+      "phase gate 5 requires a PostgreSQL DSN for the dual-backend legs; set I18N_CONFORMANCE_POSTGRES_DSN (deprecated aliases: I18N_POSTGRES_DSN, I18N_POSTGRES_URL, POSTGRES_DSN)" 1
+  fi
+
+  # 1. Auto-translation vertical slice (P6-001..P6-010).
+  run_wrapper_suite auto_translation conformance scripts/conformance/auto_translation.sh
+
+  # 2. Pure Go suites: autotranslate, changefeed, realtime internals.
+  run_go_test_suite
+
+  # 6. Finalize.
+  local finished_at
+  finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  write_result_file "$finished_at"
+  if [[ "${#failed_suites[@]}" -gt 0 ]]; then
+    local failed_list=""
+    local name
+    for name in "${failed_suites[@]}"; do
+      if [[ -n "$failed_list" ]]; then failed_list+=", "; fi
+      failed_list+="$name"
+    done
+    emit_failed_envelope phase_gate_failed \
+      "phase gate 5 failed suite(s): $failed_list; per-suite evidence in $evidence_dir/suites" 1
+  fi
+  if [[ "${#leg_problems[@]}" -gt 0 ]]; then
+    local problem_list=""
+    local problem
+    for problem in "${leg_problems[@]}"; do
+      if [[ -n "$problem_list" ]]; then problem_list+=", "; fi
+      problem_list+="$problem"
+    done
+    emit_failed_envelope backend_leg_evidence_missing \
+      "phase gate 5 suite(s) passed without complete dual-backend leg evidence: $problem_list" 1
+  fi
+  emit_passed_envelope "$finished_at"
+}
+
+main "$@"

@@ -59,6 +59,18 @@ const (
 	// terminal or successor state. Metadata: reason (consumed, rotated,
 	// revoked). Emitted atomically with the recovery transaction.
 	ActionBootstrapRecoveryRotated AuditAction = "identity.bootstrap.recovery_rotated"
+
+	// ActionSessionAdminRevoked records an authorized administrator
+	// revoking every active session of a user account (P7-008 account
+	// recovery and session administration). Metadata: target_user_id,
+	// reason, revoked_count. Emitted atomically with the revocation
+	// transaction.
+	ActionSessionAdminRevoked AuditAction = "identity.session.admin_revoked"
+	// ActionRecoveryCredentialIssued records an authorized administrator
+	// issuing a one-time account recovery credential for a user (P7-008).
+	// The raw credential is never audited; metadata carries target_user_id
+	// only. Emitted atomically with the credential insert.
+	ActionRecoveryCredentialIssued AuditAction = "identity.recovery.credential_issued"
 )
 
 // P1-003 owns the identity.login.* and identity.session.* actions; P1-004

@@ -266,7 +266,18 @@ func CheckStatus(ctx context.Context, db *sql.DB, backend contract.Backend) (Sta
 	if err != nil {
 		return Status{}, err
 	}
-	status := Status{Backend: backend, LatestVersion: migrations[len(migrations)-1].Version}
+	return CheckStatusFor(ctx, db, backend, migrations)
+}
+
+// CheckStatusFor is CheckStatus against an explicit migration list instead of
+// the production migrations embedded in this binary. Controlled upgrades
+// (internal/upgrade) use it to evaluate the effective migration set,
+// including injected or extended lists, with identical semantics.
+func CheckStatusFor(ctx context.Context, db *sql.DB, backend contract.Backend, migrationList []contract.Migration) (Status, error) {
+	if len(migrationList) == 0 {
+		return Status{}, fmt.Errorf("migrations: status requires a non-empty migration list")
+	}
+	status := Status{Backend: backend, LatestVersion: migrationList[len(migrationList)-1].Version}
 	exists, err := historyTableExists(ctx, db, backend)
 	if err != nil {
 		return Status{}, err
@@ -286,8 +297,8 @@ func CheckStatus(ctx context.Context, db *sql.DB, backend contract.Backend) (Sta
 			}
 		}
 	}
-	known := make(map[int64]bool, len(migrations))
-	for _, migration := range migrations {
+	known := make(map[int64]bool, len(migrationList))
+	for _, migration := range migrationList {
 		known[migration.Version] = true
 		if !applied[migration.Version] {
 			status.PendingVersions = append(status.PendingVersions, migration.Version)

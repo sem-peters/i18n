@@ -219,7 +219,13 @@ func newHTTPServer(cfg config.Config, checker health.Checker, identityHandler ht
 }
 
 func newHTTPServerWithAPI(cfg config.Config, checker health.Checker, identityHandler, apiHandler http.Handler) (*http.Server, error) {
-	handler, err := newHandlerWithAPI(checker, identityHandler, apiHandler)
+	return newHTTPServerWithAPIAndMetrics(cfg, checker, identityHandler, apiHandler, nil)
+}
+
+// newHTTPServerWithAPIAndMetrics is newHTTPServerWithAPI plus the protected
+// Prometheus metrics endpoint (P8-006, OPS-003).
+func newHTTPServerWithAPIAndMetrics(cfg config.Config, checker health.Checker, identityHandler, apiHandler, metricsHandler http.Handler) (*http.Server, error) {
+	handler, err := newHandlerWithAPIAndMetrics(checker, identityHandler, apiHandler, metricsHandler)
 	if err != nil {
 		return nil, fmt.Errorf("construct HTTP server: %w", err)
 	}
@@ -338,7 +344,7 @@ func run(ctx context.Context, opts config.LoadOptions, stdout io.Writer) error {
 			"latest_version", after.LatestVersion)
 	}
 
-	server, err := newHTTPServerWithAPI(cfg, checker, idStack.handler, apiStack.handler)
+	server, err := newHTTPServerWithAPIAndMetrics(cfg, checker, idStack.handler, apiStack.handler, apiStack.metricsHandler)
 	if err != nil {
 		return err
 	}

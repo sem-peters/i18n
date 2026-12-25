@@ -72,6 +72,7 @@ import (
 	"time"
 
 	"github.com/sempeters/i18n/internal/authz"
+	"github.com/sempeters/i18n/internal/changefeed"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/idempotency"
 	"github.com/sempeters/i18n/internal/outbox"
@@ -298,6 +299,18 @@ type Service struct {
 	// closed with a coded internal error when it is absent (the
 	// receipts-not-configured pattern).
 	outbox *outbox.Appender
+	// changefeed is the P5-001 durable per-application change feed
+	// (RT-002/RT-003/DOM-011). When configured, single-value writes, key
+	// creation/deletion, and bulk upserts append typed events inside their
+	// content transactions. Nil means the change feed is not configured;
+	// mutations proceed without change-feed events (the P5-001 layer is
+	// additive and never blocks a write).
+	changefeed *changefeed.Feed
+	// realtimeNotifier is the P5-003 post-commit wakeup port (RT-003). After
+	// a content transaction commits, the service invokes NotifyCommitted with
+	// the application slug so the realtime hub wakes subscribed connections.
+	// Nil means no post-commit wakeup (the polling relay still recovers).
+	realtimeNotifier RealtimeNotifier
 	// engineOn builds an authorization engine whose every input read runs
 	// through the given handle — the ambient apply transaction (P4-006
 	// coordinator pin 5, recorded in ADR-0055). The returned engine must be
@@ -389,6 +402,21 @@ type Config struct {
 	// is not configured; the copy-apply flow fails closed with a coded
 	// internal error when it is absent.
 	Outbox *outbox.Appender
+	// Changefeed is the P5-001 durable per-application change feed
+	// (RT-002/RT-003/DOM-011/OPS-005). When configured, single-value writes,
+	// key creation/deletion, and bulk upserts append typed change-feed events
+	// inside their content transactions, so every committed mutation leaves a
+	// durable replay record (RT-003). Nil means the change feed is not
+	// configured; mutations proceed without change-feed events (additive,
+	// never blocks a write).
+	Changefeed *changefeed.Feed
+	// RealtimeNotifier is the P5-003 post-commit wakeup port (RT-003). After
+	// a content transaction commits, the service invokes NotifyCommitted with
+	// the application slug so the realtime hub wakes subscribed connections.
+	// The hub's polling relay recovers any missed wakeup from the durable
+	// feed, so a nil notifier degrades gracefully. Nil in tests that do not
+	// exercise realtime delivery.
+	RealtimeNotifier RealtimeNotifier
 	// EngineOn builds an authorization engine whose every input read runs
 	// through the given handle — the ambient apply transaction (P4-006
 	// coordinator pin 5, recorded in ADR-0055) — for the in-transaction
@@ -413,6 +441,26 @@ type Config struct {
 	// timestamps (P4-006). Nil selects the real UTC clock; tests inject the
 	// manual clock.
 	Clock func() time.Time
+}
+
+// RealtimeNotifier is the P5-003 post-commit wakeup port (RT-003). After a
+// content transaction commits, the service invokes NotifyCommitted with the
+// application slug so the realtime hub wakes subscribed connections. The
+// hub's polling relay recovers any missed wakeup from the durable change
+// feed, so notification is best-effort and a nil notifier degrades
+// gracefully. The port keeps the translations package free of any realtime
+// import (ADR-0002 module boundaries); the production adapter wraps
+// realtime.Hub.NotifyCommitted.
+type RealtimeNotifier interface {
+	NotifyCommitted(applicationSlug string)
+}
+
+// RealtimeNotifierFunc adapts a function to the RealtimeNotifier port.
+type RealtimeNotifierFunc func(applicationSlug string)
+
+// NotifyCommitted implements RealtimeNotifier.
+func (f RealtimeNotifierFunc) NotifyCommitted(applicationSlug string) {
+	f(applicationSlug)
 }
 
 // NewService builds the translation service over the injected Config. It
@@ -492,6 +540,8 @@ func NewService(cfg Config) (*Service, error) {
 		exactReplaceApplyAfterWritesHook:  cfg.ExactReplaceApplyAfterWritesHook,
 		applyTxHooks:                      cfg.ApplyTxHooks,
 		outbox:                            cfg.Outbox,
+		changefeed:                        cfg.Changefeed,
+		realtimeNotifier:                  cfg.RealtimeNotifier,
 		engineOn:                          cfg.EngineOn,
 		now:                               clockOrReal(cfg.Clock),
 	}, nil

@@ -191,6 +191,50 @@ Every migration and its history row commit atomically on both backends, so a
 failed migration never leaves partial DDL behind; the next startup resumes
 from the recorded history.
 
+## Controlled upgrades (P8-004)
+
+`internal/upgrade.Run` is the controlled-upgrade path (OPS-002). One run
+executes, in order, and stops at the first failure with a phase-tagged
+`*upgrade.Error` (`preflight`, `status`, `backup`, `migrate`, `health`):
+
+1. **Preflight** — connectivity plus the backend-native identity query. Any
+   failure stops before anything is written.
+2. **Status** — applied/pending/unknown comparison against the effective
+   migration list. Unknown applied versions mean the database is newer than
+   the binary: the downgrade is **refused** (`upgrade.ErrDowngradeRestricted`)
+   and nothing is written. Nothing pending is a no-op success that writes
+   nothing (no backup).
+3. **Pre-upgrade backup** — when the target already has an applied schema and
+   the upgrade would change it, a logical backup (`internal/backup`) is taken
+   BEFORE any DDL into `<BackupRoot>/pre-upgrade-<timestamp>`; the report
+   records the directory and manifest. A fresh (never migrated) database skips
+   the backup with a recorded reason. A missing `BackupRoot` on an existing
+   schema fails the run at the `backup` phase before any DDL.
+4. **Migrate** — pending migrations apply; each migration and its history row
+   commit atomically on both backends (transactional DDL), so a failure leaves
+   the database at the last committed migration.
+5. **Post-health** — the status must be current and every configured health
+   check must pass (the production default verifies all expected tables are
+   present).
+
+**Rollback policy:**
+
+- `preflight`/`status`/`backup` failures wrote nothing: fix the cause and
+  re-run; no rollback needed.
+- `migrate` failures need no data rollback (atomic per-migration commits):
+  fix the cause and re-run; the run resumes from recorded history. The
+  pre-upgrade backup remains as evidence.
+- `health` failures happen AFTER the DDL committed: roll back by restoring
+  the pre-upgrade backup recorded in the report into a fresh node
+  (`backup.Restore`, the same path the `make restore-drill BACKEND=<backend>`
+  drills prove), then fix the cause before re-running.
+- **Downgrades are restricted:** the only supported downgrade path is
+  restoring a backup taken with the older schema. Never run an older binary
+  against a newer schema; readiness and `upgrade.Run` both refuse it.
+
+Failure-injection evidence for every phase lives in
+`make conformance SUITE=upgrades` (both backends).
+
 ## OIDC sign-in operations (P1-004)
 
 **Linking warning first:** OIDC identity linking arrives with P1-005. Until
