@@ -414,6 +414,15 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 		return nil, fmt.Errorf("construct auto-translate handler: %w", err)
 	}
 
+	// P7-004 (AUTH-003, OPS-004): the scoped audit reading handler. Application
+	// scope requires ActionAuditRead at the application; instance scope
+	// requires instance-administrator authorization. SQL-level scope filtering
+	// ensures callers only see records within their granted scope.
+	auditHandler, err := newAuditHandler(handle, handle.Backend, engine, appStore, authenticator)
+	if err != nil {
+		return nil, fmt.Errorf("construct audit handler: %w", err)
+	}
+
 	// One shared /v1 ServeMux. The application, structure, and translation
 	// route templates interleave under /v1/applications/ and cannot be
 	// separated into disjoint subtrees, so every package registers its
@@ -427,6 +436,7 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 	translationHandler.RegisterRoutes(apiMux)
 	realtimeHandler.RegisterRoutes(apiMux)
 	autoTranslateHandler.RegisterRoutes(apiMux)
+	auditHandler.RegisterRoutes(apiMux)
 
 	// The middleware chain, outermost first:
 	//  1. reqscope Authenticator — authenticates the credential (session cookie
