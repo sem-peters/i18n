@@ -18,6 +18,9 @@ type VerifyResult struct {
 	// EventsVerified is the number of events whose link and HMAC recomputed
 	// successfully.
 	EventsVerified int64
+	// CheckpointsVerified is the number of checkpoints whose linkage and
+	// HMAC recomputed successfully (P7-003).
+	CheckpointsVerified int64
 	// HeadSequence is the highest sequence verified (0 for an empty chain).
 	HeadSequence int64
 	// HeadHash is the event HMAC of the highest-sequence event (the genesis
@@ -113,6 +116,72 @@ func scanStoredEvent(scan func(...any) error) (StoredEvent, error) {
 // P7-003 (ADR-0014, ADR-0019 section 3) and is not claimed here.
 func Verify(ctx context.Context, db contract.DBTX, backend contract.Backend, keySource KeyMaterialSource) (VerifyResult, error) {
 	result := VerifyResult{HeadHash: genesisPreviousHash()}
+
+	// keyMaterial caches key bytes per key_id so a multi-key chain (after a
+	// P7-003 rotation) reads each key once.
+	keyMaterial := map[string][]byte{}
+	materialFor := func(keyID string) ([]byte, error) {
+		material, ok := keyMaterial[keyID]
+		if !ok {
+			var err error
+			material, err = keySource.KeyMaterial(ctx, keyID)
+			if err != nil {
+				return nil, err
+			}
+			keyMaterial[keyID] = material
+		}
+		return material, nil
+	}
+
+	// P7-003 (ADR-0014): verify the checkpoint chain first — every
+	// checkpoint's HMAC must recompute under its key_id and each
+	// previousCheckpointHash must link to the preceding checkpoint (genesis
+	// for the first). The latest checkpoint anchors the event scan: after
+	// retention compaction the deleted prefix is gone, so verification
+	// starts at firstRetainedSequence with lastCompactedHash as the
+	// expected previous hash instead of the genesis hash.
+	expectedSequence := int64(1)
+	previousHash := genesisPreviousHash()
+	checkpoints, err := listCheckpoints(ctx, db, backend)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	previousCheckpointHash := genesisPreviousHash()
+	for _, checkpoint := range checkpoints {
+		if checkpoint.PreviousCheckpointHash != previousCheckpointHash {
+			return result, fmt.Errorf("%w: checkpoint %d previous hash link mismatch",
+				ErrChainBroken, checkpoint.Sequence)
+		}
+		material, err := materialFor(checkpoint.KeyID)
+		if err != nil {
+			return result, fmt.Errorf("%w: checkpoint %d key %s: %v",
+				ErrKeyMaterialUnavailable, checkpoint.Sequence, checkpoint.KeyID, err)
+		}
+		canonical, err := checkpoint.canonicalCheckpointInput()
+		if err != nil {
+			return result, fmt.Errorf("%w: checkpoint %d canonical input: %v",
+				ErrChainBroken, checkpoint.Sequence, err)
+		}
+		expectedHMAC, err := computeCheckpointHMAC(material, canonical)
+		if err != nil {
+			return result, fmt.Errorf("%w: checkpoint %d hmac input: %v",
+				ErrChainBroken, checkpoint.Sequence, err)
+		}
+		if !hmac.Equal([]byte(expectedHMAC), []byte(checkpoint.CheckpointHMAC)) {
+			return result, fmt.Errorf("%w: checkpoint %d HMAC mismatch (stored value does not recompute under key %s)",
+				ErrChainBroken, checkpoint.Sequence, checkpoint.KeyID)
+		}
+		previousCheckpointHash = checkpoint.CheckpointHMAC
+		result.CheckpointsVerified++
+	}
+	if len(checkpoints) > 0 {
+		latest := checkpoints[len(checkpoints)-1]
+		expectedSequence = latest.FirstRetainedSequence
+		previousHash = latest.LastCompactedHash
+		result.HeadSequence = latest.LastCompactedSequence
+		result.HeadHash = latest.LastCompactedHash
+	}
+
 	rows, err := db.QueryContext(ctx, backend.Rebind(
 		"SELECT "+auditEventColumns+" FROM audit_events ORDER BY sequence ASC"))
 	if err != nil {
@@ -120,11 +189,6 @@ func Verify(ctx context.Context, db contract.DBTX, backend contract.Backend, key
 	}
 	defer func() { _ = rows.Close() }()
 
-	expectedSequence := int64(1)
-	previousHash := genesisPreviousHash()
-	// keyMaterial caches key bytes per key_id so a multi-key chain (after a
-	// future P7-003 rotation) reads each key once.
-	keyMaterial := map[string][]byte{}
 	for rows.Next() {
 		row, err := scanStoredEvent(rows.Scan)
 		if err != nil {
@@ -139,14 +203,10 @@ func Verify(ctx context.Context, db contract.DBTX, backend contract.Backend, key
 				ErrChainBroken, row.Sequence)
 		}
 
-		material, ok := keyMaterial[row.KeyID]
-		if !ok {
-			material, err = keySource.KeyMaterial(ctx, row.KeyID)
-			if err != nil {
-				return result, fmt.Errorf("%w: event %d key %s: %v",
-					ErrKeyMaterialUnavailable, row.Sequence, row.KeyID, err)
-			}
-			keyMaterial[row.KeyID] = material
+		material, err := materialFor(row.KeyID)
+		if err != nil {
+			return result, fmt.Errorf("%w: event %d key %s: %v",
+				ErrKeyMaterialUnavailable, row.Sequence, row.KeyID, err)
 		}
 		// The canonical input is built from the STORED column values (via
 		// row.chain()), so tampering with kind, schema_version, key_id, or any
