@@ -18,11 +18,13 @@ import (
 	"github.com/sempeters/i18n/internal/audit"
 	"github.com/sempeters/i18n/internal/authz"
 	"github.com/sempeters/i18n/internal/catalog"
+	"github.com/sempeters/i18n/internal/changefeed"
 	"github.com/sempeters/i18n/internal/config"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/identity"
 	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/overload"
+	"github.com/sempeters/i18n/internal/realtime"
 	"github.com/sempeters/i18n/internal/reqscope"
 	"github.com/sempeters/i18n/internal/secrets"
 	"github.com/sempeters/i18n/internal/snapshotfile"
@@ -46,6 +48,7 @@ type apiStack struct {
 	authenticator     *reqscope.Authenticator
 	enforcer          *reqscope.Enforcer
 	translationBridge *audit.TranslationBridge
+	realtime          *realtimeStack
 	handler           http.Handler
 }
 
@@ -204,6 +207,38 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 		return nil, fmt.Errorf("construct outbox appender: %w", err)
 	}
 
+	// P5-001 (RT-002/RT-003/DOM-011): the durable per-application change feed
+	// over the migrated database. The translations service appends typed
+	// change-feed events inside its content transactions when this is
+	// configured (additive; never blocks a write).
+	changeFeed, err := changefeed.NewFeed(handle, handle.Backend)
+	if err != nil {
+		return nil, fmt.Errorf("construct change feed: %w", err)
+	}
+
+	// P5-002/P5-003 (RT-002/RT-003/AUTH-009): the in-memory WebSocket hub
+	// with the engine-backed scope resolver. Constructed before the
+	// translations service so the service can notify the hub after commit
+	// (RT-003 post-commit wakeup). The hub's background relay loop starts
+	// here and runs for the process lifetime.
+	realtimeResolver := newEngineScopeResolver(engine, appStore)
+	realtimeHub, err := realtime.NewHub(changeFeed, realtimeResolver)
+	if err != nil {
+		return nil, fmt.Errorf("construct realtime hub: %w", err)
+	}
+	hubCtx, hubCancel := context.WithCancel(ctx)
+	go realtimeHub.Run(hubCtx)
+	// Cleanup guard: if any subsequent construction step fails, stop the
+	// hub's relay loop and disconnect connections before returning the error
+	// (go vet context-leak check). Disarmed on the success path below.
+	hubConstructed := false
+	defer func() {
+		if !hubConstructed {
+			hubCancel()
+			_ = realtimeHub.Close()
+		}
+	}()
+
 	translationsService, err := translations.NewService(translations.Config{
 		DB:           handle,
 		Rebind:       handle.Backend,
@@ -250,6 +285,13 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 			)
 		},
 		Outbox: outboxAppender,
+		// P5-001 (RT-002/RT-003): the durable change feed the service appends
+		// typed events to inside content transactions.
+		Changefeed: changeFeed,
+		// P5-003 (RT-003): the post-commit wakeup port — after a content
+		// transaction commits, the hub wakes subscribed connections. The
+		// polling relay recovers any missed wakeup from the durable feed.
+		RealtimeNotifier: translations.RealtimeNotifierFunc(realtimeHub.NotifyCommitted),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("construct translations service: %w", err)
@@ -329,6 +371,14 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 		return nil, fmt.Errorf("construct translationapi handler: %w", err)
 	}
 
+	// P5-002 (RT-002, AUTH-009): the WebSocket subscription handler, mounted
+	// on the same /v1 mux behind the reqscope Authenticator so subscriptions
+	// enforce exactly the same authentication as the REST API.
+	realtimeHandler, err := newRealtimeHandler(realtimeHub, authenticator)
+	if err != nil {
+		return nil, fmt.Errorf("construct realtime handler: %w", err)
+	}
+
 	// One shared /v1 ServeMux. The application, structure, and translation
 	// route templates interleave under /v1/applications/ and cannot be
 	// separated into disjoint subtrees, so every package registers its
@@ -340,6 +390,7 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 	applicationHandler.RegisterRoutes(apiMux)
 	structureHandler.RegisterRoutes(apiMux)
 	translationHandler.RegisterRoutes(apiMux)
+	realtimeHandler.RegisterRoutes(apiMux)
 
 	// The middleware chain, outermost first:
 	//  1. reqscope Authenticator — authenticates the credential (session cookie
@@ -353,12 +404,21 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 	handler = csrfForCookieMutations(idStack.identityHandler, handler)
 	handler = authenticator.Middleware(handler)
 
+	// Construction succeeded: disarm the hub cleanup guard — the apiStack
+	// now owns the hub lifecycle (close() stops it on graceful shutdown).
+	hubConstructed = true
+
 	return &apiStack{
 		engine:            engine,
 		authenticator:     authenticator,
 		enforcer:          enforcer,
 		translationBridge: translationBridge,
-		handler:           handler,
+		realtime: &realtimeStack{
+			feed:   changeFeed,
+			hub:    realtimeHub,
+			cancel: hubCancel,
+		},
+		handler: handler,
 	}, nil
 }
 
@@ -422,5 +482,10 @@ func (s *apiStack) close(ctx context.Context) {
 		if err := s.translationBridge.CloseCtx(ctx); err != nil {
 			slog.Warn("translation audit bridge drain failed", "error", err)
 		}
+	}
+	// P5-003: stop the realtime hub's background relay loop and disconnect
+	// every WebSocket connection on graceful shutdown.
+	if s.realtime != nil {
+		s.realtime.Close()
 	}
 }
