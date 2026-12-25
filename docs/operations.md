@@ -225,9 +225,9 @@ executes, in order, and stops at the first failure with a phase-tagged
   fix the cause and re-run; the run resumes from recorded history. The
   pre-upgrade backup remains as evidence.
 - `health` failures happen AFTER the DDL committed: roll back by restoring
-  the pre-upgrade backup recorded in the report (`backup.Restore`, the same
-  path the `make restore-drill BACKEND=<backend>` drills prove), then fix the
-  cause before re-running.
+  the pre-upgrade backup recorded in the report into a fresh node
+  (`backup.Restore`, the same path the `make restore-drill BACKEND=<backend>`
+  drills prove), then fix the cause before re-running.
 - **Downgrades are restricted:** the only supported downgrade path is
   restoring a backup taken with the older schema. Never run an older binary
   against a newer schema; readiness and `upgrade.Run` both refuse it.
