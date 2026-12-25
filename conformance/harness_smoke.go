@@ -125,6 +125,7 @@ var SuiteManifest = map[string]func() Suite{
 	"telemetry_redaction":          TelemetryRedactionSuite,
 	"upgrades":                     UpgradesSuite,
 	"operations_failure_injection": OperationsFailureInjectionSuite,
+	"version_compatibility":        VersionCompatibilitySuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {
