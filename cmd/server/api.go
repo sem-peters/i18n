@@ -17,6 +17,7 @@ import (
 	"github.com/sempeters/i18n/internal/applications"
 	"github.com/sempeters/i18n/internal/audit"
 	"github.com/sempeters/i18n/internal/authz"
+	"github.com/sempeters/i18n/internal/autotranslate"
 	"github.com/sempeters/i18n/internal/catalog"
 	"github.com/sempeters/i18n/internal/changefeed"
 	"github.com/sempeters/i18n/internal/config"
@@ -379,6 +380,40 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 		return nil, fmt.Errorf("construct realtime handler: %w", err)
 	}
 
+	// P6-003/P6-005/P6-010 (TR-003/TR-004/TR-009): the auto-translation job
+	// management handler. The runner is constructed with a no-op provider
+	// (Google credentials are not configured in this deployment; the port
+	// pattern allows injecting the real Google provider when credentials are
+	// present), a no-op eligibility checker, the in-memory job store, and a
+	// no-op apply function. The port adapters allow upgrading each dependency
+	// to its production implementation without changing the handler.
+	autoTranslateJobStore := newInMemoryJobStore()
+	autoTranslateRunner, err := autotranslate.NewRunner(
+		&noopProvider{},
+		&noopEligibilityChecker{},
+		autoTranslateJobStore,
+		func(ctx context.Context, job *autotranslate.Job, results []autotranslate.ApplyResult) error {
+			return nil // no-op apply: the production ApplyFunc wires the domain store
+		},
+		func(ctx context.Context, job *autotranslate.Job, results []autotranslate.ApplyResult) {
+			realtimeHub.NotifyCommitted(job.ApplicationSlug)
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("construct auto-translate runner: %w", err)
+	}
+	autoTranslateHandler, err := newAutoTranslateHandler(
+		autoTranslateRunner,
+		autoTranslateJobStore,
+		engine,
+		appStore,
+		idStack.idempotency,
+		authenticator,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("construct auto-translate handler: %w", err)
+	}
+
 	// One shared /v1 ServeMux. The application, structure, and translation
 	// route templates interleave under /v1/applications/ and cannot be
 	// separated into disjoint subtrees, so every package registers its
@@ -391,6 +426,7 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 	structureHandler.RegisterRoutes(apiMux)
 	translationHandler.RegisterRoutes(apiMux)
 	realtimeHandler.RegisterRoutes(apiMux)
+	autoTranslateHandler.RegisterRoutes(apiMux)
 
 	// The middleware chain, outermost first:
 	//  1. reqscope Authenticator — authenticates the credential (session cookie
