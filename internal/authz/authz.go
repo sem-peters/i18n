@@ -277,6 +277,9 @@ const (
 	ActionApplicationManage Action = "application.manage"
 	ActionAccessManage      Action = "access.manage"
 	ActionAuditRead         Action = "audit.read"
+	// ActionOpsMetricsRead is instance-scoped: instance administrator only
+	// (P8-006, OPS-003 protected Prometheus metrics).
+	ActionOpsMetricsRead Action = "ops.metrics.read"
 )
 
 // Request is one authorization question against the scope matrix.
@@ -332,7 +335,7 @@ func requiredCapabilities(request Request) ([]CapabilityRequest, error) {
 			return nil, fmt.Errorf("%w: instance-scoped action with an application", ErrInvalidRequest)
 		}
 		switch request.Action {
-		case ActionCreateApplication, ActionAuditRead:
+		case ActionCreateApplication, ActionAuditRead, ActionOpsMetricsRead:
 			return nil, nil
 		default:
 			return nil, fmt.Errorf("%w: action %q is not instance-scoped", ErrInvalidRequest, request.Action)

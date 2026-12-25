@@ -122,6 +122,7 @@ var SuiteManifest = map[string]func() Suite{
 	"auto_translate_endpoints":   AutoTranslateEndpointsSuite,
 	"audit_integrity":            AuditIntegritySuite,
 	"account_recovery":           AccountRecoverySuite,
+	"telemetry_redaction":        TelemetryRedactionSuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {

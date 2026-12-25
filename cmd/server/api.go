@@ -23,6 +23,7 @@ import (
 	"github.com/sempeters/i18n/internal/config"
 	"github.com/sempeters/i18n/internal/domain"
 	"github.com/sempeters/i18n/internal/identity"
+	"github.com/sempeters/i18n/internal/observability"
 	"github.com/sempeters/i18n/internal/outbox"
 	"github.com/sempeters/i18n/internal/overload"
 	"github.com/sempeters/i18n/internal/realtime"
@@ -51,6 +52,8 @@ type apiStack struct {
 	translationBridge *audit.TranslationBridge
 	realtime          *realtimeStack
 	handler           http.Handler
+	metrics           *observability.Registry
+	metricsHandler    http.Handler
 }
 
 // auditErrorCounter is a counting onError handler for the durable audit
@@ -445,10 +448,23 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 	//  2. CSRF for cookie-authenticated mutations — API-key bearer requests do
 	//     not use the browser CSRF flow (ADR-0035 section 7), and safe-method
 	//     reads need no token.
-	//  3. the combined /v1 mux.
-	var handler http.Handler = apiMux
+	//  3. OPS-003 instrumentation — request throughput and latency measured
+	//     around the mux so route labels come from ServeMux patterns (server-
+	//     defined templates), never raw user paths (redaction by construction).
+	//  4. the combined /v1 mux.
+	metricsRegistry := observability.NewRegistry()
+	var handler http.Handler = observability.Instrument(metricsRegistry, apiMux)
 	handler = csrfForCookieMutations(idStack.identityHandler, handler)
 	handler = authenticator.Middleware(handler)
+
+	// P8-006 (OPS-003): the protected Prometheus metrics endpoint, wrapped in
+	// the same Authenticator so unauthenticated scrapes fail closed with 401
+	// before the handler's instance-administrator authorization runs.
+	metricsEndpoint, err := newMetricsHandler(metricsRegistry, engine)
+	if err != nil {
+		return nil, fmt.Errorf("construct metrics handler: %w", err)
+	}
+	var metricsHandler http.Handler = authenticator.Middleware(metricsEndpoint)
 
 	// Construction succeeded: disarm the hub cleanup guard — the apiStack
 	// now owns the hub lifecycle (close() stops it on graceful shutdown).
@@ -464,7 +480,9 @@ func newAPIStack(ctx context.Context, cfg config.Config, handle *contract.Handle
 			hub:    realtimeHub,
 			cancel: hubCancel,
 		},
-		handler: handler,
+		handler:        handler,
+		metrics:        metricsRegistry,
+		metricsHandler: metricsHandler,
 	}, nil
 }
 
