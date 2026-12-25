@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# scripts/phase-gate/5.sh — Phase 5 exit gate (standalone, pure bash + go).
+# scripts/phase-gate/7.sh — Phase 7 exit gate (standalone, pure bash + go).
 #
 # Invoked by the verification dispatcher:
 #   make phase-gate PHASE=7
 #     -> scripts/build/run-suite.sh phase-gate 7
-#       -> scripts/phase-gate/5.sh   (this file)
+#       -> scripts/phase-gate/7.sh   (this file)
 #
-# Phase 5 exit gate (docs/implementation-plan.md, "Phase 5 exit gate"):
-# SPA live editing converges through authorized push and snapshot refresh;
-# CLI convergence is proven by invoking mandatory sync after edits, copy,
-# exact replace, disconnects, compaction, and crashes, without automatic
-# non-watch detection; same-value conflicts are explicit and presence remains
-# scope-filtered. CLI watch remains optional and is not required by this gate.
+# Phase 7 exit gate (docs/implementation-plan.md, "Phase 7 exit gate"):
+# tamper-evident audit storage completes (checkpoints, verified-prefix
+# compaction, key rotation — P7-003); scoped audit reading is exposed
+# (P7-004); tiered retention, idempotency expiry, and compaction jobs work
+# (P7-005); and authorized account recovery with session administration is
+# complete (P7-008), every public mutation behind the shared API-008 ULID
+# idempotency primitive with replay/409/410 and secret-replay redaction.
+# Client administration surfaces (P7-001/P7-002/P7-007), cascading deletion
+# workflows (P7-006), and the audit-at-scale benchmark (P7-009) are tracked
+# separately in the PR body; this gate runs the implemented Phase 7 suites.
 #
 # This script is deliberately standalone: it does NOT source
 # scripts/phase-gate/common.sh or scripts/conformance/common.sh (both require
@@ -38,7 +42,7 @@ selector="${I18N_SUITE_SELECTOR:-7}"
 summary_file="${I18N_SUMMARY_FILE:-}"
 evidence_dir="${I18N_EVIDENCE_DIR:-}"
 
-requirements="API-008,AUTH-003,CLT-003,CLT-004,CLT-006,DOM-004,DOM-011,OPS-004,OPS-005,RT-003,SEC-003,TR-001,TR-002,TR-003,TR-004,TR-005,TR-006,TR-007,TR-008,TR-009"
+requirements="API-001,API-008,AUTH-003,AUTH-004,AUTH-010,CLT-003,CLT-004,DOM-003,DOM-004,DOM-005,DOM-006,DOM-010,DOM-011,OPS-004,OPS-005,RT-002,SEC-001,SEC-002,SEC-003,TR-007"
 
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -104,7 +108,7 @@ write_result_file() {
     if [[ -n "$failed_json" ]]; then failed_json+=","; fi
     failed_json+="$(json_quote "$name")"
   done
-  printf '{"schemaVersion":"i18n.phase-gate-result.v1","phase":5,"status":%s,"startedAt":%s,"finishedAt":%s,"suites":[%s],"failedSuites":[%s]}\n' \
+  printf '{"schemaVersion":"i18n.phase-gate-result.v1","phase":7,"status":%s,"startedAt":%s,"finishedAt":%s,"suites":[%s],"failedSuites":[%s]}\n' \
     "$(json_quote "$result_status")" "$(json_quote "$started_at")" \
     "$(json_quote "$finished_at")" "$joined" "$failed_json" > "$result_file"
   chmod 600 "$result_file" 2>/dev/null || true
@@ -164,14 +168,14 @@ emit_passed_envelope() {
   set +e
   go run ./scripts/build/summarycmd validate \
     --file "$summary_file" --exit-code 0 \
-    --expected-kind phase-gate --expected-suite 5 \
+    --expected-kind phase-gate --expected-suite 7 \
     > "$evidence_dir/self-validation.json" 2> "$evidence_dir/self-validation.stderr.log"
   local validate_exit=$?
   set -e
   if [[ "$validate_exit" -ne 0 ]]; then
     cat "$evidence_dir/self-validation.stderr.log" >&2
     emit_failed_envelope invalid_summary \
-      "phase gate 5 internal error: assembled passed envelope failed dispatcher validation" 4
+      "phase gate 7 internal error: assembled passed envelope failed dispatcher validation" 4
   fi
   summary_written=1
   printf 'phase-gate 7: PASSED (all suites passed on both backends)\n' >&2
@@ -186,7 +190,7 @@ on_exit() {
     go run ./scripts/build/summarycmd emit \
       --kind phase-gate --suite 7 --status failed \
       --error-code phase_gate_incomplete \
-      --error-message "phase gate 5 exited $exit_code without writing its summary envelope" \
+      --error-message "phase gate 7 exited $exit_code without writing its summary envelope" \
       --requirements "$requirements" > "$summary_file" 2>/dev/null
     set -e
   fi
@@ -281,13 +285,13 @@ run_go_test_suite() {
   mkdir -p "$suite_dir"
   chmod 700 "$suite_dir"
   local suite_log="$suite_dir/output.log"
-  printf 'phase-gate 7: running pure Go test suites (autotranslate, changefeed, realtime)\n' >&2
+  printf 'phase-gate 7: running pure Go test suites (retention, audit, identity)\n' >&2
   local exit_code=0
   set +e
   go test -count=1 -p 1 \
-    ./internal/autotranslate/... \
-    ./internal/changefeed/... \
-    ./internal/realtime/... > "$suite_log" 2>&1
+    ./internal/retention/... \
+    ./internal/audit/... \
+    ./internal/identity/... > "$suite_log" 2>&1
   exit_code=$?
   set -e
   local status="failed"
@@ -306,18 +310,28 @@ main() {
   fi
   if [[ "$kind" != "phase-gate" || "$selector" != "7" ]]; then
     emit_failed_envelope invalid_invocation \
-      "phase gate 5 expected I18N_SUITE_KIND=phase-gate and I18N_SUITE_SELECTOR=5, got kind=$kind selector=$selector" 2
+      "phase gate 7 expected I18N_SUITE_KIND=phase-gate and I18N_SUITE_SELECTOR=7, got kind=$kind selector=$selector" 2
   fi
 
   if [[ -z "${I18N_CONFORMANCE_POSTGRES_DSN:-${I18N_POSTGRES_DSN:-${I18N_POSTGRES_URL:-${POSTGRES_DSN:-}}}}" ]]; then
     emit_failed_envelope postgres_dsn_required \
-      "phase gate 5 requires a PostgreSQL DSN for the dual-backend legs; set I18N_CONFORMANCE_POSTGRES_DSN (deprecated aliases: I18N_POSTGRES_DSN, I18N_POSTGRES_URL, POSTGRES_DSN)" 1
+      "phase gate 7 requires a PostgreSQL DSN for the dual-backend legs; set I18N_CONFORMANCE_POSTGRES_DSN (deprecated aliases: I18N_POSTGRES_DSN, I18N_POSTGRES_URL, POSTGRES_DSN)" 1
   fi
 
-  # 1. Auto-translation vertical slice (P6-001..P6-010).
-  run_wrapper_suite auto_translation conformance scripts/conformance/auto_translation.sh
+  # 1. Tiered retention, idempotency expiry, and compaction (P7-005).
+  run_wrapper_suite retention_compaction conformance scripts/conformance/retention_compaction.sh
 
-  # 2. Pure Go suites: autotranslate, changefeed, realtime internals.
+  # 2. Tamper-evident audit storage: checkpoints, verified-prefix compaction,
+  #    key rotation (P7-003).
+  run_wrapper_suite audit_integrity conformance scripts/conformance/audit_integrity.sh
+
+  # 3. Scoped audit reading (P7-004).
+  run_wrapper_suite audit_reading conformance scripts/conformance/audit_reading.sh
+
+  # 4. Authorized account recovery and session administration (P7-008).
+  run_wrapper_suite account_recovery security scripts/security/account_recovery.sh
+
+  # 5. Pure Go suites: retention, audit, identity internals.
   run_go_test_suite
 
   # 6. Finalize.
@@ -332,7 +346,7 @@ main() {
       failed_list+="$name"
     done
     emit_failed_envelope phase_gate_failed \
-      "phase gate 5 failed suite(s): $failed_list; per-suite evidence in $evidence_dir/suites" 1
+      "phase gate 7 failed suite(s): $failed_list; per-suite evidence in $evidence_dir/suites" 1
   fi
   if [[ "${#leg_problems[@]}" -gt 0 ]]; then
     local problem_list=""
@@ -342,7 +356,7 @@ main() {
       problem_list+="$problem"
     done
     emit_failed_envelope backend_leg_evidence_missing \
-      "phase gate 5 suite(s) passed without complete dual-backend leg evidence: $problem_list" 1
+      "phase gate 7 suite(s) passed without complete dual-backend leg evidence: $problem_list" 1
   fi
   emit_passed_envelope "$finished_at"
 }
