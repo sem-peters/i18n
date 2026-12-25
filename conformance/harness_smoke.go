@@ -123,6 +123,7 @@ var SuiteManifest = map[string]func() Suite{
 	"audit_integrity":            AuditIntegritySuite,
 	"account_recovery":           AccountRecoverySuite,
 	"telemetry_redaction":        TelemetryRedactionSuite,
+	"upgrades":                   UpgradesSuite,
 }
 
 func LookupSuite(name string) (Suite, bool) {
