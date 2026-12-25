@@ -758,6 +758,9 @@ func (s *Service) PutKey(ctx context.Context, actor Actor, cmd PutKeyCommand) (M
 		state := "present"
 		var event *AuditEvent
 		var changeCounts *ChangeCounts
+		var revision int64
+		var revErr error
+		var changefeedEvt *changefeedEvent
 		if created {
 			state = "created"
 			// The store's created signal is the truthful key-delta count; per
@@ -765,7 +768,7 @@ func (s *Service) PutKey(ctx context.Context, actor Actor, cmd PutKeyCommand) (M
 			// changes key presence but creates zero values (PutKey writes no
 			// value rows), so only createdKeys is populated.
 			changeCounts = &ChangeCounts{CreatedKeys: 1}
-			revision, revErr := store.EnvironmentContentRevision(txCtx, applicationID, cmd.EnvironmentSlug)
+			revision, revErr = store.EnvironmentContentRevision(txCtx, applicationID, cmd.EnvironmentSlug)
 			if revErr != nil {
 				return mutationOutcome{}, revErr
 			}
@@ -780,15 +783,31 @@ func (s *Service) PutKey(ctx context.Context, actor Actor, cmd PutKeyCommand) (M
 				ContentRevision:   revision,
 				AuditChangeCounts: map[string]string{"created": "1"},
 			}
+			// P5-001 (RT-002/RT-003): emit a key-created change-feed event
+			// inside the same content transaction. Only actual creations
+			// emit; an idempotent re-put of an existing key is a no-op.
+			changefeedEvt = &changefeedEvent{
+				EventType: changefeed.EventKeyCreated,
+				PayloadBuilder: func(spec mutationSpec, outcome mutationOutcome) any {
+					return changefeed.KeyCreatedPayload{
+						EnvironmentSlug:   cmd.EnvironmentSlug,
+						NamespaceSlug:     cmd.NamespaceSlug,
+						TranslationKey:    cmd.Key,
+						ContentRevision:   fmt.Sprintf("%d", revision),
+						StructureRevision: "",
+					}
+				},
+			}
 		}
 		return mutationOutcome{
 			outcome: idempotency.Outcome{
 				Status:  200,
 				Summary: buildSummary("translation-key", resourceID, state, changeCounts),
 			},
-			event:   event,
-			key:     key,
-			created: created,
+			event:           event,
+			changefeedEvent: changefeedEvt,
+			key:             key,
+			created:         created,
 		}, nil
 	})
 }
@@ -1101,6 +1120,20 @@ func (s *Service) DeleteKey(ctx context.Context, actor Actor, cmd DeleteKeyComma
 			},
 			event:   event,
 			removed: true,
+			// P5-001 (RT-002/RT-003): emit a key-deleted change-feed event
+			// inside the same content transaction.
+			changefeedEvent: &changefeedEvent{
+				EventType: changefeed.EventKeyDeleted,
+				PayloadBuilder: func(spec mutationSpec, outcome mutationOutcome) any {
+					return changefeed.KeyDeletedPayload{
+						EnvironmentSlug:   cmd.EnvironmentSlug,
+						NamespaceSlug:     cmd.NamespaceSlug,
+						TranslationKey:    cmd.Key,
+						ContentRevision:   fmt.Sprintf("%d", revision),
+						StructureRevision: "",
+					}
+				},
+			},
 		}, nil
 	})
 }
@@ -1161,11 +1194,14 @@ func (s *Service) DeleteValue(ctx context.Context, actor Actor, cmd DeleteValueC
 		state := "missing"
 		var event *AuditEvent
 		var changeCounts *ChangeCounts
+		var revision int64
+		var revErr error
+		var changefeedEvt *changefeedEvent
 		if removed {
 			// The store's removed signal is the truthful value-delta count:
 			// exactly one value returned to missing.
 			changeCounts = &ChangeCounts{DeletedValues: 1}
-			revision, revErr := store.EnvironmentContentRevision(txCtx, applicationID, cmd.EnvironmentSlug)
+			revision, revErr = store.EnvironmentContentRevision(txCtx, applicationID, cmd.EnvironmentSlug)
 			if revErr != nil {
 				return mutationOutcome{}, revErr
 			}
@@ -1181,14 +1217,34 @@ func (s *Service) DeleteValue(ctx context.Context, actor Actor, cmd DeleteValueC
 				ContentRevision:   revision,
 				AuditChangeCounts: map[string]string{"deleted": "1"},
 			}
+			// P5-001 (RT-002/RT-003): emit a value-written change-feed event
+			// with Missing=true inside the same content transaction. Only
+			// actual removals emit; deleting an already-missing value is a
+			// no-op.
+			changefeedEvt = &changefeedEvent{
+				EventType: changefeed.EventValueWritten,
+				PayloadBuilder: func(spec mutationSpec, outcome mutationOutcome) any {
+					return changefeed.ValueWrittenPayload{
+						EnvironmentSlug:   cmd.EnvironmentSlug,
+						NamespaceSlug:     cmd.NamespaceSlug,
+						TranslationKey:    cmd.Key,
+						Locale:            cmd.Locale,
+						ValueVersion:      0,
+						ContentRevision:   fmt.Sprintf("%d", revision),
+						StructureRevision: "",
+						Missing:           true,
+					}
+				},
+			}
 		}
 		return mutationOutcome{
 			outcome: idempotency.Outcome{
 				Status:  200,
 				Summary: buildSummary("translation-value", resourceID, state, changeCounts),
 			},
-			event:   event,
-			removed: removed,
+			event:           event,
+			changefeedEvent: changefeedEvt,
+			removed:         removed,
 		}, nil
 	})
 }
@@ -1366,6 +1422,7 @@ func (s *Service) BulkUpsert(ctx context.Context, actor Actor, cmd BulkUpsertCom
 	resourceID := application.Slug + "/" + cmd.EnvironmentSlug
 	var captured domain.BulkUpsertResult
 	var capturedEvent *AuditEvent
+	var capturedChanged int
 	result, err := s.idem.DoTx(ctx, request, func(txCtx context.Context, tx *sql.Tx) (idempotency.Outcome, error) {
 		store := s.storeOn(tx)
 		bulkResult, err := store.BulkUpsert(txCtx, application.ID, cmd.EnvironmentSlug, cmd.Items)
@@ -1400,6 +1457,7 @@ func (s *Service) BulkUpsert(ctx context.Context, actor Actor, cmd BulkUpsertCom
 			if revErr != nil {
 				return idempotency.Outcome{}, revErr
 			}
+			capturedChanged = bulkResult.Changed
 			capturedEvent = &AuditEvent{
 				Action:          ActionBulkUpserted,
 				ActorType:       actorType,
@@ -1414,6 +1472,21 @@ func (s *Service) BulkUpsert(ctx context.Context, actor Actor, cmd BulkUpsertCom
 					"deletedValues":   fmt.Sprintf("%d", bulkResult.ValuesDeleted),
 					"unchangedValues": fmt.Sprintf("%d", bulkResult.Unchanged),
 				},
+			}
+			// P5-001 (RT-002/RT-003): emit a bulk-upserted change-feed event
+			// inside the same content transaction.
+			if s.changefeed != nil {
+				_, cfErr := s.changefeed.AppendBulkUpserted(txCtx, tx, application.Slug, changefeed.BulkUpsertedPayload{
+					EnvironmentSlug:   cmd.EnvironmentSlug,
+					CreatedValues:     bulkResult.ValuesCreated,
+					UpdatedValues:     bulkResult.ValuesModified,
+					DeletedValues:     bulkResult.ValuesDeleted,
+					ContentRevision:   fmt.Sprintf("%d", revision),
+					StructureRevision: "",
+				})
+				if cfErr != nil {
+					return idempotency.Outcome{}, cfErr
+				}
 			}
 		}
 		changeCounts := &ChangeCounts{
@@ -1434,6 +1507,10 @@ func (s *Service) BulkUpsert(ctx context.Context, actor Actor, cmd BulkUpsertCom
 		event := *capturedEvent
 		event.IdempotencyKey = cmd.IdempotencyKey
 		s.audit.RecordAudit(ctx, event)
+	}
+	// P5-003 (RT-003): post-commit wakeup for the realtime hub.
+	if !result.Replayed && result.Status < 400 && capturedChanged > 0 && s.realtimeNotifier != nil {
+		s.realtimeNotifier.NotifyCommitted(application.Slug)
 	}
 	return BulkUpsertResult{
 		Status:   result.Status,
