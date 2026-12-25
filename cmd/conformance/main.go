@@ -92,10 +92,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	flags := flag.NewFlagSet("conformance", flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	listSuites := flags.Bool("list", false, "list registered suite names and exit (P9-001 full-run aggregation)")
 	suiteName := flags.String("suite", suiteResolution.Value, "suite name in conformance.SuiteManifest")
 	summaryPath := flags.String("summary", summaryResolution.Value, "verification envelope output path")
 	if err := flags.Parse(args); err != nil {
 		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusInvalidInvocation, "invalid_invocation", err.Error(), 2)
+	}
+	if *listSuites {
+		names := make([]string, 0, len(conformance.SuiteManifest))
+		for name := range conformance.SuiteManifest {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Fprintln(stdout, name)
+		}
+		return 0
 	}
 	if flags.NArg() != 0 || strings.TrimSpace(*suiteName) == "" || strings.TrimSpace(*summaryPath) == "" {
 		return emitSimple(stdout, stderr, *summaryPath, *suiteName, summary.StatusInvalidInvocation, "invalid_invocation", "usage: conformance -suite NAME -summary PATH", 2)
